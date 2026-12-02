@@ -6,7 +6,7 @@ export const site = {
   origin: "https://a.logicomnipresence.com",
   operator: "Logic Omnipresence",
   operatorURL: "https://logicomnipresence.com",
-  repositoryURL: "https://github.com/dfralan/a",
+  repositoryURL: "https://github.com/logicomnipresence/a",
   appStoreURL: "https://apps.apple.com/app/a-social-media/id6818392242",
   supportEmail: "global@logicomnipresence.com",
   lastUpdated: "October 19, 2026",

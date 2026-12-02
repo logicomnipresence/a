@@ -85,7 +85,7 @@ Requirements:
 Clone and open the project:
 
 ```bash
-git clone https://github.com/dfralan/a.git
+git clone https://github.com/logicomnipresence/a.git
 cd a
 open a.xcodeproj
 ```
@@ -129,4 +129,4 @@ respective licenses and attribution requirements.
 
 - Website: [a.logicomnipresence.com](https://a.logicomnipresence.com)
 - Support and security: [global@logicomnipresence.com](mailto:global@logicomnipresence.com)
-- GitHub: [dfralan/a](https://github.com/dfralan/a)
+- GitHub: [logicomnipresence/a](https://github.com/logicomnipresence/a)

@@ -2,7 +2,7 @@
 
 ## Repository Location
 
-- The canonical checkout is `/Users/a/dev/a`, with Git remote `dfralan/a`.
+- The canonical checkout is `/Users/a/dev/a`, with Git remote `logicomnipresence/a`.
 - Set the working directory explicitly to `/Users/a/dev/a` for repository commands, even when a chat supplies a stale workspace path.
 - Use this same path in handoffs, scripts, project configuration, and saved workspace references.
 
