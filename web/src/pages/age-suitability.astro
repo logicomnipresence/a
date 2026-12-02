@@ -1,0 +1,78 @@
+---
+import LegalLayout from "../components/LegalLayout.astro";
+import { site } from "../config";
+---
+
+<LegalLayout
+  title="Age Suitability"
+  summary="Additional information about the intended audience, content, communication features, and safety controls in a social media."
+  lastUpdated="December 1, 2026"
+  documentVersion="1.1"
+>
+  <h2>1. Intended audience</h2>
+  <p>
+    <strong>a social media</strong> ("a") is intended only for people aged 18
+    or older. It is not directed to children. Storefront availability and
+    device-level restrictions may vary by country, region, and Apple account
+    settings.
+  </p>
+
+  <h2>2. Why the app is intended for adults</h2>
+  <p>
+    a is a client for decentralized social networks. Its core experience
+    includes public user-generated content, social discovery, profiles,
+    reactions, reposts, comments, and direct messaging. Because public content
+    is created and distributed by independent users and network providers, an
+    adult may occasionally encounter coarse language, mature or suggestive
+    themes, references to alcohol, tobacco or drugs, health and wellness
+    discussions, non-explicit sexual content or nudity, violence, or weapons.
+  </p>
+  <p>
+    These subjects are not the purpose of the app and are not promoted as its
+    primary experience. Explicit pornographic material and prolonged graphic
+    or sadistic violence are not permitted as part of the intended a
+    experience.
+  </p>
+
+  <h2>3. Sensitive content and user controls</h2>
+  <p>
+    General content warnings are hidden by default and can be managed in
+    Settings. NSFW content and unrecognized warnings remain unavailable and are
+    not downloaded. You can hide content, block a public identity, and report
+    content or conduct for review under the{" "}
+    <a href="/community-standards">Community Standards</a>. These measures
+    reduce exposure but cannot guarantee that every independent user labels
+    content correctly before it appears.
+  </p>
+
+  <h2>4. Communication features</h2>
+  <p>
+    Users can publish content visible to others and communicate through direct
+    messages. Logic does not pre-screen every public post or private message.
+    Users should not share private identity credentials, sensitive personal
+    information, or content they do not have the right to distribute.
+  </p>
+
+  <h2>5. Age assurance and parental controls</h2>
+  <p>
+    a does not currently provide its own parental-control system or guaranteed
+    age-verification mechanism, and it does not claim to verify a user's age.
+    Parents and guardians should rely on the App Store and Apple device-level
+    controls to manage download and access restrictions.
+  </p>
+
+  <h2>6. Scope</h2>
+  <p>
+    This page supplements the age rating shown on the App Store. It does not
+    replace Apple's rating, the <a href="/terms">Terms of Use</a>, the{" "}
+    <a href="/privacy">Privacy Policy</a>, or the Community Standards.
+  </p>
+
+  <h2>7. Contact</h2>
+  <p>
+    Questions about age suitability or safety may be sent to{" "}
+    <a href={`mailto:${site.supportEmail}`}>{site.supportEmail}</a>. Safety
+    concerns can also be submitted through the in-app report action or the
+    public <a href="/report">reporting instructions</a>.
+  </p>
+</LegalLayout>

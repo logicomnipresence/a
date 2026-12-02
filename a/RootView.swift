@@ -1,0 +1,1008 @@
+// a
+
+import SwiftData
+import SwiftUI
+
+enum AppAccessState: Equatable {
+  case onboarding(needsRelay: Bool, needsIdentity: Bool)
+  case readyReadOnly
+  case readySigned
+
+  static func resolve(
+    hasActiveRelay: Bool,
+    hasSelectedIdentity: Bool,
+    canSign: Bool
+  ) -> AppAccessState {
+    if !hasSelectedIdentity {
+      return .onboarding(
+        needsRelay: !hasActiveRelay,
+        needsIdentity: true
+      )
+    }
+
+    // A known identity with no relays is a valid account state. Home explains
+    // that no posts can load and links to Relay Manager; it must not reopen the
+    // first-run Welcome flow after an account switch or an intentional delete.
+    return canSign ? .readySigned : .readyReadOnly
+  }
+
+  var requiresSetup: Bool {
+    if case .onboarding = self {
+      return true
+    }
+    return false
+  }
+
+  var needsRelay: Bool {
+    guard case .onboarding(let needsRelay, _) = self else { return false }
+    return needsRelay
+  }
+
+  var needsIdentity: Bool {
+    guard case .onboarding(_, let needsIdentity) = self else { return false }
+    return needsIdentity
+  }
+
+  var allowsPrimaryChrome: Bool {
+    !requiresSetup
+  }
+
+  static func shouldResetNavigation(
+    from previousState: AppAccessState,
+    to newState: AppAccessState
+  ) -> Bool {
+    !previousState.requiresSetup && newState.requiresSetup
+  }
+
+  var debugName: String {
+    switch self {
+    case .onboarding(let needsRelay, let needsIdentity):
+      return "onboarding(relay=\(needsRelay),identity=\(needsIdentity))"
+    case .readyReadOnly:
+      return "ready-read-only"
+    case .readySigned:
+      return "ready-signed"
+    }
+  }
+}
+
+// MARK: - Root View
+
+struct RootView: View {
+
+  // MARK: - Properties
+
+  @State private var regularSelection: SelectedView? = .home
+  @StateObject var navigation = AppNavigation()
+  @StateObject var coordinator: Coordinator = Coordinator()
+  @StateObject var keyManager: KeyManager = KeyManager()
+  @StateObject private var contentSafety: ContentSafetyStore
+  @StateObject private var moderation = ModerationStore()
+  @StateObject private var mediaPresenter = EventMediaPresenter()
+  @StateObject private var foregroundActivityNotifications =
+    ForegroundActivityNotificationCenter()
+  @StateObject private var messagingInboxCoordinator = MessagingInboxCoordinator(
+    modelContainer: NostrData.shared.modelContainer
+  )
+  @StateObject private var directMessageOutbox: DirectMessageOutbox
+  @ObservedObject private var storedRelays = NostrData.shared.storedRelays
+  @EnvironmentObject var nostrData: NostrData
+  @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+  @Environment(\.scenePhase) private var scenePhase
+  @State private var authenticatingSidebarKey: String?
+  @State private var columnVisibility: NavigationSplitViewVisibility = .detailOnly
+  @State private var isSidebarSheetPresented = false
+  @StateObject private var compactSidebarNavigation = AppNavigation()
+  @State private var isLaunchCurtainPresented = true
+  @State private var canStartInitialHomeLoad = false
+  @State private var isInitialHomeContentReady = false
+  @State private var pendingActivityRoute: AppNavigation.Route?
+  @State private var pendingExternalRoute: AppNavigation.Route?
+  @State private var contentSafetySyncTask: Task<Void, Never>?
+
+  init() {
+    let safety = ContentSafetyStore()
+    _contentSafety = StateObject(wrappedValue: safety)
+    _directMessageOutbox = StateObject(wrappedValue: DirectMessageOutbox(
+      modelContainer: NostrData.shared.modelContainer, contentSafety: safety
+    ))
+  }
+
+  private var hasSelectedIdentity: Bool {
+    keyManager.normalizedKey(keyManager.selectedKey) != nil
+  }
+
+  private var hasActiveRelay: Bool {
+    !storedRelays.activeRelayAddresses.isEmpty
+  }
+
+  private var appAccessState: AppAccessState {
+    AppAccessState.resolve(
+      hasActiveRelay: hasActiveRelay,
+      hasSelectedIdentity: hasSelectedIdentity,
+      canSign: keyManager.selectedPrivateKeyHex != nil
+    )
+  }
+
+  private var activeModerationNotice: ModerationAccountNotice? {
+    guard keyManager.selectedPrivateKeyHex != nil,
+      moderation.publicKey == keyManager.selectedPublicKeyHex else { return nil }
+    return moderation.accountNotice
+  }
+
+  var body: some View {
+    ZStack {
+      Group {
+        appShell
+          .safeAreaInset(edge: .top, spacing: 0) {
+            if !isLaunchCurtainPresented, appAccessState.allowsPrimaryChrome,
+              let notice = activeModerationNotice {
+              ModerationRestrictionNotice(
+                notice: notice,
+                onOpen: { openModerationNotice(notice) },
+                onDismiss: { moderation.acknowledgeNotice(notice.id) }
+              )
+            }
+          }
+
+        // MARK: - Quick ephemeral notifications
+
+        EphemeralNotificationView()
+
+        if let item = foregroundActivityNotifications.currentItem, activeModerationNotice == nil {
+          VStack {
+            ForegroundActivityBanner(
+              item: item,
+              onOpen: { openForegroundActivity(item) },
+              onDismiss: foregroundActivityNotifications.dismissCurrent
+            )
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+
+            Spacer(minLength: 0)
+          }
+          .transition(.move(edge: .top).combined(with: .opacity))
+          .zIndex(2)
+        }
+      }
+      .allowsHitTesting(!isLaunchCurtainPresented)
+      .accessibilityHidden(isLaunchCurtainPresented)
+
+      if isLaunchCurtainPresented {
+        AppLaunchCurtain(
+          isReady: isInitialHomeContentReady,
+          onInitialPassCompleted: {
+            canStartInitialHomeLoad = true
+          },
+          onFinished: {
+            isLaunchCurtainPresented = false
+          }
+        )
+        .zIndex(3)
+      }
+    }
+    .navigationSplitViewStyle(.balanced)
+    .environmentObject(navigation)
+    .environmentObject(coordinator)
+    .environmentObject(keyManager)
+    .environmentObject(contentSafety)
+    .environmentObject(messagingInboxCoordinator)
+    .environmentObject(directMessageOutbox)
+    .onAppear {
+      keyManager.loadKeys()
+      activateSelectedIdentityRelays()
+      directMessageOutbox.recoverInterruptedSends()
+      moderation.restorePolicy(into: contentSafety)
+      if appAccessState.requiresSetup {
+        returnToSetup(reason: "initial-state")
+      }
+      activateContentSafety()
+      synchronizeContentSafety()
+      foregroundActivityNotifications.configure(nostrData: nostrData)
+      activateForegroundActivityNotifications()
+      activateMessagingInbox()
+    }
+    .onChange(of: regularSelection) { oldSelection, newSelection in
+      if oldSelection != newSelection {
+        navigation.popToRoot(reason: "regular-sidebar-selection-changed")
+      }
+      if let pendingActivityRoute {
+        navigation.push(pendingActivityRoute)
+        self.pendingActivityRoute = nil
+      }
+      closeSidebar()
+    }
+    .onChange(of: appAccessState) { previousState, newState in
+      #if DEBUG
+        print(
+          "[Access] transition=\(previousState.debugName)->\(newState.debugName)"
+        )
+      #endif
+
+      if AppAccessState.shouldResetNavigation(from: previousState, to: newState) {
+        guard !isManagingAccessConfiguration else { return }
+        returnToSetup(reason: "access-became-incomplete")
+      }
+      openPendingExternalRoute()
+    }
+    .onOpenURL { url in
+      guard let route = NostrDeepLink.route(for: url) else { return }
+      pendingExternalRoute = route
+      openPendingExternalRoute()
+    }
+    .onChange(of: isLaunchCurtainPresented) { _, isPresented in
+      if !isPresented { openPendingExternalRoute() }
+    }
+    .onChange(of: keyManager.selectedKey) { _, _ in
+      activateSelectedIdentityRelays()
+      moderation.activate(publicKey: keyManager.selectedPublicKeyHex)
+      activateContentSafety()
+      synchronizeContentSafety()
+      activateForegroundActivityNotifications()
+      activateMessagingInbox(forceRefresh: true)
+    }
+    .task(id: "\(scenePhase == .active)|\(keyManager.selectedKey)") {
+      guard scenePhase == .active else { return }
+      await moderation.refreshSession(keyManager: keyManager)
+      await moderation.refreshAccountStatus(
+        publicKey: keyManager.selectedPublicKeyHex, privateKey: keyManager.selectedPrivateKeyHex,
+        force: true
+      )
+      while !Task.isCancelled {
+        await moderation.refreshPolicy(into: contentSafety)
+        await messagingInboxCoordinator.refreshOfficialInbox(
+          client: moderation.client, privateKey: keyManager.selectedPrivateKeyHex
+        )
+        do { try await Task.sleep(for: .seconds(300)) } catch { return }
+        await moderation.refreshAccountStatus(
+          publicKey: keyManager.selectedPublicKeyHex, privateKey: keyManager.selectedPrivateKeyHex
+        )
+      }
+    }
+    .onChange(of: storedRelays.activeRelayAddresses) { _, _ in
+      activateMessagingInbox(forceRefresh: true)
+    }
+    .onChange(of: scenePhase) { _, phase in
+      switch phase {
+      case .active:
+        synchronizeContentSafety()
+        activateForegroundActivityNotifications()
+        activateMessagingInbox()
+      case .background:
+        messagingInboxCoordinator.suspend()
+        ProfileAccessTracker.shared.persist()
+        let identityPublicKeys = Set(
+          keyManager.storedKeys.compactMap { keyManager.publicKeyHex(for: $0) }
+        )
+        nostrData.scheduleProfileCacheMaintenance(
+          protecting: identityPublicKeys.union(ProfileAccessTracker.shared.snapshot())
+        )
+      case .inactive:
+        break
+      @unknown default:
+        break
+      }
+    }
+    .sheet(isPresented: $isSidebarSheetPresented) {
+      NavigationStack(path: $compactSidebarNavigation.path) {
+        sidebarSheetContent
+          .navigationTitle("Land")
+          .navigationBarTitleDisplayMode(.inline)
+          .navigationDestination(for: AppNavigation.Route.self) { route in
+            routeDestination(for: route)
+          }
+          .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+              Button("Done") {
+                closeSidebar()
+              }
+            }
+          }
+      }
+      .environmentObject(compactSidebarNavigation)
+      .environmentObject(coordinator)
+      .environmentObject(keyManager)
+      .environmentObject(contentSafety)
+      .environmentObject(nostrData)
+      .environmentObject(messagingInboxCoordinator)
+      .environmentObject(directMessageOutbox)
+      .preferredColorScheme(coordinator.preferredColorScheme)
+      .overlay {
+        EphemeralNotificationView()
+      }
+    }
+    .fullScreenCover(item: $mediaPresenter.item) { mediaItem in
+      EventFullscreenMediaViewer(
+        item: mediaItem,
+        onDismiss: mediaPresenter.dismiss
+      )
+    }
+    .environmentObject(mediaPresenter)
+    .environmentObject(moderation)
+    .preferredColorScheme(coordinator.preferredColorScheme)
+    .tint(coordinator.accentColorSwitcher)/// Sets the tint or accent color of the entire app
+    .accentColor(coordinator.accentColorSwitcher)
+    .saturation(coordinator.saturationColor)
+    .font(.system(size: coordinator.selectedFontSize.fontSizeValue))
+    .dynamicTypeSize(...DynamicTypeSize.large)
+  }
+}
+
+enum SelectedView: String, Codable, Hashable {
+  case home, notifications, keyManager, relays, settings
+  var title: String {
+    rawValue.capitalized
+  }
+
+  var compactRoute: AppNavigation.Route? {
+    switch self {
+    case .home:
+      return nil
+    case .notifications:
+      return .notifications
+    case .keyManager:
+      return .keyManager
+    case .relays:
+      return .relays
+    case .settings:
+      return .settings
+    }
+  }
+}
+
+extension RootView {
+
+  @ViewBuilder
+  var appShell: some View {
+    if usesCompactSidebarSheet {
+      homeNavigationContent
+    } else {
+      NavigationSplitView(columnVisibility: $columnVisibility) {
+        sidebarContent
+          .navigationTitle("Land")
+      } detail: {
+        detailContent
+      }
+    }
+  }
+
+  var sidebarContent: some View {
+    List(selection: $regularSelection) {
+      Section(header: Text("Stored Keys")) {
+        if keyManager.storedKeys.isEmpty {
+          navigationLink(to: .keyManager)
+        } else {
+          ForEach(keyManager.storedKeys, id: \.self) { key in
+            Button {
+              authenticateAndSelectKey(key)
+            } label: {
+              sidebarKeyRow(for: key)
+            }
+            .buttonStyle(.plain)
+            .disabled(authenticatingSidebarKey != nil)
+          }
+          navigationLink(to: .keyManager)
+        }
+      }
+
+      Section(header: Text("Access")) {
+        navigationLink(to: .home)
+        navigationLink(to: .notifications)
+        navigationLink(to: .relays)
+      }
+      Section(header: Text("More")) {
+        navigationLink(to: .settings)
+      }
+      Section(header: Text("Connection")) {
+        networkToggleRow
+      }
+    }
+  }
+
+  var sidebarSheetContent: some View {
+    List {
+      Section(header: Text("Stored Keys")) {
+        if keyManager.storedKeys.isEmpty {
+          sheetButton(to: .keyManager)
+        } else {
+          ForEach(keyManager.storedKeys, id: \.self) { key in
+            Button {
+              authenticateAndSelectKey(key)
+            } label: {
+              sidebarKeyRow(for: key)
+            }
+            .buttonStyle(.plain)
+            .disabled(authenticatingSidebarKey != nil)
+          }
+          sheetButton(to: .keyManager)
+        }
+      }
+
+      Section(header: Text("Access")) {
+        sheetButton(to: .home)
+        sheetButton(to: .notifications)
+        sheetButton(to: .relays)
+      }
+      Section(header: Text("More")) {
+        sheetButton(to: .settings)
+      }
+      Section(header: Text("Connection")) {
+        networkToggleRow
+      }
+    }
+  }
+
+  func sidebarKeyRow(for key: String) -> some View {
+    let publicKey = keyManager.publicKey(for: key) ?? key
+
+    return SidebarStoredKeyRow(
+      publicKey: publicKey,
+      publicKeyHex: keyManager.publicKeyHex(for: key) ?? "",
+      keyKind: keyManager.keyKindDescription(for: key),
+      isSelected: keyManager.selectedKey == key,
+      isAuthenticating: authenticatingSidebarKey == key,
+      selectionColor: coordinator.accentColorSwitcher
+    )
+  }
+
+  func authenticateAndSelectKey(_ key: String) {
+    guard authenticatingSidebarKey == nil else { return }
+
+    authenticatingSidebarKey = key
+
+    Task {
+      let reason =
+        keyManager.selectedKey == key
+        ? "Unlock the active key."
+        : "Unlock this key to make it active."
+      let didAuthenticate = await KeyAccessAuthenticator.authenticate(reason: reason)
+
+      await MainActor.run {
+        authenticatingSidebarKey = nil
+
+        guard didAuthenticate else {
+          EfimerousManager.shared.showMessage("Authentication canceled")
+          return
+        }
+
+        keyManager.selectKey(key)
+        navigation.popToRoot(reason: "sidebar-key-selected")
+        compactSidebarNavigation.popToRoot(reason: "sidebar-key-selected")
+        regularSelection = .home
+        closeSidebar()
+      }
+    }
+  }
+
+  func navigationLink(to page: SelectedView) -> some View {
+    NavigationLink(value: page) {
+      sidebarLabel(for: page)
+    }
+  }
+
+  func sheetButton(to page: SelectedView) -> some View {
+    Group {
+      if page == .home {
+        Button {
+          closeSidebar()
+        } label: {
+          sidebarLabel(for: page)
+            .contentShape(Rectangle())
+        }
+        .foregroundStyle(.primary)
+      } else if let route = page.compactRoute {
+        NavigationLink(value: route) {
+          sidebarLabel(for: page)
+        }
+      }
+    }
+  }
+
+  func sidebarLabel(for page: SelectedView) -> some View {
+    sidebarPlainLabel(for: page)
+  }
+
+  func sidebarPlainLabel(for page: SelectedView) -> some View {
+    let metadata = sidebarLabelMetadata(for: page)
+
+    return HStack {
+      metadata.image
+        .frame(minWidth: 20)
+      Text(metadata.title)
+    }
+    .foregroundColor(.primary)
+  }
+
+  func sidebarLabelMetadata(for page: SelectedView) -> (title: String, image: Image) {
+    switch page {
+    case .home:
+      return ("Home", Image(systemName: "house"))
+    case .notifications:
+      return ("Notifications", Image(systemName: "bell"))
+    case .keyManager:
+      return ("Keys", Image(systemName: "key"))
+    case .relays:
+      return ("Relays", Image(systemName: "aqi.medium"))
+    case .settings:
+      return ("Settings", Image(systemName: "transmission"))
+    }
+  }
+
+  var networkToggleRow: some View {
+    Toggle(
+      isOn: Binding(
+        get: { nostrData.isNetworkEnabled },
+        set: { nostrData.setNetworkEnabled($0) }
+      )
+    ) {
+      HStack(spacing: 12) {
+        Image(systemName: nostrData.isNetworkEnabled ? "power.circle.fill" : "power.circle")
+          .frame(minWidth: 20)
+          .foregroundStyle(nostrData.isNetworkEnabled ? .green : .secondary)
+
+        VStack(alignment: .leading, spacing: 2) {
+          Text(nostrData.isNetworkEnabled ? "Online" : "Offline")
+            .foregroundStyle(.primary)
+
+          Text(nostrData.isNetworkEnabled ? "Relays active" : "Relays paused")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+      }
+    }
+    .tint(.green)
+  }
+
+}
+
+private struct SidebarStoredKeyRow: View {
+  @EnvironmentObject private var nostrData: NostrData
+  @Query private var userProfiles: [RUserProfile]
+
+  let publicKey: String
+  let keyKind: String
+  let isSelected: Bool
+  let isAuthenticating: Bool
+  let selectionColor: Color
+
+  init(
+    publicKey: String,
+    publicKeyHex: String,
+    keyKind: String,
+    isSelected: Bool,
+    isAuthenticating: Bool,
+    selectionColor: Color
+  ) {
+    self.publicKey = publicKey
+    self.keyKind = keyKind
+    self.isSelected = isSelected
+    self.isAuthenticating = isAuthenticating
+    self.selectionColor = selectionColor
+    _userProfiles = Query(
+      filter: #Predicate<RUserProfile> { profile in
+        profile.publicKey == publicKeyHex
+      }
+    )
+  }
+
+  var body: some View {
+    HStack {
+      AvatarView(
+        publicKey: publicKey,
+        url: userProfiles.first?.avatarUrl,
+        size: 30,
+        animatesFallbackEyes: false
+      )
+
+      VStack(alignment: .leading) {
+        HStack(spacing: 4) {
+          Text(displayName)
+            .font(.subheadline)
+            .bold()
+
+          if userProfile?.verifiedNIP05 != nil {
+            Image(systemName: "checkmark.seal.fill")
+              .font(.caption2.weight(.semibold))
+              .foregroundStyle(.tint)
+              .accessibilityLabel("Verified NIP-05")
+          }
+        }
+        Text(publicKey.accordionString(index: 8))
+          .font(.caption)
+          .foregroundColor(.secondary)
+          .lineLimit(1)
+      }
+
+      Spacer()
+
+      if isAuthenticating {
+        ProgressView()
+          .controlSize(.small)
+      }
+      if isSelected {
+        Image(systemName: "checkmark.circle.fill")
+          .foregroundStyle(selectionColor)
+      }
+    }
+    .contentShape(Rectangle())
+    .task(id: nip05VerificationTaskID) {
+      await verifyNIP05IfNeeded()
+    }
+  }
+
+  private var userProfile: RUserProfile? {
+    userProfiles.first
+  }
+
+  private var displayName: String {
+    guard let name = userProfile?.name, name.isValidName() else { return keyKind }
+    return name
+  }
+
+  private var nip05VerificationTaskID: String {
+    "\(userProfile?.publicKey ?? "")|\(userProfile?.nip05 ?? "")"
+  }
+
+  @MainActor
+  private func verifyNIP05IfNeeded() async {
+    guard let userProfile else { return }
+    let identifier = userProfile.nip05.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !identifier.isEmpty, NIP05.parse(identifier) != nil else { return }
+
+    await nostrData.verifyNIP05IfNeeded(
+      forPublicKey: userProfile.publicKey,
+      identifier: identifier
+    )
+  }
+}
+
+extension RootView {
+
+  @ViewBuilder
+  var detailContent: some View {
+    if let regularSelection {
+      detailContent(for: regularSelection)
+    } else {
+      Text("No selection")
+    }
+  }
+
+  @ViewBuilder
+  func detailContent(for selectedView: SelectedView) -> some View {
+    switch selectedView {
+    case .home:
+      homeNavigationContent
+    case .notifications:
+      appNavigationStack {
+        NotificationsView()
+      }
+    case .keyManager:
+      appNavigationStack {
+        KeyManagerSecuredView()
+      }
+    case .relays:
+      appNavigationStack {
+        RelayManager()
+      }
+    case .settings:
+      appNavigationStack {
+        SettingsView()
+      }
+    }
+  }
+
+  var homeNavigationContent: some View {
+    appNavigationStack {
+      HomeView(
+        accessState: appAccessState,
+        isLaunchComplete: !isLaunchCurtainPresented,
+        canStartInitialLoad: canStartInitialHomeLoad,
+        onInitialContentReady: {
+          isInitialHomeContentReady = true
+        },
+        onMenuTap: showSidebar,
+        onMessagesTap: { navigation.push(.messages) },
+        onNotificationsTap: { navigation.push(.notifications) },
+        onRelaysTap: { navigation.push(.relays) },
+        onWelcomeCompleted: returnHomeAfterWelcome
+      )
+    }
+  }
+
+  func showSidebar() {
+    guard appAccessState.allowsPrimaryChrome else { return }
+
+    if usesCompactSidebarSheet {
+      compactSidebarNavigation.popToRoot(reason: "compact-sidebar-opened")
+      isSidebarSheetPresented = true
+    } else {
+      withAnimation(.spring(response: 0.22, dampingFraction: 0.86)) {
+        columnVisibility = .all
+      }
+    }
+  }
+
+  private func returnHomeAfterWelcome() {
+    navigation.popToRoot(reason: "welcome-completed")
+    compactSidebarNavigation.popToRoot(reason: "welcome-completed")
+    regularSelection = .home
+    closeSidebar()
+  }
+
+  func closeSidebar() {
+    isSidebarSheetPresented = false
+    columnVisibility = .detailOnly
+  }
+
+  func activateForegroundActivityNotifications() {
+    foregroundActivityNotifications.activate(
+      publicKey: keyManager.publicKeyHex(for: keyManager.selectedKey)
+    )
+  }
+
+  func activateSelectedIdentityRelays() {
+    storedRelays.activate(ownerPublicKey: keyManager.selectedPublicKeyHex)
+    nostrData.bootstrapConfiguredRelays()
+  }
+
+  func activateMessagingInbox(forceRefresh: Bool = false) {
+    let activeRelayURLs = storedRelays.activeRelayAddresses.compactMap(URL.init(string:))
+    let relayListDiscoveryURLs = PublishedRelayListPolicy.uniqueURLs(
+      activeRelayURLs
+        + NostrData.recommendedRelayURLs.compactMap(
+          PublishedRelayListPolicy.normalizedRelayURL
+        )
+    )
+    messagingInboxCoordinator.activate(
+      privateKeyHex: keyManager.selectedPrivateKeyHex,
+      relayURLs: activeRelayURLs,
+      forceRefresh: forceRefresh
+    )
+
+    guard let publicKey = keyManager.publicKeyHex(for: keyManager.selectedKey) else {
+      return
+    }
+
+    let modelContainer = nostrData.modelContainer
+    Task {
+      let harvest = await PublishedRelayListCoordinator.shared.harvestIfStale(
+        publicKey: publicKey,
+        discoveryRelayURLs: relayListDiscoveryURLs,
+        modelContainer: modelContainer
+      )
+      guard keyManager.publicKeyHex(for: keyManager.selectedKey) == publicKey else { return }
+
+      let publishedEvents = PublishedRelayListStore.events(
+        ownerPublicKey: publicKey,
+        in: ModelContext(modelContainer)
+      )
+      storedRelays.applyHarvest(publishedEvents)
+      let didAdoptPublishedRelays = storedRelays.adoptPublishedConfigurationIfNeeded(
+        ownerPublicKey: publicKey,
+        events: publishedEvents
+      )
+
+      if didAdoptPublishedRelays {
+        nostrData.bootstrapConfiguredRelays()
+        let restoredRelayURLs = storedRelays.activeRelayAddresses.compactMap(URL.init(string:))
+        messagingInboxCoordinator.activate(
+          privateKeyHex: keyManager.selectedPrivateKeyHex,
+          relayURLs: restoredRelayURLs,
+          forceRefresh: true
+        )
+      }
+
+      if harvest != nil || didAdoptPublishedRelays {
+        messagingInboxCoordinator.relayListsDidChange()
+      }
+      storedRelays.finishResolution(ownerPublicKey: publicKey)
+
+      await ProfileMetadataHydrator.shared.hydrate(
+        publicKeys: [publicKey],
+        nostrData: nostrData
+      )
+    }
+  }
+
+  func activateContentSafety() {
+    contentSafety.activate(
+      ownerPublicKey: keyManager.publicKeyHex(for: keyManager.selectedKey)
+    )
+  }
+
+  func synchronizeContentSafety() {
+    contentSafetySyncTask?.cancel()
+
+    guard let ownerPublicKey = keyManager.publicKeyHex(for: keyManager.selectedKey) else {
+      contentSafetySyncTask = nil
+      return
+    }
+
+    let privateKeyHex = keyManager.selectedPrivateKeyHex
+    let expectedScopeID = ownerPublicKey.lowercased()
+    contentSafetySyncTask = Task {
+      do {
+        let remoteBlockedPublicKeys = try await NostrMuteRepository().snapshot(
+          ownerPublicKey: ownerPublicKey,
+          privateKeyHex: privateKeyHex,
+          nostrData: nostrData
+        )
+        guard !Task.isCancelled, contentSafety.activeScopeID == expectedScopeID else { return }
+        contentSafety.mergeBlockedPublicKeys(remoteBlockedPublicKeys)
+      } catch {
+        // Local safety state remains authoritative when relay sync is incomplete.
+      }
+    }
+  }
+
+  func openForegroundActivity(_ item: ActivityItem) {
+    guard appAccessState.allowsPrimaryChrome else { return }
+
+    foregroundActivityNotifications.dismissCurrent()
+
+    let route: AppNavigation.Route
+    switch item.route {
+    case .profile(let publicKey):
+      route = .profile(publicKey: publicKey)
+    case .event(let reference):
+      route = .event(reference: reference)
+    }
+
+    if usesCompactSidebarSheet {
+      navigation.push(route)
+      closeSidebar()
+      return
+    }
+
+    navigation.popToRoot(reason: "activity-regular-navigation")
+    if regularSelection == .notifications {
+      navigation.push(route)
+    } else {
+      pendingActivityRoute = route
+      regularSelection = .notifications
+    }
+    closeSidebar()
+  }
+
+  private func openPendingExternalRoute() {
+    guard !isLaunchCurtainPresented, appAccessState.allowsPrimaryChrome,
+      let route = pendingExternalRoute else { return }
+    pendingExternalRoute = nil
+    pendingActivityRoute = nil
+    if regularSelection != .home {
+      pendingActivityRoute = route
+      regularSelection = .home
+    } else {
+      navigation.path = [route]
+    }
+    closeSidebar()
+  }
+
+  private func openModerationNotice(_ notice: ModerationAccountNotice) {
+    guard moderation.publicKey == keyManager.selectedPublicKeyHex,
+      moderation.accountStatus?.restrictions.contains(where: { $0.notificationID == notice.id }) == true else { return }
+    moderation.acknowledgeNotice(notice.id)
+    navigation.push(notice.route)
+  }
+
+  private var usesCompactSidebarSheet: Bool {
+    horizontalSizeClass != .regular
+  }
+
+  private var isManagingAccessConfiguration: Bool {
+    if !usesCompactSidebarSheet {
+      return regularSelection == .keyManager || regularSelection == .relays
+    }
+
+    guard isSidebarSheetPresented else { return false }
+    return compactSidebarNavigation.path.contains { route in
+      switch route {
+      case .keyManager, .addKey, .keyDetail, .relays, .relayDetail:
+        return true
+      default:
+        return false
+      }
+    }
+  }
+
+  private func returnToSetup(reason: String) {
+    #if DEBUG
+      print("[Access] return-to-setup reason=\(reason) state=\(appAccessState.debugName)")
+    #endif
+
+    navigation.popToRoot(reason: reason)
+    compactSidebarNavigation.popToRoot(reason: reason)
+    if regularSelection != .home {
+      regularSelection = .home
+    }
+    closeSidebar()
+  }
+
+  func appNavigationStack<Content: View>(
+    @ViewBuilder content: () -> Content
+  ) -> some View {
+    NavigationStack(path: $navigation.path) {
+      content()
+        .navigationDestination(for: AppNavigation.Route.self) { route in
+          routeDestination(for: route)
+        }
+    }
+  }
+
+  @ViewBuilder
+  func routeDestination(for route: AppNavigation.Route) -> some View {
+    switch route {
+    case .profile(let publicKey):
+      ProfileDetailView(publicKey: publicKey)
+    case .following(let publicKey):
+      FollowingView(publicKey: publicKey)
+    case .followers(let publicKey):
+      FollowersView(publicKey: publicKey)
+    case .qr(let publicKey):
+      QRView(publicKey: publicKey)
+    case .editProfile(let publicKey):
+      EditProfileView(publicKey: publicKey)
+    case .chat(let publicKey):
+      ChatView(publicKey: publicKey)
+    case .event(let reference):
+      ThreadView(target: reference.threadTarget)
+    case .thread(let target):
+      ThreadView(target: target)
+    case .messages:
+      MessagesView()
+    case .notifications:
+      NotificationsView()
+    case .keyManager:
+      KeyManagerSecuredView()
+    case .addKey(let mode):
+      KeyGen(initialMode: mode)
+    case .keyDetail(let key):
+      KeyDetailView(key: key)
+    case .relays:
+      RelayManager()
+    case .relayDetail(let relayID):
+      RelayDetailView(relayID: relayID)
+    case .settings:
+      SettingsView()
+    case .mediaUpload:
+      MediaUploadSettingsView()
+    case .search:
+      SearchView()
+    case .safety:
+      SafetySettingsView()
+    case .moderation:
+      ModerationView()
+    case .moderationCase(let id):
+      ModerationCaseView(id: id)
+    case .officialRecommendedRelays:
+      OfficialRecommendedRelaysView()
+    case .moderationTeam:
+      ModerationTeamView()
+    case .moderationAppeals:
+      ModerationAppealsView()
+    case .moderationAccount:
+      ModerationAccountView()
+    case .moderationAppeal(let reportID):
+      ModerationAppealForm(
+        reportID: reportID,
+        reason: moderation.accountStatus?.restrictions.first(where: { $0.reportId == reportID })?.reason,
+        reload: {}
+      )
+    case .safetyReport(let target, let threadTarget):
+      ModerationReportView(target: target, threadTarget: threadTarget)
+    case .aboutAndLegal:
+      AboutAndLegalView()
+    case .legal(let document):
+      LegalDocumentView(document: document)
+    }
+  }
+}
+
+struct RootView_Previews: PreviewProvider {
+  static var previews: some View {
+    RootView()
+      .environmentObject(AppNavigation())
+      .environmentObject(NostrData.shared.initPreview())
+      .environmentObject(KeyManager())
+  }
+}

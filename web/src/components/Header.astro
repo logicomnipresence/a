@@ -1,0 +1,34 @@
+---
+import { primaryNavigation } from "../config";
+import { defaultLocale, localePath, type Locale } from "../i18n";
+import LanguagePicker from "./LanguagePicker.astro";
+
+interface Props {
+  locale?: Locale;
+  showLanguagePicker?: boolean;
+}
+
+const {
+  locale = defaultLocale,
+  showLanguagePicker = false,
+} = Astro.props;
+---
+
+<header class="shell site-header">
+  <a class="brand" href={localePath(locale)} aria-label="a home">
+    <svg class="brand-mark" viewBox="0 0 50 50" aria-hidden="true">
+      <path d="M25 20V45H5V5H45V50" />
+    </svg>
+  </a>
+
+  <div class="header-actions">
+    <nav class="primary-nav" aria-label="Primary">
+      {
+        primaryNavigation.map((item) => (
+          <a href={item.href}>{item.label}</a>
+        ))
+      }
+    </nav>
+    {showLanguagePicker && <LanguagePicker locale={locale} />}
+  </div>
+</header>

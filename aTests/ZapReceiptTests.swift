@@ -1,0 +1,197 @@
+import Foundation
+import NostrKit
+import XCTest
+
+@testable import a
+
+final class ZapReceiptTests: XCTestCase {
+  private let senderPrivateKey = String(repeating: "01", count: 32)
+  private let providerPrivateKey = String(repeating: "02", count: 32)
+  private let otherProviderPrivateKey = String(repeating: "03", count: 32)
+  private let targetPrivateKey = String(repeating: "04", count: 32)
+  private let targetEventID = String(repeating: "a", count: 64)
+
+  func testBolt11AmountParsesSupportedUnitsInMillisatoshis() throws {
+    XCTAssertEqual(Bolt11Amount.millisatoshis(from: try invoice(prefix: "lnbc1")), 100_000_000_000)
+    XCTAssertEqual(Bolt11Amount.millisatoshis(from: try invoice(prefix: "lntb2m")), 200_000_000)
+    XCTAssertEqual(Bolt11Amount.millisatoshis(from: try invoice(prefix: "lnbc3u")), 300_000)
+    XCTAssertEqual(Bolt11Amount.millisatoshis(from: try invoice(prefix: "lnbc10n")), 1_000)
+    XCTAssertEqual(Bolt11Amount.millisatoshis(from: try invoice(prefix: "lnbc20p")), 2)
+    XCTAssertNil(Bolt11Amount.millisatoshis(from: try invoice(prefix: "lnbc11p")))
+    XCTAssertNil(Bolt11Amount.millisatoshis(from: try invoice(prefix: "lnbc")))
+  }
+
+  func testLightningAddressPrefersLud16AndDecodesLud06() throws {
+    let lud06URL = "https://pay.example/lnurl"
+    let lud06 = try Bech32Codec.encode(
+      humanReadablePart: "lnurl",
+      data: try XCTUnwrap(lud06URL.data(using: .utf8))
+    )
+
+    XCTAssertEqual(
+      LightningAddress.endpointURL(lud16: "Alice@Example.com", lud06: lud06)?.absoluteString,
+      "https://example.com/.well-known/lnurlp/alice"
+    )
+    XCTAssertEqual(
+      LightningAddress.endpointURL(lud16: "", lud06: lud06)?.absoluteString,
+      lud06URL
+    )
+    XCTAssertNil(LightningAddress.endpointURL(lud16: "not-an-address", lud06: "not-lnurl"))
+    XCTAssertNil(LightningAddress.endpointURL(lud16: "alice@localhost", lud06: ""))
+
+    let localLud06 = try Bech32Codec.encode(
+      humanReadablePart: "lnurl",
+      data: try XCTUnwrap("https://127.0.0.1/pay".data(using: .utf8))
+    )
+    XCTAssertNil(LightningAddress.endpointURL(lud16: "", lud06: localLud06))
+  }
+
+  func testValidatedReceiptAcceptsAuthorizedProviderAndMatchingAmount() throws {
+    let receipt = try makeReceipt(requestedAmount: "1000", invoicePrefix: "lnbc10n")
+    let providerPublicKey = try publicKey(for: providerPrivateKey)
+
+    let result = try XCTUnwrap(
+      ZapReceiptParser.validatedReceipt(
+        from: receipt,
+        authorizedProviderPublicKey: providerPublicKey
+      )
+    )
+
+    XCTAssertEqual(result.eventID, receipt.id)
+    XCTAssertEqual(result.targetEventID, targetEventID)
+    XCTAssertEqual(result.targetPublicKey, try publicKey(for: targetPrivateKey))
+    XCTAssertEqual(result.senderPublicKey, try publicKey(for: senderPrivateKey))
+    XCTAssertEqual(result.providerPublicKey, providerPublicKey)
+    XCTAssertEqual(result.amountMillisatoshis, 1_000)
+    XCTAssertEqual(result.comment, "nice post")
+    XCTAssertFalse(result.isAnonymous)
+  }
+
+  func testValidatedReceiptRejectsUnauthorizedProvider() throws {
+    let receipt = try makeReceipt(requestedAmount: "1000", invoicePrefix: "lnbc10n")
+
+    XCTAssertNil(
+      ZapReceiptParser.validatedReceipt(
+        from: receipt,
+        authorizedProviderPublicKey: try publicKey(for: otherProviderPrivateKey)
+      )
+    )
+  }
+
+  func testValidatedReceiptRejectsInvoiceAmountMismatch() throws {
+    let receipt = try makeReceipt(requestedAmount: "2000", invoicePrefix: "lnbc10n")
+
+    XCTAssertNil(
+      ZapReceiptParser.validatedReceipt(
+        from: receipt,
+        authorizedProviderPublicKey: try publicKey(for: providerPrivateKey)
+      )
+    )
+  }
+
+  func testTargetLookupRejectsReceiptWithMismatchedTarget() throws {
+    let receipt = try makeReceipt(
+      requestedAmount: "1000",
+      invoicePrefix: "lnbc10n",
+      receiptTargetPublicKey: try publicKey(for: otherProviderPrivateKey)
+    )
+
+    XCTAssertNil(ZapReceiptParser.targetPublicKey(in: receipt))
+  }
+
+  func testTargetLookupRejectsReceiptWithInvalidSignature() throws {
+    let receipt = try makeReceipt(requestedAmount: "1000", invoicePrefix: "lnbc10n")
+    let encodedReceipt = try JSONEncoder().encode(receipt)
+    var object = try XCTUnwrap(
+      JSONSerialization.jsonObject(with: encodedReceipt) as? [String: Any]
+    )
+    object["sig"] = String(repeating: "0", count: 128)
+    let tamperedData = try JSONSerialization.data(withJSONObject: object)
+    let tamperedReceipt = try JSONDecoder().decode(Event.self, from: tamperedData)
+
+    XCTAssertNil(ZapReceiptParser.targetPublicKey(in: tamperedReceipt))
+  }
+
+  func testAnonymousReceiptDoesNotExposeRequestComment() throws {
+    let receipt = try makeReceipt(
+      requestedAmount: "1000",
+      invoicePrefix: "lnbc10n",
+      isAnonymous: true
+    )
+    let result = try XCTUnwrap(
+      ZapReceiptParser.validatedReceipt(
+        from: receipt,
+        authorizedProviderPublicKey: try publicKey(for: providerPrivateKey)
+      )
+    )
+
+    XCTAssertTrue(result.isAnonymous)
+    XCTAssertEqual(result.comment, "")
+  }
+
+  private func makeReceipt(
+    requestedAmount: String,
+    invoicePrefix: String,
+    receiptTargetPublicKey: String? = nil,
+    isAnonymous: Bool = false
+  ) throws -> Event {
+    let targetPublicKey = try publicKey(for: targetPrivateKey)
+    var requestTags = [
+      EventTag(id: "p", otherInformation: targetPublicKey),
+      EventTag(id: "e", otherInformation: targetEventID),
+      EventTag(id: "amount", otherInformation: requestedAmount),
+    ]
+    if isAnonymous {
+      requestTags.append(EventTag(id: "anon"))
+    }
+
+    let request = try NostrEventFactory.signedEvent(
+      privateKeyHex: senderPrivateKey,
+      kind: .custom(9734),
+      tags: requestTags,
+      content: "nice post",
+      createdAt: Timestamp(date: Date(timeIntervalSince1970: 1_700_000_000))
+    )
+    let encodedRequest = try JSONEncoder().encode(request)
+    let description = try XCTUnwrap(String(data: encodedRequest, encoding: .utf8))
+
+    return try NostrEventFactory.signedEvent(
+      privateKeyHex: providerPrivateKey,
+      kind: .custom(9735),
+      tags: [
+        EventTag(
+          id: "p",
+          otherInformation: receiptTargetPublicKey ?? targetPublicKey
+        ),
+        EventTag(id: "e", otherInformation: targetEventID),
+        EventTag(id: "bolt11", otherInformation: try invoice(prefix: invoicePrefix)),
+        EventTag(id: "description", otherInformation: description),
+      ],
+      content: "",
+      createdAt: Timestamp(date: Date(timeIntervalSince1970: 1_700_000_001))
+    )
+  }
+
+  func testZapSendersAreGroupedByPersonSortedByAmountAndAnonymousReceiptsAreFolded() {
+    let alice = String(repeating: "a", count: 64)
+    let bob = String(repeating: "b", count: 64)
+    let summaries = ZapSenderAggregation.grouped(
+      senderPublicKeys: [alice, bob, alice, "anon-1", "anon-2"],
+      amountsMillisatoshis: [2_000, 9_000, 1_000, 500, 500],
+      anonymousFlags: [false, false, false, true, true]
+    )
+
+    XCTAssertEqual(summaries.map(\.publicKey), [bob, alice, ""])
+    XCTAssertEqual(summaries.map(\.zapCount), [1, 2, 2])
+    XCTAssertEqual(summaries.map(\.amountSatoshis), [9, 3, 1])
+    XCTAssertEqual(summaries.map(\.isAnonymous), [false, false, true])
+  }
+
+  private func invoice(prefix: String) throws -> String {
+    try Bech32Codec.encode(humanReadablePart: prefix, data: Data([1, 2, 3]))
+  }
+
+  private func publicKey(for privateKey: String) throws -> String {
+    try XCTUnwrap(privkey_to_pubkey(privkey: privateKey))
+  }
+}

@@ -1,0 +1,1795 @@
+---
+import type { LandingCopy } from "../i18n";
+import { site } from "../config";
+
+interface Props {
+  copy: LandingCopy;
+}
+
+const { copy } = Astro.props;
+
+const scenes = [
+  {
+    id: "one",
+    loop: "/scroll/AA.mp4",
+    poster: "/scroll/A.jpg",
+    ...copy.scenes[0],
+  },
+  {
+    id: "many",
+    loop: "/scroll/BB.mp4",
+    poster: "/scroll/B.jpg",
+    ...copy.scenes[1],
+  },
+  {
+    id: "together",
+    loop: "/scroll/CC.mp4",
+    poster: "/scroll/C.jpg",
+    ...copy.scenes[2],
+  },
+  {
+    id: "network",
+    loop: "/scroll/XX.mp4",
+    poster: "/scroll/X.jpg",
+    ...copy.scenes[3],
+  },
+] as const;
+
+const transitions = [
+  { from: 0, to: 1, src: "/scroll/AB.mp4" },
+  { from: 1, to: 0, src: "/scroll/BA.mp4" },
+  { from: 1, to: 2, src: "/scroll/BC.mp4" },
+  { from: 2, to: 1, src: "/scroll/CB.mp4" },
+  { from: 1, to: 3, src: "/scroll/BX.mp4" },
+  { from: 3, to: 1, src: "/scroll/XB.mp4" },
+] as const;
+---
+
+<main
+  class="dot-world"
+  data-dot-world
+  data-scene="0"
+  data-phase="loop"
+  data-scene-status-template={copy.ui.sceneStatus}
+  data-moving-status-template={copy.ui.movingStatus}
+  data-sound-on-label={copy.ui.soundOn}
+  data-sound-off-label={copy.ui.soundOff}
+  aria-labelledby="dot-world-title"
+>
+  <div class="dot-world__media" aria-hidden="true">
+    {
+      scenes.map((scene, index) => (
+        <img
+          class:list={[
+            "dot-world__poster",
+            index === 0 && "is-active",
+          ]}
+          data-world-poster={index}
+          src={scene.poster}
+          alt=""
+          width="1920"
+          height="1080"
+          loading={index === 0 ? "eager" : "lazy"}
+          decoding="async"
+          fetchpriority={index === 0 ? "high" : "auto"}
+        />
+      ))
+    }
+
+    {
+      scenes.map((scene, index) => (
+        <video
+          class:list={[
+            "dot-world__video",
+            "dot-world__loop",
+            index === 0 && "is-active",
+          ]}
+          data-world-loop={index}
+          muted
+          playsinline
+          loop
+          autoplay={index === 0}
+          preload={index < 2 ? "auto" : "metadata"}
+          poster={scene.poster}
+          disablepictureinpicture
+          controlslist="nodownload nofullscreen noremoteplayback"
+        >
+          <source src={scene.loop} type="video/mp4" />
+        </video>
+      ))
+    }
+
+    {
+      transitions.map((transition, index) => (
+        <video
+          class="dot-world__video dot-world__transition"
+          data-world-transition={index}
+          data-from={transition.from}
+          data-to={transition.to}
+          muted
+          playsinline
+          preload={index === 0 ? "auto" : "metadata"}
+          disablepictureinpicture
+          controlslist="nodownload nofullscreen noremoteplayback"
+        >
+          <source src={transition.src} type="video/mp4" />
+        </video>
+      ))
+    }
+
+    <div class="dot-world__veil"></div>
+  </div>
+
+  <div class="dot-world__copy">
+    {
+      scenes.map((scene, index) => (
+        <section
+          class:list={[
+            "dot-world__scene",
+            `dot-world__scene--${scene.id}`,
+            index === 0 && "is-active",
+          ]}
+          data-world-copy={index}
+          aria-hidden={index === 0 ? "false" : "true"}
+        >
+          {index === 0 ? (
+            <h1 id="dot-world-title">{scene.heading}</h1>
+          ) : (
+            <h2>{scene.heading}</h2>
+          )}
+          {scene.body && <p>{scene.body}</p>}
+          {(index === 0 || index === 2) && (
+            <>
+              <a
+                class:list={[
+                  "dot-world__app-store",
+                  index === 0 && "dot-world__app-store--primary",
+                ]}
+                href={site.appStoreURL}
+                aria-label={copy.ui.appStoreLabel}
+                tabindex={index === 0 ? 0 : -1}
+              >
+                <img src={copy.badge} alt={copy.ui.appStoreAlt} height="48" />
+              </a>
+              {index === 0 && (
+                <p class="dot-world__cta-note">{copy.ui.signupNote}</p>
+              )}
+            </>
+          )}
+        </section>
+      ))
+    }
+  </div>
+
+  <nav class="dot-world__controls" aria-label={copy.ui.sceneNavigation}>
+    {
+      [
+        ["up", copy.ui.previousScene],
+        ["down", copy.ui.nextScene],
+        ["left", copy.ui.returnToCommunities],
+        ["right", copy.ui.exploreNetwork],
+      ].map(([direction, label]) => (
+        <button
+          class:list={["dot-world__control", `is-${direction}`]}
+          type="button"
+          data-world-control={direction}
+          aria-label={label}
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path class="dot-world__caret-base" d="M4 8 12 16 20 8"></path>
+            <path class="dot-world__caret-shimmer" d="M4 8 12 16 20 8"></path>
+          </svg>
+        </button>
+      ))
+    }
+  </nav>
+
+  <button
+    class="dot-world__sound-toggle"
+    type="button"
+    data-sound-toggle
+    aria-label={copy.ui.soundOn}
+    aria-pressed="false"
+  >
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M4 9v6h4l5 4V5L8 9H4Z"></path>
+      <path class="sound-off" d="m17 9 4 6m0-6-4 6"></path>
+      <path class="sound-on sound-on--near" d="M16.5 9.4a4 4 0 0 1 0 5.2"></path>
+      <path class="sound-on" d="M19 7a7 7 0 0 1 0 10"></path>
+    </svg>
+  </button>
+
+  <p class="visually-hidden" data-world-status aria-live="polite">
+    {copy.ui.sceneStatus
+      .replace("{current}", "1")
+      .replace("{total}", String(scenes.length))}
+  </p>
+</main>
+
+<script is:inline data-astro-rerun>
+  (() => {
+    const world = document.querySelector("[data-dot-world]");
+    if (!(world instanceof HTMLElement) || world.dataset.ready === "true") return;
+
+    world.dataset.ready = "true";
+
+    const controller = new AbortController();
+    const { signal } = controller;
+    const loopVideos = Array.from(world.querySelectorAll("[data-world-loop]"));
+    const transitionVideos = Array.from(
+      world.querySelectorAll("[data-world-transition]"),
+    );
+    const posters = Array.from(world.querySelectorAll("[data-world-poster]"));
+    const copies = Array.from(world.querySelectorAll("[data-world-copy]"));
+    const allVideos = [...loopVideos, ...transitionVideos];
+    const directionControls = Array.from(
+      world.querySelectorAll("[data-world-control]"),
+    );
+    const soundToggle = world.querySelector("[data-sound-toggle]");
+    const status = world.querySelector("[data-world-status]");
+    const sceneStatusTemplate = world.dataset.sceneStatusTemplate ??
+      "Scene {current} of {total}";
+    const movingStatusTemplate = world.dataset.movingStatusTemplate ??
+      "Moving to scene {current}";
+    const soundOnLabel = world.dataset.soundOnLabel ?? "Turn sound on";
+    const soundOffLabel = world.dataset.soundOffLabel ?? "Mute sound";
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const transitionMap = new Map(
+      transitionVideos.map((video) => [
+        `${video.dataset.from}-${video.dataset.to}`,
+        video,
+      ]),
+    );
+    const primaryRoute = [0, 1, 2];
+    const sceneDirections = new Map([
+      [0, ["down"]],
+      [1, ["up", "down", "right"]],
+      [2, ["up"]],
+      [3, ["left"]],
+    ]);
+
+    let currentScene = 0;
+    let phase = "loop";
+    let pendingDirection = 0;
+    let boundaryFrame = 0;
+    let copyCueFrame = 0;
+    let activeMedia = loopVideos[0];
+    let wheelDistance = 0;
+    let wheelDirection = 0;
+    let wheelAxis = "";
+    let wheelReset = 0;
+    let touchStartX = null;
+    let touchStartY = null;
+    let cooldownUntil = 0;
+    let soundEnabled = false;
+    let soundscape = null;
+
+    const sleep = (duration) =>
+      new Promise((resolve) => window.setTimeout(resolve, duration));
+
+    const formatMessage = (template, values) =>
+      Object.entries(values).reduce(
+        (message, [key, value]) => message.replaceAll(`{${key}}`, value),
+        template,
+      );
+
+    const play = async (video) => {
+      if (!(video instanceof HTMLVideoElement)) return;
+      try {
+        await video.play();
+      } catch {
+        // A later wheel, touch, or keyboard gesture will retry playback.
+      }
+    };
+
+    const createSoundscape = () => {
+      const AudioContextClass = window.AudioContext;
+      if (!AudioContextClass) return null;
+
+      const context = new AudioContextClass({ latencyHint: "playback" });
+      const master = context.createGain();
+      const compressor = context.createDynamicsCompressor();
+      const ambienceBus = context.createGain();
+      const toneBus = context.createGain();
+      const toneDry = context.createGain();
+      const toneSend = context.createGain();
+      const ambienceSend = context.createGain();
+      const reverb = context.createConvolver();
+      const reverbGain = context.createGain();
+
+      master.gain.value = 0;
+      compressor.threshold.value = -19;
+      compressor.knee.value = 16;
+      compressor.ratio.value = 3;
+      compressor.attack.value = 0.025;
+      compressor.release.value = 0.3;
+      ambienceBus.gain.value = 0.72;
+      toneBus.gain.value = 0.8;
+      toneDry.gain.value = 0.76;
+      toneSend.gain.value = 0.54;
+      ambienceSend.gain.value = 0.1;
+      reverbGain.gain.value = 0.32;
+
+      master.connect(compressor);
+      compressor.connect(context.destination);
+      ambienceBus.connect(master);
+      ambienceBus.connect(ambienceSend);
+      ambienceSend.connect(reverb);
+      toneBus.connect(toneDry);
+      toneBus.connect(toneSend);
+      toneDry.connect(master);
+      toneSend.connect(reverb);
+      reverb.connect(reverbGain);
+      reverbGain.connect(master);
+
+      const impulseLength = Math.floor(context.sampleRate * 2.4);
+      const impulse = context.createBuffer(2, impulseLength, context.sampleRate);
+      for (let channel = 0; channel < impulse.numberOfChannels; channel += 1) {
+        const data = impulse.getChannelData(channel);
+        for (let index = 0; index < data.length; index += 1) {
+          const envelope = Math.pow(1 - index / data.length, 3.1);
+          data[index] = (Math.random() * 2 - 1) * envelope;
+        }
+      }
+      reverb.buffer = impulse;
+
+      const noiseLength = Math.floor(context.sampleRate * 4);
+      const noise = context.createBuffer(2, noiseLength, context.sampleRate);
+      for (let channel = 0; channel < noise.numberOfChannels; channel += 1) {
+        const data = noise.getChannelData(channel);
+        let smooth = 0;
+        for (let index = 0; index < data.length; index += 1) {
+          const white = Math.random() * 2 - 1;
+          smooth = smooth * 0.965 + white * 0.035;
+          data[index] = white * 0.23 + smooth * 1.7;
+        }
+      }
+
+      const windSource = context.createBufferSource();
+      const windFilter = context.createBiquadFilter();
+      const windPanner = context.createStereoPanner();
+      const windGain = context.createGain();
+      windSource.buffer = noise;
+      windSource.loop = true;
+      windSource.playbackRate.value = 0.72;
+      windFilter.type = "lowpass";
+      windFilter.frequency.value = 760;
+      windFilter.Q.value = 0.72;
+      windPanner.pan.value = -0.12;
+      windGain.gain.value = 0.015;
+      windSource.connect(windFilter);
+      windFilter.connect(windPanner);
+      windPanner.connect(windGain);
+      windGain.connect(ambienceBus);
+      windSource.start();
+
+      const grassSource = context.createBufferSource();
+      const grassFilter = context.createBiquadFilter();
+      const grassPanner = context.createStereoPanner();
+      const grassGain = context.createGain();
+      grassSource.buffer = noise;
+      grassSource.loop = true;
+      grassSource.playbackRate.value = 1.17;
+      grassFilter.type = "bandpass";
+      grassFilter.frequency.value = 4200;
+      grassFilter.Q.value = 0.55;
+      grassGain.gain.value = 0.0035;
+      grassSource.connect(grassFilter);
+      grassFilter.connect(grassPanner);
+      grassPanner.connect(grassGain);
+      grassGain.connect(ambienceBus);
+      grassSource.start();
+
+      const windLfo = context.createOscillator();
+      const windDepth = context.createGain();
+      windLfo.type = "sine";
+      windLfo.frequency.value = 0.068;
+      windDepth.gain.value = 0.003;
+      windLfo.connect(windDepth);
+      windDepth.connect(windGain.gain);
+      windLfo.start();
+
+      const padFilter = context.createBiquadFilter();
+      const padGain = context.createGain();
+      padFilter.type = "lowpass";
+      padFilter.frequency.value = 1750;
+      padFilter.Q.value = 0.45;
+      padGain.gain.value = 0.42;
+      padFilter.connect(padGain);
+      padGain.connect(toneBus);
+
+      const padLfo = context.createOscillator();
+      const padDepth = context.createGain();
+      padLfo.type = "sine";
+      padLfo.frequency.value = 0.052;
+      padDepth.gain.value = 0.024;
+      padLfo.connect(padDepth);
+      padDepth.connect(padGain.gain);
+      padLfo.start();
+
+      const padVoices = Array.from({ length: 4 }, (_, index) => {
+        const oscillator = context.createOscillator();
+        const gain = context.createGain();
+        oscillator.type = index % 2 === 0 ? "sine" : "triangle";
+        oscillator.frequency.value = 110 * (index + 1);
+        oscillator.detune.value = index % 2 === 0 ? -3 : 3;
+        gain.gain.value = index % 2 === 0 ? 0.018 : 0.011;
+        oscillator.connect(gain);
+        gain.connect(padFilter);
+        oscillator.start();
+        return { oscillator, gain };
+      });
+
+      const scores = [
+        {
+          pad: [146.83, 220, 293.66, 329.63],
+          chord: [146.83, 220, 293.66, 369.99],
+          motif: [293.66, 329.63, 440],
+        },
+        {
+          pad: [98, 146.83, 220, 246.94],
+          chord: [98, 196, 246.94, 293.66],
+          motif: [293.66, 392, 440],
+        },
+        {
+          pad: [110, 164.81, 246.94, 277.18],
+          chord: [110, 220, 277.18, 329.63],
+          motif: [329.63, 440, 554.37],
+        },
+        {
+          pad: [123.47, 185, 246.94, 293.66],
+          chord: [123.47, 246.94, 293.66, 369.99],
+          motif: [246.94, 369.99, 493.88],
+        },
+      ];
+
+      let active = false;
+      let moving = false;
+      let scene = 0;
+      let motifTimer = 0;
+      let rustleTimer = 0;
+      let suspendTimer = 0;
+      const transientOscillators = new Set();
+
+      const tryCancel = (parameter, when = context.currentTime) => {
+        try {
+          if (typeof parameter.cancelAndHoldAtTime === "function") {
+            parameter.cancelAndHoldAtTime(when);
+          } else {
+            parameter.cancelScheduledValues(when);
+          }
+        } catch {
+          try {
+            parameter.cancelScheduledValues(0);
+          } catch {
+            // Firefox can refuse to cancel an in-progress value curve.
+          }
+        }
+      };
+
+      const trySet = (parameter, value) => {
+        try {
+          parameter.value = value;
+        } catch {
+          // Leave the current audible value in place.
+        }
+      };
+
+      const ramp = (parameter, value, duration = 0.8) => {
+        const now = context.currentTime;
+        tryCancel(parameter, now);
+        try {
+          parameter.linearRampToValueAtTime(value, now + Math.max(0.05, duration));
+        } catch {
+          trySet(parameter, value);
+        }
+      };
+
+      const envelope = (parameter, peak, settle, riseDuration, fadeDuration) => {
+        const now = context.currentTime;
+        const riseEnd = now + Math.max(0.05, riseDuration);
+        const settleEnd = riseEnd + Math.max(0.05, fadeDuration);
+        tryCancel(parameter, now);
+        try {
+          parameter.linearRampToValueAtTime(peak, riseEnd);
+          parameter.linearRampToValueAtTime(settle, settleEnd);
+        } catch {
+          trySet(parameter, settle);
+        }
+      };
+
+      const setPad = (nextScene, duration = 1.8) => {
+        const score = scores[nextScene] ?? scores[0];
+        const now = context.currentTime;
+        padVoices.forEach((voice, index) => {
+          tryCancel(voice.oscillator.frequency, now);
+          try {
+            voice.oscillator.frequency.exponentialRampToValueAtTime(
+              score.pad[index],
+              now + duration,
+            );
+          } catch {
+            trySet(voice.oscillator.frequency, score.pad[index]);
+          }
+        });
+      };
+
+      const playTone = (
+        frequency,
+        when = context.currentTime,
+        strength = 1,
+        duration = 7,
+        pan = 0,
+      ) => {
+        if (!active) return;
+
+        const panner = context.createStereoPanner();
+        panner.pan.setValueAtTime(Math.max(-0.72, Math.min(0.72, pan)), when);
+        panner.connect(toneBus);
+        const partials = [
+          [1, 0.032, duration],
+          [2.005, 0.0075, duration * 0.62],
+          [3.01, 0.0026, duration * 0.38],
+        ];
+        let remaining = partials.length;
+
+        partials.forEach(([multiple, level, partialDuration]) => {
+          const oscillator = context.createOscillator();
+          const gain = context.createGain();
+          oscillator.type = "sine";
+          oscillator.frequency.setValueAtTime(frequency * multiple, when);
+          gain.gain.setValueAtTime(0.0001, when);
+          gain.gain.exponentialRampToValueAtTime(
+            Math.max(0.0002, level * strength),
+            when + 0.085,
+          );
+          gain.gain.setTargetAtTime(
+            0.0001,
+            when + 0.11,
+            Math.max(0.45, partialDuration / 4.8),
+          );
+          oscillator.connect(gain);
+          gain.connect(panner);
+          transientOscillators.add(oscillator);
+          oscillator.addEventListener(
+            "ended",
+            () => {
+              transientOscillators.delete(oscillator);
+              oscillator.disconnect();
+              gain.disconnect();
+              remaining -= 1;
+              if (remaining === 0) panner.disconnect();
+            },
+            { once: true },
+          );
+          oscillator.start(when);
+          oscillator.stop(when + partialDuration + 0.35);
+        });
+      };
+
+      const playChord = (nextScene, strength = 0.72) => {
+        const score = scores[nextScene] ?? scores[0];
+        const now = context.currentTime + 0.07;
+        score.chord.forEach((frequency, index) => {
+          const pan = (index / Math.max(1, score.chord.length - 1) - 0.5) * 0.7;
+          playTone(frequency, now + index * 0.12, strength, 8.5 - index * 0.55, pan);
+        });
+      };
+
+      const stopTransientTones = () => {
+        const stopAt = context.currentTime + 0.04;
+        transientOscillators.forEach((oscillator) => {
+          try {
+            oscillator.stop(stopAt);
+          } catch {
+            // The oscillator may already have reached its scheduled stop.
+          }
+        });
+      };
+
+      const clearSchedulers = () => {
+        window.clearTimeout(motifTimer);
+        window.clearTimeout(rustleTimer);
+      };
+
+      const scheduleRustle = () => {
+        window.clearTimeout(rustleTimer);
+        if (!active) return;
+        rustleTimer = window.setTimeout(() => {
+          if (!active || moving) {
+            scheduleRustle();
+            return;
+          }
+          const now = context.currentTime;
+          const baseline = 0.0035;
+          const peak = 0.0065 + Math.random() * 0.0035;
+          tryCancel(grassGain.gain, now);
+          try {
+            grassGain.gain.linearRampToValueAtTime(peak, now + 2.2);
+            grassGain.gain.linearRampToValueAtTime(baseline, now + 5.8);
+          } catch {
+            trySet(grassGain.gain, baseline);
+          }
+          try {
+            grassPanner.pan.setTargetAtTime(Math.random() * 1.1 - 0.55, now, 1.4);
+          } catch {
+            trySet(grassPanner.pan, 0);
+          }
+          scheduleRustle();
+        }, 5200 + Math.random() * 4800);
+      };
+
+      const scheduleMotif = () => {
+        window.clearTimeout(motifTimer);
+        if (!active) return;
+        motifTimer = window.setTimeout(() => {
+          if (!active || moving) {
+            scheduleMotif();
+            return;
+          }
+          const score = scores[scene] ?? scores[0];
+          const note = score.motif[Math.floor(Math.random() * score.motif.length)];
+          const now = context.currentTime;
+
+          if (Math.random() < 0.3) {
+            const raisedNote = note * 2 ** (1 / 12);
+            [note, note, note, raisedNote, raisedNote].forEach((frequency, index) => {
+              playTone(
+                frequency,
+                now + [0, 0.58, 1.16, 1.92, 2.5][index],
+                index < 3 ? 0.13 : 0.16,
+                4.2,
+                (index - 2) * 0.09,
+              );
+            });
+          } else {
+            playTone(note, now, 0.22, 6.4, Math.random() * 0.8 - 0.4);
+          }
+          scheduleMotif();
+        }, 7200 + Math.random() * 5200);
+      };
+
+      const settleEnvironment = (duration = 2.8) => {
+        ramp(windGain.gain, 0.015, duration);
+        ramp(windFilter.frequency, 760, duration);
+        ramp(grassGain.gain, 0.0035, duration);
+        ramp(padFilter.frequency, 1750, duration);
+      };
+
+      const resume = async (nextScene, announce = true) => {
+        active = true;
+        moving = false;
+        scene = nextScene;
+        window.clearTimeout(suspendTimer);
+        await context.resume();
+        setPad(scene, 1.1);
+        settleEnvironment(1.8);
+        ramp(master.gain, 0.72, 2.6);
+        scheduleRustle();
+        scheduleMotif();
+        if (announce) playChord(scene, 0.64);
+      };
+
+      const suspend = () => {
+        active = false;
+        clearSchedulers();
+        stopTransientTones();
+        ramp(master.gain, 0, 0.28);
+        window.clearTimeout(suspendTimer);
+        suspendTimer = window.setTimeout(() => {
+          if (!active && context.state === "running") context.suspend();
+        }, 340);
+      };
+
+      const prepareTravel = (direction) => {
+        if (!active) return;
+        const score = scores[scene] ?? scores[0];
+        const pan = direction === "left" ? -0.48 : direction === "right" ? 0.48 : 0;
+        playTone(score.motif[0], context.currentTime, 0.16, 3.2, pan);
+        ramp(windGain.gain, 0.024, 1.8);
+        ramp(windFilter.frequency, 1050, 1.8);
+        ramp(grassGain.gain, 0.006, 1.6);
+      };
+
+      const beginTransition = (direction, nextScene, duration = 5) => {
+        if (!active) return;
+        moving = true;
+        const safeDuration = Math.max(2, Math.min(6, duration));
+        const score = scores[nextScene] ?? scores[0];
+        const pan = direction > 0 ? 0.42 : -0.42;
+        const now = context.currentTime;
+        const windPeak = 0.043;
+        const windFilterPeak = 1450;
+        const grassPeak = 0.011;
+        const padFilterPeak = 2300;
+        const riseDuration = Math.max(1.8, safeDuration * 0.42);
+        const grassRiseDuration = Math.max(1.6, safeDuration * 0.38);
+        const fadeDuration = Math.max(0.75, safeDuration * 0.3);
+
+        envelope(windGain.gain, windPeak, 0.0155, riseDuration, fadeDuration);
+        envelope(windFilter.frequency, windFilterPeak, 820, riseDuration, fadeDuration);
+        envelope(grassGain.gain, grassPeak, 0.004, grassRiseDuration, fadeDuration);
+        envelope(padFilter.frequency, padFilterPeak, 1800, riseDuration, fadeDuration);
+        setPad(nextScene, safeDuration * 0.72);
+
+        [0.08, 0.4, 0.63, 0.79].forEach((position, index) => {
+          playTone(
+            score.chord[index % score.chord.length],
+            now + safeDuration * position,
+            0.28 + index * 0.035,
+            4.6,
+            pan * (0.35 + position),
+          );
+        });
+      };
+
+      const arrive = (nextScene) => {
+        scene = nextScene;
+        moving = false;
+        setPad(scene, 1.45);
+        settleEnvironment(3);
+        if (active) {
+          playChord(scene, 0.76);
+          scheduleRustle();
+          scheduleMotif();
+        }
+      };
+
+      const destroy = () => {
+        active = false;
+        clearSchedulers();
+        window.clearTimeout(suspendTimer);
+        stopTransientTones();
+        windSource.stop();
+        grassSource.stop();
+        windLfo.stop();
+        padLfo.stop();
+        padVoices.forEach(({ oscillator }) => oscillator.stop());
+        context.close();
+      };
+
+      return {
+        resume,
+        suspend,
+        prepareTravel,
+        beginTransition,
+        arrive,
+        destroy,
+        get state() {
+          return context.state;
+        },
+      };
+    };
+
+    const updateSoundToggle = () => {
+      world.dataset.sound = soundEnabled ? "on" : "off";
+
+      allVideos.forEach((video) => {
+        if (!(video instanceof HTMLVideoElement)) return;
+        video.muted = true;
+      });
+
+      if (soundToggle instanceof HTMLButtonElement) {
+        soundToggle.setAttribute("aria-pressed", String(soundEnabled));
+        soundToggle.setAttribute(
+          "aria-label",
+          soundEnabled ? soundOffLabel : soundOnLabel,
+        );
+      }
+    };
+
+    const setSound = async (enabled) => {
+      soundEnabled = enabled;
+      updateSoundToggle();
+
+      if (enabled) {
+        soundscape ??= createSoundscape();
+        if (!soundscape) {
+          soundEnabled = false;
+          updateSoundToggle();
+          return;
+        }
+        try {
+          await soundscape.resume(currentScene);
+          if (!soundEnabled) {
+            soundscape.suspend();
+            return;
+          }
+          world.dataset.audioState = soundscape.state;
+        } catch {
+          soundEnabled = false;
+          soundscape.suspend();
+          updateSoundToggle();
+        }
+      } else {
+        soundscape?.suspend();
+        world.dataset.audioState = "suspended";
+      }
+    };
+
+    const ensureReady = async (video) => {
+      if (!(video instanceof HTMLVideoElement) || video.readyState >= 2) return;
+
+      video.preload = "auto";
+      video.load();
+
+      await Promise.race([
+        new Promise((resolve) =>
+          video.addEventListener("loadeddata", resolve, { once: true, signal }),
+        ),
+        sleep(2400),
+      ]);
+    };
+
+    const setActiveMedia = (next) => {
+      if (!(next instanceof HTMLElement) || activeMedia === next) return;
+
+      const previous = activeMedia;
+      activeMedia = next;
+      next.classList.add("is-active");
+      window.setTimeout(() => previous?.classList.remove("is-active"), 120);
+    };
+
+    const setCopy = (index) => {
+      copies.forEach((copy, copyIndex) => {
+        const active = copyIndex === index;
+        copy.classList.toggle("is-active", active);
+        copy.setAttribute("aria-hidden", active ? "false" : "true");
+        copy.querySelectorAll(".dot-world__app-store").forEach((link) => {
+          link.tabIndex = active ? 0 : -1;
+        });
+      });
+    };
+
+    const setPoster = (index) => {
+      posters.forEach((poster, posterIndex) => {
+        poster.classList.toggle("is-active", posterIndex === index);
+      });
+    };
+
+    const showDirectionControls = (directions, interactive = true) => {
+      const visibleDirections = new Set(directions);
+
+      directionControls.forEach((button) => {
+        if (!(button instanceof HTMLButtonElement)) return;
+        const visible = visibleDirections.has(button.dataset.worldControl);
+        button.style.opacity = visible ? "1" : "0";
+        button.style.visibility = visible ? "visible" : "hidden";
+        button.style.pointerEvents = visible && interactive ? "auto" : "none";
+        button.tabIndex = visible && interactive ? 0 : -1;
+        button.setAttribute("aria-hidden", String(!visible));
+      });
+    };
+
+    const announceScene = () => {
+      world.dataset.scene = String(currentScene);
+      showDirectionControls(sceneDirections.get(currentScene) ?? []);
+      document.body.classList.toggle(
+        "is-final-scene",
+        currentScene === 2,
+      );
+      if (status) {
+        status.textContent = formatMessage(sceneStatusTemplate, {
+          current: String(currentScene + 1),
+          total: String(loopVideos.length),
+        });
+      }
+    };
+
+    const warmScene = (index) => {
+      if (index < 0 || index >= loopVideos.length) return;
+      const loop = loopVideos[index];
+      if (loop instanceof HTMLVideoElement && loop.readyState === 0) {
+        loop.preload = "auto";
+        loop.load();
+      }
+
+      transitionVideos.forEach((transition) => {
+        if (
+          !(transition instanceof HTMLVideoElement) ||
+          Number(transition.dataset.from) !== index
+        ) {
+          return;
+        }
+
+        if (transition instanceof HTMLVideoElement && transition.readyState === 0) {
+          transition.preload = "auto";
+          transition.load();
+        }
+
+        const targetLoop = loopVideos[Number(transition.dataset.to)];
+        if (targetLoop instanceof HTMLVideoElement && targetLoop.readyState === 0) {
+          targetLoop.preload = "auto";
+          targetLoop.load();
+        }
+      });
+    };
+
+    const finishTransition = async (nextScene, transition, nextLoop) => {
+      if (!(nextLoop instanceof HTMLVideoElement)) return;
+
+      currentScene = nextScene;
+      setPoster(currentScene);
+      warmScene(currentScene);
+      await play(nextLoop);
+
+      await new Promise((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(resolve)),
+      );
+
+      activeMedia = nextLoop;
+      transition.classList.remove("is-active");
+      setCopy(currentScene);
+      announceScene();
+      soundscape?.arrive(currentScene);
+
+      phase = "loop";
+      world.dataset.phase = phase;
+      cooldownUntil = performance.now() + 520;
+
+      window.setTimeout(() => {
+        if (!transition.classList.contains("is-active")) {
+          transition.currentTime = 0;
+        }
+      }, 140);
+    };
+
+    const revealCopyNearLanding = (nextScene, transition) => {
+      const watch = () => {
+        if (phase !== "transition" || activeMedia !== transition) return;
+
+        const duration = transition.duration;
+        if (
+          Number.isFinite(duration) &&
+          duration - transition.currentTime <= 0.72
+        ) {
+          setCopy(nextScene);
+          return;
+        }
+
+        copyCueFrame = requestAnimationFrame(watch);
+      };
+
+      cancelAnimationFrame(copyCueFrame);
+      copyCueFrame = requestAnimationFrame(watch);
+    };
+
+    const startTransition = async (direction) => {
+      if (phase !== "loop") return;
+
+      const nextScene = currentScene + direction;
+      const transition = transitionMap.get(`${currentScene}-${nextScene}`);
+      const currentLoop = loopVideos[currentScene];
+      const nextLoop = loopVideos[nextScene];
+      if (
+        !(transition instanceof HTMLVideoElement) ||
+        !(currentLoop instanceof HTMLVideoElement) ||
+        !(nextLoop instanceof HTMLVideoElement)
+      ) {
+        return;
+      }
+
+      phase = "transition";
+      pendingDirection = 0;
+      world.dataset.phase = phase;
+      document.body.classList.remove("is-final-scene");
+      setCopy(-1);
+      currentLoop.pause();
+      cancelAnimationFrame(boundaryFrame);
+
+      warmScene(nextScene);
+      await Promise.all([ensureReady(transition), ensureReady(nextLoop)]);
+
+      try {
+        transition.currentTime = 0;
+        nextLoop.currentTime = 0;
+      } catch {
+        // loadeddata above normally makes the seek available.
+      }
+
+      transition.addEventListener(
+        "ended",
+        () => finishTransition(nextScene, transition, nextLoop),
+        { once: true, signal },
+      );
+      transition.addEventListener(
+        "error",
+        () => finishTransition(nextScene, transition, nextLoop),
+        { once: true, signal },
+      );
+
+      await play(transition);
+      setActiveMedia(transition);
+      const audioDuration = Number.isFinite(transition.duration)
+        ? transition.duration / Math.max(0.25, transition.playbackRate)
+        : 5;
+      soundscape?.beginTransition(direction, nextScene, audioDuration);
+      delete world.dataset.pending;
+      delete world.dataset.travel;
+      showDirectionControls([], false);
+      revealCopyNearLanding(nextScene, transition);
+
+      window.setTimeout(() => {
+        if (phase !== "transition") return;
+        nextLoop.pause();
+        nextLoop.classList.add("is-active");
+      }, 140);
+    };
+
+    const watchForLoopBoundary = () => {
+      if (phase !== "loop" || pendingDirection === 0) return;
+
+      const loop = loopVideos[currentScene];
+      if (!(loop instanceof HTMLVideoElement)) return;
+
+      const duration = loop.duration;
+      const nearStart = loop.currentTime <= 0.11;
+      const nearEnd = Number.isFinite(duration) && duration - loop.currentTime <= 0.28;
+
+      if (nearStart || nearEnd) {
+        startTransition(pendingDirection);
+        return;
+      }
+
+      boundaryFrame = requestAnimationFrame(watchForLoopBoundary);
+    };
+
+    const showReducedScene = (nextScene) => {
+      currentScene = nextScene;
+      loopVideos.forEach((video) => video instanceof HTMLVideoElement && video.pause());
+      transitionVideos.forEach(
+        (video) => video instanceof HTMLVideoElement && video.pause(),
+      );
+      setPoster(currentScene);
+      setActiveMedia(posters[currentScene]);
+      setCopy(currentScene);
+      announceScene();
+      soundscape?.arrive(currentScene);
+      cooldownUntil = performance.now() + 280;
+    };
+
+    const requestScene = (nextScene, travelDirection) => {
+      if (performance.now() < cooldownUntil) return;
+      if (
+        nextScene < 0 ||
+        nextScene >= loopVideos.length ||
+        nextScene === currentScene
+      ) {
+        return;
+      }
+
+      if (reducedMotion) {
+        showReducedScene(nextScene);
+        return;
+      }
+
+      if (phase !== "loop" || pendingDirection !== 0) return;
+
+      const direction = nextScene - currentScene;
+      if (!transitionMap.has(`${currentScene}-${nextScene}`)) return;
+
+      pendingDirection = direction;
+      world.dataset.pending = String(direction);
+      world.dataset.travel = travelDirection;
+      showDirectionControls([travelDirection], false);
+      soundscape?.prepareTravel(travelDirection);
+      if (status) {
+        status.textContent = formatMessage(movingStatusTemplate, {
+          current: String(nextScene + 1),
+          total: String(loopVideos.length),
+        });
+      }
+      play(loopVideos[currentScene]);
+      warmScene(nextScene);
+      watchForLoopBoundary();
+    };
+
+    const requestMove = (direction) => {
+      const routeIndex = primaryRoute.indexOf(currentScene);
+      if (routeIndex < 0) return;
+      const nextScene = primaryRoute[routeIndex + direction];
+      if (typeof nextScene === "number") {
+        requestScene(nextScene, direction > 0 ? "down" : "up");
+      }
+    };
+
+    const requestSideMove = (direction) => {
+      if (currentScene === 1 && direction > 0) {
+        requestScene(3, "right");
+      } else if (currentScene === 3 && direction < 0) {
+        requestScene(1, "left");
+      }
+    };
+
+    const onDirectionControl = (event) => {
+      const button = event.currentTarget;
+      if (!(button instanceof HTMLButtonElement)) return;
+
+      const direction = button.dataset.worldControl;
+      if (direction === "up") requestMove(-1);
+      else if (direction === "down") requestMove(1);
+      else if (direction === "left") requestSideMove(-1);
+      else if (direction === "right") requestSideMove(1);
+    };
+
+    const onWheel = (event) => {
+      const horizontal = Math.abs(event.deltaX) > Math.abs(event.deltaY);
+      const axis = horizontal ? "horizontal" : "vertical";
+      const delta = horizontal ? event.deltaX : event.deltaY;
+      if (delta === 0) return;
+      event.preventDefault();
+
+      const direction = Math.sign(delta);
+      const pageSize = horizontal ? innerWidth : innerHeight;
+      const scale = event.deltaMode === 1 ? 18 : event.deltaMode === 2 ? pageSize : 1;
+      const distance = Math.abs(delta * scale);
+
+      if (axis !== wheelAxis || direction !== wheelDirection) {
+        wheelAxis = axis;
+        wheelDirection = direction;
+        wheelDistance = 0;
+      }
+
+      wheelDistance += distance;
+      window.clearTimeout(wheelReset);
+      wheelReset = window.setTimeout(() => {
+        wheelDistance = 0;
+        wheelDirection = 0;
+        wheelAxis = "";
+      }, 220);
+
+      if (wheelDistance >= (horizontal ? 84 : 120)) {
+        wheelDistance = 0;
+        if (horizontal) {
+          requestSideMove(direction);
+        } else {
+          requestMove(direction);
+        }
+      }
+    };
+
+    const onKeyDown = (event) => {
+      const target = event.target instanceof HTMLElement ? event.target : null;
+      const interactiveTarget = target?.closest("a, button, input");
+      const isDirectionalKey = [
+        "ArrowDown",
+        "ArrowUp",
+        "ArrowLeft",
+        "ArrowRight",
+        "PageDown",
+        "PageUp",
+      ].includes(event.key);
+      const isSoundControl = interactiveTarget === soundToggle;
+
+      if (interactiveTarget && !(isSoundControl && isDirectionalKey)) {
+        return;
+      }
+
+      if (["ArrowDown", "PageDown", " "].includes(event.key)) {
+        event.preventDefault();
+        requestMove(1);
+      } else if (["ArrowUp", "PageUp"].includes(event.key)) {
+        event.preventDefault();
+        requestMove(-1);
+      } else if (event.key === "ArrowLeft") {
+        event.preventDefault();
+        requestSideMove(-1);
+      } else if (event.key === "ArrowRight") {
+        event.preventDefault();
+        requestSideMove(1);
+      }
+    };
+
+    const onTouchStart = (event) => {
+      if (event.target instanceof HTMLElement && event.target.closest("a, button")) return;
+      touchStartX = event.changedTouches[0]?.clientX ?? null;
+      touchStartY = event.changedTouches[0]?.clientY ?? null;
+    };
+
+    const onTouchEnd = (event) => {
+      if (touchStartX === null || touchStartY === null) return;
+      const endX = event.changedTouches[0]?.clientX ?? touchStartX;
+      const endY = event.changedTouches[0]?.clientY ?? touchStartY;
+      const distanceX = touchStartX - endX;
+      const distanceY = touchStartY - endY;
+      touchStartX = null;
+      touchStartY = null;
+      if (Math.abs(distanceX) > Math.abs(distanceY) && Math.abs(distanceX) >= 48) {
+        requestSideMove(Math.sign(distanceX));
+      } else if (Math.abs(distanceY) >= 48) {
+        requestMove(Math.sign(distanceY));
+      }
+    };
+
+    const onSoundToggle = () => {
+      void setSound(!soundEnabled);
+    };
+
+    const onVisibilityChange = () => {
+      if (!soundscape || !soundEnabled) return;
+      if (document.hidden) {
+        soundscape.suspend();
+        world.dataset.audioState = "suspended";
+      } else {
+        void soundscape.resume(currentScene, false).then(() => {
+          world.dataset.audioState = soundscape.state;
+        });
+      }
+    };
+
+    void setSound(false);
+    announceScene();
+
+    if (reducedMotion) {
+      world.classList.add("is-reduced");
+      showReducedScene(0);
+    } else {
+      play(loopVideos[0]);
+      warmScene(0);
+    }
+
+    window.addEventListener("wheel", onWheel, { passive: false, signal });
+    window.addEventListener("keydown", onKeyDown, { signal });
+    world.addEventListener("touchstart", onTouchStart, { passive: true, signal });
+    world.addEventListener("touchend", onTouchEnd, { passive: true, signal });
+    directionControls.forEach((button) =>
+      button.addEventListener("click", onDirectionControl, { signal }),
+    );
+    soundToggle?.addEventListener("click", onSoundToggle, { signal });
+    document.addEventListener("visibilitychange", onVisibilityChange, { signal });
+
+    document.addEventListener(
+      "astro:before-swap",
+      () => {
+        controller.abort();
+        document.body.classList.remove("is-final-scene");
+        cancelAnimationFrame(boundaryFrame);
+        cancelAnimationFrame(copyCueFrame);
+        window.clearTimeout(wheelReset);
+        loopVideos.forEach((video) => video instanceof HTMLVideoElement && video.pause());
+        transitionVideos.forEach(
+          (video) => video instanceof HTMLVideoElement && video.pause(),
+        );
+        soundscape?.destroy();
+      },
+      { once: true },
+    );
+  })();
+</script>
+
+<style>
+  .dot-world {
+    position: fixed;
+    z-index: 0;
+    inset: 0;
+    min-width: 320px;
+    min-height: 100svh;
+    overflow: hidden;
+    background: #dbeeff;
+    color: #151515;
+    touch-action: none;
+  }
+
+  .dot-world__media,
+  .dot-world__copy,
+  .dot-world__scene {
+    position: absolute;
+    inset: 0;
+  }
+
+  .dot-world__poster,
+  .dot-world__video {
+    position: absolute;
+    width: 100%;
+    height: 100%;
+    inset: 0;
+    object-fit: cover;
+    object-position: center;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 120ms linear;
+  }
+
+  .dot-world__poster {
+    z-index: 0;
+  }
+
+  .dot-world__video {
+    z-index: 1;
+  }
+
+  .dot-world__poster.is-active,
+  .dot-world__video.is-active {
+    opacity: 1;
+  }
+
+  .dot-world__veil {
+    position: absolute;
+    z-index: 2;
+    inset: 0;
+    background:
+      linear-gradient(180deg, rgb(255 255 255 / 17%), transparent 28%),
+      linear-gradient(0deg, rgb(255 255 255 / 10%), transparent 24%);
+    pointer-events: none;
+  }
+
+  .dot-world__copy {
+    z-index: 3;
+    pointer-events: none;
+  }
+
+  .dot-world__scene {
+    display: flex;
+    flex-direction: column;
+    padding:
+      max(104px, calc(env(safe-area-inset-top) + 84px))
+      max(32px, calc(env(safe-area-inset-right) + 32px))
+      max(72px, calc(env(safe-area-inset-bottom) + 56px))
+      max(32px, calc(env(safe-area-inset-left) + 32px));
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(12px);
+    transition:
+      opacity 620ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 620ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .dot-world__scene.is-active {
+    opacity: 1;
+    transform: translateY(0);
+  }
+
+  .dot-world__scene h1,
+  .dot-world__scene h2,
+  .dot-world__scene p {
+    margin: 0;
+    text-wrap: balance;
+    text-shadow: 0 2px 22px rgb(255 255 255 / 70%);
+  }
+
+  .dot-world__scene h1,
+  .dot-world__scene h2 {
+    max-width: 12ch;
+    font-size: clamp(3rem, 5.5vw, 5.25rem);
+    font-weight: 480;
+    letter-spacing: -0.055em;
+    line-height: 0.94;
+  }
+
+  .dot-world__scene p {
+    max-width: 34rem;
+    margin-top: 22px;
+    font-size: clamp(1rem, 1.45vw, 1.3rem);
+    font-weight: 470;
+    line-height: 1.35;
+  }
+
+  .dot-world__scene--one {
+    align-items: center;
+    justify-content: flex-start;
+    text-align: center;
+  }
+
+  .dot-world__scene--one h1 {
+    max-width: none;
+  }
+
+  .dot-world__scene--many {
+    align-items: flex-start;
+    justify-content: center;
+    padding-left: max(7vw, calc(env(safe-area-inset-left) + 32px));
+  }
+
+  .dot-world__scene--many h2 {
+    max-width: 7ch;
+    font-size: clamp(3rem, 5.2vw, 5.6rem);
+  }
+
+  .dot-world__scene--many p {
+    max-width: 22rem;
+  }
+
+  .dot-world__scene--together {
+    align-items: flex-end;
+    justify-content: center;
+    padding-right: max(8vw, calc(env(safe-area-inset-right) + 32px));
+    text-align: right;
+  }
+
+  .dot-world__scene--together h2 {
+    max-width: 8.5ch;
+    margin-left: auto;
+    font-size: clamp(2.8rem, 5.2vw, 5.6rem);
+  }
+
+  .dot-world__scene--network {
+    align-items: center;
+    justify-content: flex-start;
+    text-align: center;
+  }
+
+  .dot-world__scene--network h2 {
+    max-width: 10ch;
+  }
+
+  .dot-world__scene--network p {
+    max-width: 30rem;
+  }
+
+  .dot-world__app-store {
+    display: block;
+    width: fit-content;
+    margin: 32px 0 0 auto;
+    pointer-events: none;
+  }
+
+  .dot-world__scene.is-active .dot-world__app-store {
+    pointer-events: auto;
+  }
+
+  .dot-world__app-store img {
+    display: block;
+    width: auto;
+    height: 48px;
+  }
+
+  .dot-world__app-store:focus-visible {
+    outline: 3px solid currentColor;
+    outline-offset: 4px;
+    border-radius: 6px;
+  }
+
+  .dot-world__app-store--primary {
+    margin: 26px auto 0;
+  }
+
+  .dot-world__scene .dot-world__cta-note {
+    max-width: none;
+    margin-top: 8px;
+    font-size: clamp(0.74rem, 0.9vw, 0.86rem);
+    font-weight: 520;
+    letter-spacing: 0.005em;
+    line-height: 1.3;
+    opacity: 0.72;
+  }
+
+  :global(html[lang="ja"]) .dot-world__scene h1,
+  :global(html[lang="ja"]) .dot-world__scene h2,
+  :global(html[lang="zh-Hans"]) .dot-world__scene h1,
+  :global(html[lang="zh-Hans"]) .dot-world__scene h2 {
+    letter-spacing: -0.025em;
+    line-height: 1.02;
+  }
+
+  :global(html[lang="ja"]) .dot-world__scene p,
+  :global(html[lang="zh-Hans"]) .dot-world__scene p {
+    line-break: strict;
+    word-break: normal;
+  }
+
+  :global(html[lang="fr"]) .dot-world__scene--together h2 {
+    max-width: 12ch;
+    font-size: clamp(2.4rem, 4.4vw, 4.8rem);
+  }
+
+  :global(html[lang="it"]) .dot-world__scene--together h2 {
+    max-width: 10.5ch;
+    font-size: clamp(2.5rem, 4.7vw, 5.1rem);
+  }
+
+  :global(html[lang="ja"]) .dot-world__scene--together h2,
+  :global(html[lang="zh-Hans"]) .dot-world__scene--together h2 {
+    max-width: 11em;
+    font-size: clamp(2.55rem, 4.8vw, 5.15rem);
+  }
+
+  :global(html[lang="ja"]) .dot-world__scene--network h2,
+  :global(html[lang="zh-Hans"]) .dot-world__scene--network h2 {
+    max-width: 11em;
+    white-space: pre-line;
+    text-wrap: pretty;
+  }
+
+  .dot-world__controls {
+    position: absolute;
+    z-index: 6;
+    inset: 0;
+    pointer-events: none;
+  }
+
+  .dot-world__control {
+    --caret-rotation: 0deg;
+    position: absolute;
+    display: grid;
+    width: 52px;
+    height: 52px;
+    padding: 0;
+    place-items: center;
+    border: 0;
+    background: transparent;
+    color: #111;
+    cursor: pointer;
+    opacity: 0;
+    pointer-events: none;
+    visibility: hidden;
+    filter: drop-shadow(0 1px 2px rgb(255 255 255 / 64%));
+    transition:
+      opacity 200ms ease,
+      visibility 0s linear 200ms;
+    touch-action: manipulation;
+  }
+
+  .dot-world__control.is-up,
+  .dot-world__control.is-down {
+    left: 50%;
+    transform: translateX(-50%);
+  }
+
+  .dot-world__control.is-up {
+    --caret-rotation: 180deg;
+    top: max(76px, calc(env(safe-area-inset-top) + 64px));
+  }
+
+  .dot-world__control.is-down {
+    bottom: max(20px, calc(env(safe-area-inset-bottom) + 12px));
+  }
+
+  .dot-world__control.is-left,
+  .dot-world__control.is-right {
+    top: 50%;
+    transform: translateY(-50%);
+  }
+
+  .dot-world__control.is-left {
+    --caret-rotation: 90deg;
+    left: max(16px, calc(env(safe-area-inset-left) + 8px));
+  }
+
+  .dot-world__control.is-right {
+    --caret-rotation: -90deg;
+    right: max(16px, calc(env(safe-area-inset-right) + 8px));
+  }
+
+  .dot-world__control svg {
+    width: 34px;
+    height: 34px;
+    overflow: visible;
+    fill: none;
+    transform: rotate(var(--caret-rotation));
+    transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .dot-world__control path {
+    fill: none;
+    stroke: currentColor;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  .dot-world__caret-base {
+    opacity: 0.82;
+    stroke-width: 3.2;
+    transition: opacity 160ms ease;
+  }
+
+  .dot-world__control .dot-world__caret-shimmer {
+    opacity: 0;
+    stroke: rgb(255 255 255 / 96%);
+    stroke-dasharray: 6 28;
+    stroke-dashoffset: 34;
+    stroke-width: 4.6;
+  }
+
+  .dot-world__control:hover .dot-world__caret-base,
+  .dot-world__control:focus-visible .dot-world__caret-base {
+    opacity: 1;
+  }
+
+  .dot-world__control:hover svg,
+  .dot-world__control:focus-visible svg {
+    transform: rotate(var(--caret-rotation)) scale(1.08);
+  }
+
+  .dot-world__control:focus-visible {
+    outline: 2px solid rgb(17 17 17 / 88%);
+    outline-offset: -5px;
+    border-radius: 50%;
+  }
+
+  .dot-world[data-travel] .dot-world__caret-base {
+    opacity: 0.58;
+  }
+
+  .dot-world[data-travel] .dot-world__caret-shimmer {
+    opacity: 1;
+    animation: dot-world-caret-shimmer 720ms linear infinite;
+  }
+
+  .dot-world[data-travel] .dot-world__control svg {
+    transform: rotate(var(--caret-rotation)) scale(1.04);
+  }
+
+  .dot-world[data-phase="transition"]:not([data-pending]) .dot-world__control {
+    opacity: 0;
+    pointer-events: none;
+    visibility: hidden;
+  }
+
+  @keyframes dot-world-caret-shimmer {
+    to {
+      stroke-dashoffset: -34;
+    }
+  }
+
+  .dot-world__sound-toggle {
+    position: absolute;
+    z-index: 7;
+    right: max(22px, calc(env(safe-area-inset-right) + 16px));
+    bottom: max(22px, calc(env(safe-area-inset-bottom) + 16px));
+    display: grid;
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    place-items: center;
+    border: 1px solid rgb(255 255 255 / 68%);
+    border-radius: 50%;
+    background: rgb(255 255 255 / 54%);
+    box-shadow:
+      inset 0 1px 0 rgb(255 255 255 / 72%),
+      0 8px 24px rgb(20 38 55 / 12%);
+    color: #151515;
+    cursor: pointer;
+    transition:
+      bottom 320ms cubic-bezier(0.22, 1, 0.36, 1),
+      background 160ms ease,
+      transform 160ms ease;
+    -webkit-backdrop-filter: blur(14px) saturate(115%);
+    backdrop-filter: blur(14px) saturate(115%);
+    touch-action: manipulation;
+  }
+
+  .dot-world__sound-toggle:hover {
+    background: rgb(255 255 255 / 72%);
+    transform: translateY(-1px);
+  }
+
+  .dot-world__sound-toggle:active {
+    transform: scale(0.96);
+  }
+
+  .dot-world__sound-toggle svg {
+    width: 22px;
+    height: 22px;
+    overflow: visible;
+    fill: currentColor;
+  }
+
+  .dot-world__sound-toggle svg path:not(:first-child) {
+    fill: none;
+    stroke: currentColor;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    stroke-width: 1.8;
+  }
+
+  .dot-world__sound-toggle .sound-on {
+    display: none;
+  }
+
+  .dot-world[data-sound="on"] .dot-world__sound-toggle .sound-off {
+    display: none;
+  }
+
+  .dot-world[data-sound="on"] .dot-world__sound-toggle .sound-on {
+    display: block;
+  }
+
+  :global(body.is-final-scene) .dot-world__sound-toggle {
+    bottom: max(76px, calc(env(safe-area-inset-bottom) + 70px));
+  }
+
+  @media (max-width: 760px) {
+    .dot-world__scene {
+      padding-top: max(94px, calc(env(safe-area-inset-top) + 76px));
+    }
+
+    .dot-world__scene h1,
+    .dot-world__scene h2 {
+      font-size: clamp(2.55rem, 11.2vw, 4.1rem);
+    }
+
+    .dot-world__scene--one {
+      align-items: center;
+      justify-content: flex-start;
+      text-align: center;
+    }
+
+    .dot-world__scene--one h1 {
+      width: 100%;
+      max-width: 100%;
+      font-size: clamp(2.35rem, 9.6vw, 3rem);
+      white-space: nowrap;
+    }
+
+    .dot-world__scene--many,
+    .dot-world__scene--together {
+      align-items: flex-start;
+      justify-content: flex-start;
+      padding-right: max(24px, calc(env(safe-area-inset-right) + 24px));
+      padding-left: max(24px, calc(env(safe-area-inset-left) + 24px));
+      text-align: left;
+    }
+
+    .dot-world__scene--many h2,
+    .dot-world__scene--together h2 {
+      max-width: 9ch;
+      margin-left: 0;
+    }
+
+    :global(html[lang="fr"]) .dot-world__scene--together h2,
+    :global(html[lang="it"]) .dot-world__scene--together h2 {
+      max-width: 13ch;
+      font-size: clamp(2.25rem, 9.6vw, 3.4rem);
+    }
+
+    :global(html[lang="ja"]) .dot-world__scene--many h2,
+    :global(html[lang="ja"]) .dot-world__scene--together h2,
+    :global(html[lang="zh-Hans"]) .dot-world__scene--many h2,
+    :global(html[lang="zh-Hans"]) .dot-world__scene--together h2 {
+      max-width: 10em;
+    }
+
+    :global(html[lang="ja"]) .dot-world__scene--network h2,
+    :global(html[lang="zh-Hans"]) .dot-world__scene--network h2 {
+      max-width: none;
+      font-size: clamp(2.15rem, 9.2vw, 3rem);
+    }
+
+    .dot-world__scene p {
+      max-width: 19rem;
+      margin-top: 14px;
+      font-size: 1rem;
+    }
+
+    .dot-world__app-store {
+      margin: 22px 0 0;
+    }
+
+    .dot-world__app-store--primary {
+      margin: 20px auto 0;
+    }
+
+    .dot-world__video,
+    .dot-world__poster {
+      object-position: 60% center;
+    }
+
+    :global(body.is-final-scene) .dot-world__sound-toggle {
+      bottom: max(132px, calc(env(safe-area-inset-bottom) + 126px));
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .dot-world__video {
+      display: none;
+    }
+
+    .dot-world__poster,
+    .dot-world__scene,
+    .dot-world__control,
+    .dot-world__control svg,
+    .dot-world__caret-base {
+      transition: none;
+    }
+
+    .dot-world__sound-toggle {
+      display: none;
+    }
+
+    .dot-world[data-travel] .dot-world__caret-shimmer {
+      opacity: 1;
+      stroke-dasharray: none;
+      animation: none;
+    }
+  }
+</style>

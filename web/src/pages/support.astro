@@ -1,0 +1,72 @@
+---
+import LegalLayout from "../components/LegalLayout.astro";
+import { site } from "../config";
+---
+
+<LegalLayout
+  title="Support"
+  summary="Product help, privacy and accessibility contact, safety reporting, and the limits of support for a decentralized network."
+>
+  <h2>Contact</h2>
+  <p>
+    Email <a href={`mailto:${site.supportEmail}`}>{site.supportEmail}</a> for
+    product support, privacy requests, accessibility feedback, or questions
+    about these documents. This email address is managed by Logic Omnipresence.
+  </p>
+  <p>
+    Safety reports use the dedicated <a href="/report">reporting instructions</a>.
+    Reports received by Logic's safety service are reviewed and any required
+    app-level action is taken within 24 hours, with the most urgent issues
+    prioritized first. Other requests are reviewed as promptly as reasonably
+    possible.
+  </p>
+
+  <h2>Before contacting support</h2>
+  <ul>
+    <li>Never send a private identity credential, recovery phrase, or secret key.</li>
+    <li>Never send decrypted direct-message content unless it is strictly necessary and you understand the disclosure.</li>
+    <li>Include the app version and a short description of what happened.</li>
+    <li>For network-provider problems, include the service URL and the error shown by a.</li>
+    <li>For a safety issue, use the in-app report action when possible.</li>
+  </ul>
+
+  <h2>What Logic can help with</h2>
+  <p>
+    Logic can investigate app behavior, explain local data controls, review a
+    private safety report, address accessibility problems, and correct an
+    app-level decision.
+  </p>
+
+  <h2>What Logic cannot control</h2>
+  <p>
+    Logic cannot recover a lost private identity credential, force an
+    independent provider to accept or delete content, guarantee message
+    delivery, change another client's behavior, or remove every public copy
+    outside a.
+  </p>
+
+  <h2>Privacy and identity requests</h2>
+  <p>
+    Most identity and cache controls are available directly in a. See{" "}
+    <a href="/privacy#choices">Privacy Choices</a> for their exact scope. If a
+    request concerns a private safety report held by Logic, include the report
+    receipt so it can be located without asking for additional identity data.
+  </p>
+
+  <h2>Security reports</h2>
+  <p>
+    Send security issues privately to{" "}
+    <a href={`mailto:${site.supportEmail}`}>{site.supportEmail}</a>. Include the
+    affected version, expected behavior, observed behavior, and safe
+    reproduction steps. Do not include a real private identity credential.
+  </p>
+
+  <h2>Operator</h2>
+  <p>
+    a is built and operated by <a href={site.operatorURL}>{site.operator}</a>, a
+    registered activity within the fiscal system of the Republic of Argentina,
+    Tax ID 23-36099704-9. Logic also operates services for a, such as safety
+    reporting and recovery of public profile and relay settings. It does not
+    operate the decentralized networks that a can access.
+  </p>
+</LegalLayout>

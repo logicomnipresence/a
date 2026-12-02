@@ -1,0 +1,431 @@
+---
+// The original mark with its 3D perspective baked into the coordinates.
+// Both the visible stroke and the aperture consume this exact same path.
+const launchMarkPath =
+  "M25 22.816V45.1462H7.2568L9.0741 10.7902H40.9259L43 50";
+const launchMarkStrokeWidth = 8;
+const launchMarkSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 50 50"><path d="${launchMarkPath}" fill="none" stroke="white" stroke-width="${launchMarkStrokeWidth}" stroke-linecap="butt" stroke-linejoin="miter" stroke-miterlimit="4"/></svg>`;
+const launchMarkMask = `url("data:image/svg+xml,${encodeURIComponent(launchMarkSvg)}")`;
+---
+
+<div
+  class="launch-curtain"
+  style={`--launch-mark-mask: ${launchMarkMask};`}
+  aria-hidden="true"
+>
+  <div class="launch-curtain__surface"></div>
+  <div class="launch-curtain__light">
+    <div class="launch-curtain__exposure"></div>
+  </div>
+
+  <svg class="launch-curtain__mark" viewBox="0 0 50 50">
+    <path
+      class="launch-curtain__stroke"
+      pathLength="1"
+      d={launchMarkPath}
+      stroke-width={launchMarkStrokeWidth}
+    />
+  </svg>
+</div>
+
+<script is:inline data-astro-rerun>
+  (() => {
+    const curtain = document.currentScript?.previousElementSibling;
+    if (!(curtain instanceof HTMLElement)) return;
+
+    const root = document.documentElement;
+    const storageKey = "a:launch-curtain-seen:v19";
+
+    try {
+      if (sessionStorage.getItem(storageKey) === "true") {
+        root.removeAttribute("data-launch-curtain");
+        curtain.remove();
+        return;
+      }
+      sessionStorage.setItem(storageKey, "true");
+    } catch {
+      // The curtain still works when private browsing blocks session storage.
+    }
+
+    root.dataset.launchCurtain = "active";
+
+    let finished = false;
+    let openingTimer = 0;
+    let revealTimer = 0;
+    const fallbackTimer = window.setTimeout(() => finish(), 5000);
+
+    function beginOpening() {
+      curtain.classList.add("is-opening");
+    }
+
+    function finish() {
+      if (finished) return;
+      finished = true;
+      window.clearTimeout(fallbackTimer);
+      window.clearTimeout(openingTimer);
+      root.dataset.launchCurtain = "revealing";
+      curtain.remove();
+
+      revealTimer = window.setTimeout(() => {
+        root.removeAttribute("data-launch-curtain");
+      }, 1100);
+    }
+
+    curtain.addEventListener("animationend", (event) => {
+      if (event.animationName === "launch-logo-draw") {
+        openingTimer = window.setTimeout(() => {
+          beginOpening();
+        }, 220);
+        return;
+      }
+
+      if (
+        event.animationName === "launch-aperture-open" ||
+        event.animationName === "launch-curtain-fade"
+      ) {
+        finish();
+      }
+    });
+
+    document.addEventListener(
+      "astro:before-swap",
+      () => {
+        window.clearTimeout(fallbackTimer);
+        window.clearTimeout(openingTimer);
+        window.clearTimeout(revealTimer);
+        root.removeAttribute("data-launch-curtain");
+      },
+      { once: true },
+    );
+  })();
+</script>
+
+<style>
+  .launch-curtain {
+    --launch-mark-size: clamp(44px, 7vw, 60px);
+    --launch-mask-final-size: max(650vw, 1200vh);
+    --launch-opening-duration: 800ms;
+    --launch-opening-easing: cubic-bezier(0.65, 0, 0.35, 1);
+
+    position: fixed;
+    z-index: 1000;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    overflow: hidden;
+    color: #fff;
+    pointer-events: auto;
+  }
+
+  .launch-curtain__surface {
+    position: absolute;
+    inset: 0;
+    background: #050505;
+    -webkit-mask-image:
+      linear-gradient(#000 0 0),
+      var(--launch-mark-mask);
+    -webkit-mask-position: center, center;
+    -webkit-mask-repeat: no-repeat, no-repeat;
+    -webkit-mask-size: 100% 100%, 0 0;
+    -webkit-mask-composite: xor;
+    mask-image:
+      linear-gradient(#000 0 0),
+      var(--launch-mark-mask);
+    mask-position: center, center;
+    mask-repeat: no-repeat, no-repeat;
+    mask-size: 100% 100%, 0 0;
+    mask-composite: exclude;
+    will-change: mask-size, -webkit-mask-size;
+  }
+
+  .launch-curtain__light {
+    position: absolute;
+    inset: 0;
+    filter:
+      drop-shadow(0 0 8px rgb(255 255 255 / 92%))
+      drop-shadow(0 0 24px rgb(255 255 255 / 66%))
+      drop-shadow(0 0 52px rgb(255 255 255 / 32%));
+    pointer-events: none;
+  }
+
+  .launch-curtain__exposure {
+    position: absolute;
+    inset: 0;
+    background: #fff;
+    opacity: 0;
+    -webkit-mask-image: var(--launch-mark-mask);
+    -webkit-mask-position: center;
+    -webkit-mask-repeat: no-repeat;
+    -webkit-mask-size: 0 0;
+    mask-image: var(--launch-mark-mask);
+    mask-position: center;
+    mask-repeat: no-repeat;
+    mask-size: 0 0;
+    will-change: opacity, mask-size, -webkit-mask-size;
+  }
+
+  .launch-curtain.is-opening .launch-curtain__surface {
+    animation: launch-aperture-open var(--launch-opening-duration)
+      var(--launch-opening-easing) both;
+  }
+
+  .launch-curtain.is-opening .launch-curtain__exposure {
+    animation: launch-exposure-open var(--launch-opening-duration)
+      var(--launch-opening-easing) both;
+  }
+
+  .launch-curtain__mark {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: var(--launch-mark-size);
+    height: auto;
+    overflow: visible;
+    transform: translate(-50%, -50%);
+    animation: launch-logo-light-up 1120ms ease-out 260ms forwards;
+    will-change: opacity, filter;
+  }
+
+  .launch-curtain.is-opening .launch-curtain__mark {
+    visibility: hidden;
+  }
+
+  .launch-curtain__stroke {
+    fill: none;
+    stroke: currentColor;
+    stroke-linecap: butt;
+    stroke-linejoin: miter;
+    stroke-miterlimit: 4;
+    stroke-dasharray: 1;
+    stroke-dashoffset: 1;
+    animation: launch-logo-draw 1120ms linear 260ms forwards;
+  }
+
+  :global(html[data-launch-curtain="active"] .dot-world__copy),
+  :global(html[data-launch-curtain="active"] .dot-world__controls),
+  :global(html[data-launch-curtain="active"] .dot-world__sound-toggle),
+  :global(html[data-launch-curtain="active"] .site-header),
+  :global(html[data-launch-curtain="active"] .site-footer) {
+    visibility: hidden;
+    opacity: 0 !important;
+  }
+
+  :global(html[data-launch-curtain="active"] .site-header) {
+    transform: translate(-50%, -8px) !important;
+  }
+
+  :global(html[data-launch-curtain="active"] .dot-world__copy) {
+    transform: translateY(12px);
+  }
+
+  :global(html[data-launch-curtain="revealing"] .site-header) {
+    visibility: visible;
+    opacity: 1 !important;
+    transform: translateX(-50%) !important;
+    transition:
+      opacity 720ms ease-out 40ms,
+      transform 820ms cubic-bezier(0.22, 1, 0.36, 1) 40ms !important;
+  }
+
+  :global(html[data-launch-curtain="revealing"] .dot-world__copy) {
+    visibility: visible;
+    opacity: 1 !important;
+    transform: translateY(0);
+    transition:
+      opacity 820ms ease-out 140ms,
+      transform 900ms cubic-bezier(0.22, 1, 0.36, 1) 140ms !important;
+  }
+
+  :global(html[data-launch-curtain="revealing"] .dot-world__controls),
+  :global(html[data-launch-curtain="revealing"] .dot-world__sound-toggle),
+  :global(html[data-launch-curtain="revealing"] .site-footer) {
+    visibility: visible;
+    transition: opacity 560ms ease-out 260ms !important;
+  }
+
+  @keyframes launch-logo-draw {
+    0% {
+      stroke-dashoffset: 1;
+      animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    14% {
+      stroke-dashoffset: 0.852941;
+      animation-timing-function: ease-in-out;
+    }
+
+    26% {
+      stroke-dashoffset: 0.735294;
+      animation-timing-function: cubic-bezier(0.65, 0, 0.35, 1);
+    }
+
+    50% {
+      stroke-dashoffset: 0.5;
+      animation-timing-function: cubic-bezier(0.37, 0, 0.63, 1);
+    }
+
+    74% {
+      stroke-dashoffset: 0.264706;
+      animation-timing-function: cubic-bezier(0.55, 0.06, 0.68, 0.19);
+    }
+
+    100% {
+      stroke-dashoffset: 0;
+    }
+  }
+
+  @keyframes launch-logo-light-up {
+    0% {
+      filter:
+        drop-shadow(0 0 0 rgb(255 255 255 / 10%))
+        drop-shadow(0 0 0 rgb(255 255 255 / 5%))
+        drop-shadow(0 0 0 rgb(255 255 255 / 3%));
+    }
+
+    38% {
+      filter:
+        drop-shadow(0 0 3px rgb(255 255 255 / 34%))
+        drop-shadow(0 0 10px rgb(255 255 255 / 18%))
+        drop-shadow(0 0 24px rgb(255 255 255 / 8%));
+    }
+
+    72% {
+      filter:
+        drop-shadow(0 0 6px rgb(255 255 255 / 68%))
+        drop-shadow(0 0 18px rgb(255 255 255 / 42%))
+        drop-shadow(0 0 40px rgb(255 255 255 / 20%));
+    }
+
+    100% {
+      filter:
+        drop-shadow(0 0 8px rgb(255 255 255 / 92%))
+        drop-shadow(0 0 24px rgb(255 255 255 / 66%))
+        drop-shadow(0 0 52px rgb(255 255 255 / 32%));
+    }
+  }
+
+  @keyframes launch-logo-release {
+    0% {
+      opacity: 1;
+      filter: drop-shadow(0 0 0 rgb(255 255 255 / 0%));
+    }
+
+    34% {
+      opacity: 1;
+      filter:
+        drop-shadow(0 0 10px rgb(255 255 255 / 96%))
+        drop-shadow(0 0 24px rgb(255 255 255 / 72%));
+    }
+
+    68% {
+      opacity: 0.42;
+      filter:
+        drop-shadow(0 0 16px rgb(255 255 255 / 76%))
+        drop-shadow(0 0 34px rgb(255 255 255 / 42%));
+    }
+
+    100% {
+      opacity: 0;
+      filter:
+        drop-shadow(0 0 28px rgb(255 255 255 / 0%))
+        drop-shadow(0 0 52px rgb(255 255 255 / 0%));
+    }
+  }
+
+  @keyframes launch-aperture-open {
+    0% {
+      -webkit-mask-size: 100% 100%, var(--launch-mark-size) var(--launch-mark-size);
+      mask-size: 100% 100%, var(--launch-mark-size) var(--launch-mark-size);
+    }
+
+    100% {
+      -webkit-mask-size: 100% 100%, var(--launch-mask-final-size) var(--launch-mask-final-size);
+      mask-size: 100% 100%, var(--launch-mask-final-size) var(--launch-mask-final-size);
+    }
+  }
+
+  @keyframes launch-exposure-open {
+    0% {
+      opacity: 0.92;
+      -webkit-mask-size: var(--launch-mark-size) var(--launch-mark-size);
+      mask-size: var(--launch-mark-size) var(--launch-mark-size);
+    }
+
+    12% {
+      opacity: 0.98;
+    }
+
+    28% {
+      opacity: 0.78;
+    }
+
+    58% {
+      opacity: 0.34;
+    }
+
+    82% {
+      opacity: 0.08;
+    }
+
+    100% {
+      opacity: 0;
+      -webkit-mask-size: var(--launch-mask-final-size) var(--launch-mask-final-size);
+      mask-size: var(--launch-mask-final-size) var(--launch-mask-final-size);
+    }
+  }
+
+  @keyframes launch-curtain-fade {
+    to {
+      opacity: 0;
+    }
+  }
+
+  @supports not ((mask-composite: exclude) or (-webkit-mask-composite: xor)) {
+    .launch-curtain__surface {
+      -webkit-mask: none;
+      mask: none;
+    }
+
+    .launch-curtain.is-opening .launch-curtain__surface {
+      animation: launch-curtain-fade 360ms ease-out forwards;
+    }
+
+    .launch-curtain__light {
+      display: none;
+    }
+
+    .launch-curtain.is-opening .launch-curtain__mark {
+      visibility: visible;
+      animation: launch-logo-release 180ms ease-out forwards;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .launch-curtain__surface {
+      -webkit-mask: none;
+      mask: none;
+      animation: launch-curtain-fade 220ms ease-out 300ms forwards;
+    }
+
+    .launch-curtain__light {
+      display: none;
+    }
+
+    .launch-curtain__mark {
+      animation: launch-logo-release 120ms ease-out 180ms forwards;
+    }
+
+    .launch-curtain__stroke {
+      animation: none;
+      stroke-dashoffset: 0;
+    }
+
+    :global(html[data-launch-curtain="revealing"] .dot-world__copy),
+    :global(html[data-launch-curtain="revealing"] .dot-world__controls),
+    :global(html[data-launch-curtain="revealing"] .dot-world__sound-toggle),
+    :global(html[data-launch-curtain="revealing"] .site-header),
+    :global(html[data-launch-curtain="revealing"] .site-footer) {
+      transition: none !important;
+    }
+  }
+</style>

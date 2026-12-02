@@ -1,0 +1,105 @@
+---
+import "../styles/global.css";
+import { ClientRouter } from "astro:transitions";
+import Footer from "./Footer.astro";
+import Header from "./Header.astro";
+import { site } from "../config";
+import {
+  defaultLocale,
+  landingCopy,
+  localePath,
+  locales,
+  type Locale,
+} from "../i18n";
+
+interface Props {
+  title?: string;
+  description?: string;
+  theme?: "adaptive" | "dark";
+  immersive?: boolean;
+  locale?: Locale;
+  localizedHome?: boolean;
+}
+
+const {
+  title,
+  description = site.description,
+  theme = "adaptive",
+  immersive = false,
+  locale = defaultLocale,
+  localizedHome = false,
+} = Astro.props;
+const pageTitle = title ? `${title} | ${site.name}` : `${site.name} social media`;
+const canonicalURL = new URL(Astro.url.pathname, site.origin);
+const isDark = theme === "dark";
+const copy = landingCopy[locale];
+const localeRoutes = Object.fromEntries(
+  locales.map((alternateLocale) => [alternateLocale, localePath(alternateLocale)]),
+);
+---
+
+<!doctype html>
+<html lang={copy.htmlLang} class:list={{ "dark-page": isDark }}>
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover"
+    />
+    <meta name="description" content={description} />
+    {
+      isDark ? (
+        <meta name="theme-color" content="#050505" />
+      ) : (
+        <>
+          <meta name="theme-color" content="#f4f3ee" media="(prefers-color-scheme: light)" />
+          <meta name="theme-color" content="#11110f" media="(prefers-color-scheme: dark)" />
+        </>
+      )
+    }
+    <meta name="color-scheme" content={isDark ? "dark" : "light dark"} />
+    <link rel="canonical" href={canonicalURL} />
+    {
+      localizedHome &&
+        locales.map((alternateLocale) => (
+          <link
+            rel="alternate"
+            hreflang={landingCopy[alternateLocale].htmlLang}
+            href={new URL(localePath(alternateLocale), site.origin)}
+          />
+        ))
+    }
+    {
+      localizedHome && (
+        <link
+          rel="alternate"
+          hreflang="x-default"
+          href={new URL(localePath(defaultLocale), site.origin)}
+        />
+      )
+    }
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <title>{pageTitle}</title>
+    {
+      localizedHome && locale === defaultLocale && (
+        <script is:inline define:vars={{ localeRoutes }}>
+          try {
+            const preferredLocale = localStorage.getItem("a:locale");
+            const preferredPath = localeRoutes[preferredLocale];
+            if (preferredLocale !== "en" && preferredPath && location.pathname === "/") {
+              location.replace(preferredPath);
+            }
+          } catch {
+            // The default language remains available when storage is blocked.
+          }
+        </script>
+      )
+    }
+    <ClientRouter />
+  </head>
+  <body class:list={{ "immersive-page": immersive }}>
+    <Header locale={locale} showLanguagePicker={localizedHome} />
+    <slot />
+    <Footer />
+  </body>
+</html>

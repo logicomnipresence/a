@@ -1,0 +1,1176 @@
+import Foundation
+import NostrKit
+import SwiftData
+import SwiftUI
+import XCTest
+
+@testable import a
+
+final class HomeFeedBackpressureTests: XCTestCase {
+  func testAuthorOutboxAppliesOnlyToCrewAndProfiles() {
+    let alice = String(repeating: "a", count: 64)
+    let bob = String(repeating: "b", count: 64)
+
+    XCTAssertEqual(
+      AuthorOutboxFeed.authors(for: .crew(pubkeys: [bob, alice])),
+      [alice, bob]
+    )
+    XCTAssertEqual(AuthorOutboxFeed.authors(for: .profile(pubkey: bob)), [bob])
+    XCTAssertTrue(AuthorOutboxFeed.authors(for: .global).isEmpty)
+    XCTAssertTrue(
+      AuthorOutboxFeed.authors(
+        for: .verse(authors: [alice], hashtags: ["nostr"])
+      ).isEmpty
+    )
+  }
+
+  func testAuthorOutboxGroupsAuthorsByRelayAndExcludesConfiguredRelays() throws {
+    let alice = String(repeating: "a", count: 64)
+    let bob = String(repeating: "b", count: 64)
+    let configured = try XCTUnwrap(URL(string: "wss://configured.example"))
+    let shared = try XCTUnwrap(URL(string: "wss://shared.example"))
+    let aliceOnly = try XCTUnwrap(URL(string: "wss://alice.example"))
+
+    let groups = AuthorOutboxFeed.relayGroups(
+      authors: [alice, bob],
+      writeRelayURLsByAuthor: [
+        alice: [configured, shared, aliceOnly],
+        bob: [shared],
+      ],
+      excluding: [configured]
+    )
+
+    XCTAssertEqual(groups.map(\.relayURL), [shared, aliceOnly])
+    XCTAssertEqual(groups[0].authors, [alice, bob])
+    XCTAssertEqual(groups[1].authors, [alice])
+  }
+
+  func testAuthorOutboxCapsTransientRelayConnections() throws {
+    let author = String(repeating: "a", count: 64)
+    let relays = try (0..<20).map { index in
+      try XCTUnwrap(URL(string: "wss://relay-\(index).example"))
+    }
+    let groups = AuthorOutboxFeed.relayGroups(
+      authors: [author],
+      writeRelayURLsByAuthor: [author: relays],
+      excluding: []
+    )
+
+    XCTAssertLessThanOrEqual(groups.count, AuthorOutboxFeed.maximumRelayConnections)
+    XCTAssertEqual(groups.count, AuthorOutboxFeed.maximumWriteRelaysPerAuthor)
+  }
+
+  func testCoveredHomeCannotRestartOrResumePresentation() {
+    XCTAssertFalse(
+      HomeSessionLifecycle.canStart(
+        viewIsVisible: true,
+        navigationIsAtRoot: false,
+        initialLoadIsAllowed: true
+      )
+    )
+  }
+
+  func testVisibleRootHomeCanStart() {
+    XCTAssertTrue(
+      HomeSessionLifecycle.canStart(
+        viewIsVisible: true,
+        navigationIsAtRoot: true,
+        initialLoadIsAllowed: true
+      )
+    )
+  }
+
+  func testOpaqueTokenDumpIsRejectedButBase64ImageStaysPublishable() {
+    let blob = "sbkimdm1:" + String(repeating: "Ab3+/xyzQW", count: 12)
+    XCTAssertFalse(TextNoteFeedPolicy.accepts(content: blob))
+
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    XCTAssertNotNil(InlineNoteImage.match(in: png))
+    XCTAssertTrue(TextNoteFeedPolicy.accepts(content: png))
+    XCTAssertTrue(
+      TextNoteFeedPolicy.accepts(content: png.enumerated().map { index, character in
+        index > 0 && index.isMultiple(of: 40) ? "\n\(character)" : String(character)
+      }.joined())
+    )
+    XCTAssertTrue(
+      TextNoteFeedPolicy.accepts(
+        content: "See https://example.com/" + String(repeating: "a", count: 120)
+      )
+    )
+    XCTAssertTrue(
+      TextNoteFeedPolicy.accepts(content: "nevent1" + String(repeating: "qqp", count: 40))
+    )
+    XCTAssertTrue(TextNoteFeedPolicy.accepts(content: String(repeating: "hola mundo ", count: 20)))
+  }
+
+  func testMachineReadableDocumentIsRejectedWithoutHidingHumanText() {
+    let payload = """
+      {"type":"zone_presence","zone":"7gS9HiiyJAlzX6DpcYoq","devicePk":"0f92","swarm":"70.162.9.155:4040","role":"gateway","relays":["ws://10.0.30.44:7447"],"hostPlatform":"linux","serviceVersion":"0.1.3"}
+      """
+
+    XCTAssertFalse(TextNoteFeedPolicy.accepts(content: payload))
+    XCTAssertFalse(
+      TextNoteFeedPolicy.accepts(
+        content: """
+          ```json
+          {"type":"zone_presence","role":"gateway"}
+          ```
+          """
+      )
+    )
+    XCTAssertFalse(TextNoteFeedPolicy.accepts(content: #"["ws://10.0.30.44:7447","wss://relay.example"]"#))
+    XCTAssertTrue(
+      TextNoteFeedPolicy.accepts(
+        content: #"El dijo "no" y ella respondió "sí", y después {esto} no es un evento."#
+      )
+    )
+    XCTAssertTrue(
+      TextNoteFeedPolicy.accepts(
+        content: "Mirá este payload:\n{\"type\":\"zone_presence\",\"role\":\"gateway\"}"
+      )
+    )
+    XCTAssertTrue(TextNoteFeedPolicy.accepts(content: "\"just a thought\""))
+    XCTAssertTrue(TextNoteFeedPolicy.accepts(content: "{not json"))
+  }
+
+  func testTechnicalRosterEnvelopeIsRejectedWithoutHidingHumanText() {
+    let payload = String(repeating: "a1", count: 96)
+
+    XCTAssertFalse(
+      TextNoteFeedPolicy.accepts(content: "channel:__roster\n\(payload)")
+    )
+    XCTAssertTrue(
+      TextNoteFeedPolicy.accepts(content: "I saw channel:__roster in a debug log")
+    )
+    XCTAssertTrue(
+      TextNoteFeedPolicy.accepts(content: "channel:__roster\nnot-an-encrypted-payload")
+    )
+  }
+
+  func testNetworkFeedRejectsMarkedAndLegacyReplies() throws {
+    let rootID = String(repeating: "b", count: 64)
+    let markedReply = try textNoteEvent(
+      id: "1",
+      tags: [["e", rootID, "", "root"]]
+    )
+    let legacyReply = try textNoteEvent(
+      id: "2",
+      tags: [["e", rootID]]
+    )
+
+    XCTAssertNil(FeedItem(networkEvent: markedReply))
+    XCTAssertNil(FeedItem(networkEvent: legacyReply))
+    XCTAssertNotNil(FeedItem(networkEvent: markedReply, includeReplies: true))
+    XCTAssertNotNil(FeedItem(networkEvent: legacyReply, includeReplies: true))
+  }
+
+  func testProfileFeedFiltersSeparatePostsRepliesRepostsAndMentions() {
+    let post = item("post", at: 4)
+    let reply = feedItem("reply", at: 3, replyTo: String(repeating: "a", count: 64))
+    let repost = feedItem(
+      "repost",
+      at: 2,
+      repost: FeedRepost(
+        eventId: "repost-event",
+        publicKey: "actor",
+        createdAt: Date(timeIntervalSince1970: 2),
+        createdAtTimestamp: 2
+      )
+    )
+    let mention = feedItem(
+      "mention",
+      at: 1,
+      tags: [NostrTag(id: "p", values: [String(repeating: "b", count: 64)])]
+    )
+
+    XCTAssertTrue(ProfileFeedFilter.posts.matches(post))
+    XCTAssertTrue(ProfileFeedFilter.replies.matches(reply))
+    XCTAssertTrue(ProfileFeedFilter.reposts.matches(repost))
+    XCTAssertTrue(ProfileFeedFilter.mentions.matches(mention))
+
+    for filter in ProfileFeedFilter.allCases {
+      XCTAssertEqual([post, reply, repost, mention].filter(filter.matches).count, 1)
+    }
+  }
+
+  func testEventMentionAndQuoteRemainEligibleForFeed() throws {
+    let targetID = String(repeating: "b", count: 64)
+    let eventMention = try textNoteEvent(
+      id: "3",
+      tags: [["e", targetID, "", "mention"]]
+    )
+    let quote = try textNoteEvent(
+      id: "4",
+      tags: [["q", targetID]]
+    )
+
+    XCTAssertNotNil(FeedItem(networkEvent: eventMention))
+    XCTAssertNotNil(FeedItem(networkEvent: quote))
+  }
+
+  func testPersistedReplySummaryIsNotEligibleForFeed() {
+    let summary = PersistedTextNoteSummary(
+      eventId: String(repeating: "1", count: 64),
+      publicKey: String(repeating: "a", count: 64),
+      content: "A reply",
+      createdAt: Date(),
+      replyEventId: String(repeating: "b", count: 64)
+    )
+
+    let item = FeedItem(summary: summary)
+    XCTAssertTrue(item.isReply)
+    XCTAssertFalse(item.isEligibleForFeed)
+  }
+
+  @MainActor
+  func testCachedFeedKeepsReplyStoredButOmitsItFromTimeline() throws {
+    let schema = Schema([RTextNote.self, RRepost.self, RUserProfile.self])
+    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+    let container = try ModelContainer(for: schema, configurations: [configuration])
+    let context = ModelContext(container)
+    let now = Date()
+    let rootID = String(repeating: "b", count: 64)
+
+    context.insert(
+      RTextNote(
+        eventId: "reply",
+        publicKey: String(repeating: "a", count: 64),
+        content: "A reply",
+        createdAt: now,
+        rootEventId: rootID,
+        replyEventId: rootID
+      )
+    )
+    context.insert(
+      RTextNote(
+        eventId: "root",
+        publicKey: String(repeating: "c", count: 64),
+        content: "A root post",
+        createdAt: now.addingTimeInterval(-1)
+      )
+    )
+    try context.save()
+
+    let items = HomeFeedController.cachedItems(
+      in: container,
+      scope: .global,
+      through: now,
+      limit: 12,
+      fetchLimit: 96
+    )
+
+    XCTAssertEqual(items.map(\.id), ["root"])
+    XCTAssertEqual(try context.fetchCount(FetchDescriptor<RTextNote>()), 2)
+  }
+
+  @MainActor
+  func testProfileCacheIncludesAuthoredReplies() throws {
+    let schema = Schema([RTextNote.self, RRepost.self, RUserProfile.self])
+    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+    let container = try ModelContainer(for: schema, configurations: [configuration])
+    let context = ModelContext(container)
+    let publicKey = String(repeating: "a", count: 64)
+    let rootID = String(repeating: "b", count: 64)
+
+    context.insert(
+      RTextNote(
+        eventId: "profile-reply",
+        publicKey: publicKey,
+        content: "An authored reply",
+        createdAt: Date(),
+        rootEventId: rootID,
+        replyEventId: rootID
+      )
+    )
+    try context.save()
+
+    let profileItems = HomeFeedController.cachedItems(
+      in: container,
+      scope: .profile(pubkey: publicKey),
+      through: Date().addingTimeInterval(1),
+      limit: 12,
+      fetchLimit: 96
+    )
+    let globalItems = HomeFeedController.cachedItems(
+      in: container,
+      scope: .global,
+      through: Date().addingTimeInterval(1),
+      limit: 12,
+      fetchLimit: 96
+    )
+
+    XCTAssertEqual(profileItems.map(\.id), ["profile-reply"])
+    XCTAssertTrue(globalItems.isEmpty)
+  }
+
+  @MainActor
+  func testProfileCacheFiltersByAuthorBeforeApplyingFetchLimit() throws {
+    let schema = Schema([RTextNote.self, RRepost.self, RUserProfile.self])
+    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+    let container = try ModelContainer(for: schema, configurations: [configuration])
+    let context = ModelContext(container)
+    let targetPublicKey = String(repeating: "a", count: 64)
+    let now = Date()
+
+    context.insert(
+      RTextNote(
+        eventId: "target-note",
+        publicKey: targetPublicKey,
+        content: "profile note",
+        createdAt: now.addingTimeInterval(-1_000)
+      )
+    )
+
+    for index in 0..<320 {
+      context.insert(
+        RTextNote(
+          eventId: "global-\(index)",
+          publicKey: String(repeating: "b", count: 64),
+          content: "global note",
+          createdAt: now.addingTimeInterval(TimeInterval(-index))
+        )
+      )
+    }
+    try context.save()
+
+    let items = HomeFeedController.cachedItems(
+      in: container,
+      scope: .profile(pubkey: targetPublicKey),
+      through: now,
+      limit: 12,
+      fetchLimit: 288
+    )
+
+    XCTAssertEqual(items.map(\.id), ["target-note"])
+  }
+
+  @MainActor
+  func testCachedFeedOmitsTechnicalRosterEnvelopes() throws {
+    let schema = Schema([RTextNote.self, RRepost.self, RUserProfile.self])
+    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+    let container = try ModelContainer(for: schema, configurations: [configuration])
+    let context = ModelContext(container)
+    let now = Date()
+    let payload = String(repeating: "ef", count: 96)
+
+    context.insert(
+      RTextNote(
+        eventId: "technical-note",
+        publicKey: String(repeating: "a", count: 64),
+        content: "channel:__roster\n\(payload)",
+        createdAt: now
+      )
+    )
+    context.insert(
+      RTextNote(
+        eventId: "human-note",
+        publicKey: String(repeating: "b", count: 64),
+        content: "hello",
+        createdAt: now.addingTimeInterval(-1)
+      )
+    )
+    try context.save()
+
+    let items = HomeFeedController.cachedItems(
+      in: container,
+      scope: .global,
+      through: now,
+      limit: 12,
+      fetchLimit: 96
+    )
+
+    XCTAssertEqual(items.map(\.id), ["human-note"])
+  }
+
+  @MainActor
+  func testTechnicalRosterCachePruneRemovesOnlyMachineEnvelopes() async throws {
+    let schema = Schema([RTextNote.self, RRepost.self, RUserProfile.self])
+    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+    let container = try ModelContainer(for: schema, configurations: [configuration])
+    let context = ModelContext(container)
+    let payload = String(repeating: "42", count: 96)
+
+    context.insert(
+      RTextNote(
+        eventId: "technical-note",
+        publicKey: String(repeating: "a", count: 64),
+        content: "channel:__roster\n\(payload)",
+        createdAt: Date()
+      )
+    )
+    context.insert(
+      RTextNote(
+        eventId: "human-note",
+        publicKey: String(repeating: "b", count: 64),
+        content: "channel:__roster\nthis is a human-readable note",
+        createdAt: Date()
+      )
+    )
+    try context.save()
+
+    let persistence = RelayPersistenceActor(modelContainer: container)
+    let firstPruneCount = await persistence.pruneTechnicalTransportTextNotes()
+    let secondPruneCount = await persistence.pruneTechnicalTransportTextNotes()
+    XCTAssertEqual(firstPruneCount, 1)
+    XCTAssertEqual(secondPruneCount, 0)
+
+    let remainingNotes = try ModelContext(container).fetch(FetchDescriptor<RTextNote>())
+    XCTAssertEqual(remainingNotes.map(\.eventId), ["human-note"])
+  }
+
+  @MainActor
+  func testProfileInitialPageMergesCachedAndRelayItemsWithoutGapsOrDuplicates() {
+    let cachedItems = [
+      item("newest", at: 50),
+      item("cached-older", at: 20),
+      item("isolated-stale-cache", at: 1),
+    ]
+    let relayItems = [
+      item("newest", at: 50),
+      item("missing-newer", at: 40),
+      item("missing-middle", at: 30),
+      item("cached-older", at: 20),
+      item("oldest", at: 10),
+    ]
+
+    let presentation = HomeFeedController.initialPagePresentation(
+      cachedItems: cachedItems,
+      relayItems: relayItems,
+      visibleLimit: 3,
+      bufferLimit: 2
+    )
+
+    XCTAssertEqual(
+      presentation.visibleItems.map(\.id),
+      ["newest", "missing-newer", "missing-middle"]
+    )
+    XCTAssertEqual(
+      presentation.bufferedItems.map(\.id),
+      ["cached-older", "oldest"]
+    )
+    XCTAssertFalse(
+      presentation.bufferedItems.contains { $0.id == "isolated-stale-cache" }
+    )
+  }
+
+  @MainActor
+  func testProfileInitialPageKeepsCachedItemsWhenRelayIsUnavailable() {
+    let presentation = HomeFeedController.initialPagePresentation(
+      cachedItems: [item("cached", at: 20), item("older", at: 10)],
+      relayItems: [],
+      visibleLimit: 1,
+      bufferLimit: 1
+    )
+
+    XCTAssertEqual(presentation.visibleItems.map(\.id), ["cached"])
+    XCTAssertEqual(presentation.bufferedItems.map(\.id), ["older"])
+  }
+
+  @MainActor
+  func testFollowersArePagedThroughARelayAndReportedPageByPage() throws {
+    let schema = Schema([
+      RTextNote.self, RRepost.self, RUserProfile.self, RContactList.self, RFollowNotification.self,
+    ])
+    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+    let container = try ModelContainer(for: schema, configurations: [configuration])
+    let admission = HomeLiveEventAdmission()
+    let relay = NostrRelay(
+      urlString: "wss://relay.example.com",
+      modelContainer: container,
+      persistenceActor: RelayPersistenceActor(modelContainer: container),
+      zapReceiptValidator: ZapReceiptValidator(modelContainer: container),
+      homeLiveAdmission: { eventID, createdAt, item in
+        admission.admit(eventID: eventID, createdAt: createdAt, item: item)
+      }
+    )
+    let target = String(repeating: "c", count: 64)
+    var reports: [(count: Int, isFinished: Bool)] = []
+    relay.onFollowersPage = { owner, _, publicKeys, isFinished in
+      XCTAssertEqual(owner, target)
+      reports.append((publicKeys.count, isFinished))
+    }
+    func followersSubscription() -> Subscription? {
+      relay.contactListSubs.first { $0.subType == "followedBy" }?.subscription
+    }
+    func deliverPage(followers: [(follower: Int, createdAt: Int)]) throws {
+      let subscriptionID = try XCTUnwrap(followersSubscription()?.id)
+      for (follower, createdAt) in followers {
+        let event = """
+          ["EVENT","\(subscriptionID)",{"id":"\(String(format: "%064x", follower * 1_000 + createdAt))",\
+          "pubkey":"\(String(format: "%064x", follower))","created_at":\(createdAt),"kind":3,\
+          "tags":[["p","\(target)"]],"content":"","sig":"\(String(repeating: "0", count: 128))"}]
+          """
+        relay.parse(try RelayMessage(text: event))
+      }
+      relay.parse(try RelayMessage(text: #"["EOSE","\#(subscriptionID)"]"#))
+    }
+
+    let since = Date(timeIntervalSince1970: 50)
+    relay.subscribeContactList(
+      forPublicKey: target,
+      followers: NostrRelay.FollowersRequest(since: since)
+    )
+    XCTAssertEqual(followersSubscription()?.filters.first?.since?.timestamp, 50)
+
+    try deliverPage(followers: [(1, 300), (2, 200), (3, 100)])
+    XCTAssertEqual(followersSubscription()?.filters.first?.until?.timestamp, 100)
+    XCTAssertEqual(followersSubscription()?.filters.first?.since?.timestamp, 50)
+
+    relay.subscribeContactList(forPublicKey: target, followers: nil)
+    XCTAssertNotNil(followersSubscription(), "Refreshing the follow list keeps the scan running")
+
+    try deliverPage(followers: [(3, 100), (4, 90)])
+    try deliverPage(followers: [(4, 90)])
+    XCTAssertNil(followersSubscription())
+    XCTAssertEqual(reports.map(\.count), [3, 4, 4])
+    XCTAssertEqual(reports.map(\.isFinished), [false, false, true])
+  }
+
+  @MainActor
+  func testPullRefreshArmsOnlyUnderAFingerAndRefreshesOncePerRelease() async {
+    let pullRefresh = FeedPullRefresh()
+
+    pullRefresh.updatePull(distance: 36, isTracking: true)
+    XCTAssertEqual(pullRefresh.progress, 0.5)
+    XCTAssertFalse(pullRefresh.dragEnded())
+
+    pullRefresh.updatePull(distance: 90, isTracking: false)
+    XCTAssertEqual(pullRefresh.progress, 1)
+    XCTAssertFalse(pullRefresh.isArmed, "Bouncing past the trigger does not arm it")
+
+    pullRefresh.updatePull(distance: 90, isTracking: true)
+    XCTAssertTrue(pullRefresh.dragEnded())
+
+    var refreshCount = 0
+    let finished = expectation(description: "refresh finished")
+    pullRefresh.refresh {
+      refreshCount += 1
+      finished.fulfill()
+    }
+    pullRefresh.refresh { refreshCount += 1 }
+    XCTAssertTrue(pullRefresh.isRefreshing)
+    XCTAssertFalse(pullRefresh.isArmed)
+
+    await fulfillment(of: [finished], timeout: 1)
+    await Task.yield()
+    XCTAssertEqual(refreshCount, 1)
+    XCTAssertFalse(pullRefresh.isRefreshing)
+  }
+
+  func testFollowersAreRescannedWeeklyAndOtherwiseFetchedIncrementally() {
+    let now = Date(timeIntervalSince1970: 10_000_000)
+    let minute: TimeInterval = 60
+    let day: TimeInterval = 24 * 60 * minute
+
+    XCTAssertEqual(FollowerRefreshPlan.plan(refreshedAt: nil, fullScanAt: nil, now: now, force: false), .full)
+    XCTAssertEqual(
+      FollowerRefreshPlan.plan(refreshedAt: now, fullScanAt: now - 8 * day, now: now, force: false),
+      .full
+    )
+    XCTAssertEqual(
+      FollowerRefreshPlan.plan(refreshedAt: now - 5 * minute, fullScanAt: now - day, now: now, force: false),
+      .skip
+    )
+    XCTAssertEqual(
+      FollowerRefreshPlan.plan(refreshedAt: now - 5 * minute, fullScanAt: now - day, now: now, force: true),
+      .incremental(since: now - 15 * minute)
+    )
+    XCTAssertEqual(
+      FollowerRefreshPlan.plan(refreshedAt: now - 2 * day, fullScanAt: now - 3 * day, now: now, force: false),
+      .incremental(since: now - 2 * day - 10 * minute)
+    )
+  }
+
+  func testFollowerRefreshCompletesOnceEveryRelayFinishes() {
+    var session = FollowerRefreshSession(
+      startedAt: Date(),
+      isFullScan: true,
+      relayURLs: ["wss://one", "wss://two"]
+    )
+
+    session.record(["a", "b"], from: "wss://one", isFinished: false)
+    session.record(["b", "c"], from: "wss://two", isFinished: true)
+    XCTAssertFalse(session.isComplete)
+
+    session.record(["a", "b", "d"], from: "wss://one", isFinished: true)
+    XCTAssertTrue(session.isComplete)
+    XCTAssertEqual(session.publicKeys, ["a", "b", "c", "d"])
+  }
+
+  @MainActor
+  func testFollowNotificationsPersistMetadataWithoutKind3Payload() async throws {
+    let schema = Schema([
+      RTextNote.self, RRepost.self, RUserProfile.self, RContactList.self,
+      RFollowNotification.self, RReaction.self, RZapReceipt.self, RThreadEvent.self,
+    ])
+    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+    let container = try ModelContainer(for: schema, configurations: [configuration])
+    let persistence = RelayPersistenceActor(modelContainer: container)
+    let follower = String(repeating: "b", count: 64)
+    let target = String(repeating: "a", count: 64)
+    let eventID = String(repeating: "f", count: 64)
+    let createdAt = Date(timeIntervalSince1970: 1_700_000_000)
+
+    let result = await persistence.ingest(
+      RelayPersistenceBatch(
+        profileEvents: [],
+        textNoteEvents: [],
+        repostEvents: [],
+        reactionEvents: [],
+        zapReceipts: [],
+        followEvents: [
+          RelayFollowPersistenceEvent(
+            eventID: eventID,
+            followerPublicKey: follower,
+            targetPublicKey: target,
+            createdAt: createdAt
+          )
+        ],
+        threadActivityEvents: [],
+        profileFetchedTextNoteIDs: []
+      )
+    )
+
+    XCTAssertNil(result.errorDescription)
+    XCTAssertEqual(result.activityItems.map(\.kind), [.follow])
+    XCTAssertEqual(result.activityItems.first?.actorPublicKey, follower)
+    XCTAssertEqual(result.activityItems.first?.id, "follow:\(eventID)")
+
+    let stored = try ModelContext(container).fetch(FetchDescriptor<RFollowNotification>())
+    XCTAssertEqual(stored.map(\.eventId), [eventID])
+    XCTAssertEqual(stored.first?.followerPublicKey, follower)
+    XCTAssertEqual(stored.first?.targetPublicKey, target)
+  }
+
+  func testFollowActivityItemKeepsOnlyTheFollowerIdentity() {
+    let follower = String(repeating: "b", count: 64)
+    let item = ActivityItem(
+      followEventID: "event",
+      followerPublicKey: follower,
+      targetPublicKey: String(repeating: "a", count: 64),
+      createdAt: Date(timeIntervalSince1970: 10)
+    )
+
+    XCTAssertEqual(item.kind, .follow)
+    XCTAssertEqual(item.id, "follow:event")
+    XCTAssertEqual(item.route, .profile(publicKey: follower))
+  }
+
+  @MainActor
+  func testFullScanDropsUnfollowersWhileIncrementalRefreshOnlyAdds() throws {
+    let schema = Schema([RUserProfile.self, RContactList.self])
+    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+    let container = try ModelContainer(for: schema, configurations: [configuration])
+    let context = ModelContext(container)
+    let contactList = RContactList.createEmpty(withPublicKey: "owner")
+    context.insert(contactList)
+    let scanDate = Date(timeIntervalSince1970: 1_000)
+    let laterDate = Date(timeIntervalSince1970: 2_000)
+
+    contactList.applyFollowers(
+      ["b", "a", "c"],
+      replacingKnownFollowers: true,
+      refreshedAt: scanDate,
+      isFullScan: true,
+      in: context
+    )
+    XCTAssertEqual(contactList.followedByPublicKeys, ["a", "b", "c"])
+    XCTAssertEqual(contactList.followedByFullScanAt, scanDate)
+
+    contactList.applyFollowers(
+      ["d"],
+      replacingKnownFollowers: false,
+      refreshedAt: laterDate,
+      isFullScan: false,
+      in: context
+    )
+    XCTAssertEqual(contactList.followedByPublicKeys, ["a", "b", "c", "d"])
+    XCTAssertEqual(contactList.followedByRefreshedAt, laterDate)
+    XCTAssertEqual(contactList.followedByFullScanAt, scanDate)
+
+    contactList.applyFollowers(
+      ["c", "a", "e"],
+      replacingKnownFollowers: true,
+      refreshedAt: laterDate,
+      isFullScan: true,
+      in: context
+    )
+    XCTAssertEqual(contactList.followedByPublicKeys, ["a", "c", "e"])
+    XCTAssertEqual(contactList.followedByCount, 3)
+    XCTAssertEqual(contactList.followedBy.map(\.publicKey), ["a", "c", "e"])
+  }
+
+  @MainActor
+  func testContactListRequestIsRetainedWhileRelayConnects() throws {
+    let schema = Schema([RTextNote.self, RRepost.self, RUserProfile.self])
+    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+    let container = try ModelContainer(for: schema, configurations: [configuration])
+    let persistence = RelayPersistenceActor(modelContainer: container)
+    let admission = HomeLiveEventAdmission()
+    let relay = NostrRelay(
+      urlString: "wss://relay.example.com",
+      modelContainer: container,
+      persistenceActor: persistence,
+      zapReceiptValidator: ZapReceiptValidator(modelContainer: container),
+      homeLiveAdmission: { eventID, createdAt, item in
+        admission.admit(eventID: eventID, createdAt: createdAt, item: item)
+      }
+    )
+    let publicKey = String(repeating: "c", count: 64)
+
+    XCTAssertFalse(relay.connected)
+    relay.subscribeContactList(forPublicKey: publicKey)
+
+    XCTAssertEqual(relay.contactListSubs.count, 2)
+    XCTAssertEqual(Set(relay.contactListSubs.map(\.subType)), ["following", "followedBy"])
+
+    relay.subscribeContactList(forPublicKey: publicKey)
+    XCTAssertEqual(relay.contactListSubs.count, 2)
+  }
+
+  @MainActor
+  func testDisconnectCompletesPendingTextNoteLookupExactlyOnce() throws {
+    let schema = Schema([RTextNote.self, RRepost.self, RUserProfile.self])
+    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+    let container = try ModelContainer(for: schema, configurations: [configuration])
+    let persistence = RelayPersistenceActor(modelContainer: container)
+    let admission = HomeLiveEventAdmission()
+    let relay = NostrRelay(
+      urlString: "wss://relay.example.com",
+      modelContainer: container,
+      persistenceActor: persistence,
+      zapReceiptValidator: ZapReceiptValidator(modelContainer: container),
+      homeLiveAdmission: { eventID, createdAt, item in
+        admission.admit(eventID: eventID, createdAt: createdAt, item: item)
+      }
+    )
+    var completionCount = 0
+
+    relay.subscribeTextNoteEvent(eventID: String(repeating: "a", count: 64)) { items in
+      completionCount += 1
+      XCTAssertTrue(items.isEmpty)
+    }
+
+    relay.disconnect()
+    relay.disconnect()
+
+    XCTAssertEqual(completionCount, 1)
+  }
+
+  @MainActor
+  func testStaleWebSocketCallbacksCannotReplaceCurrentConnectionState() throws {
+    let schema = Schema([RTextNote.self, RRepost.self, RUserProfile.self])
+    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+    let container = try ModelContainer(for: schema, configurations: [configuration])
+    let admission = HomeLiveEventAdmission()
+    let relay = NostrRelay(
+      urlString: "wss://relay.example.com",
+      modelContainer: container,
+      persistenceActor: RelayPersistenceActor(modelContainer: container),
+      zapReceiptValidator: ZapReceiptValidator(modelContainer: container),
+      homeLiveAdmission: { eventID, createdAt, item in
+        admission.admit(eventID: eventID, createdAt: createdAt, item: item)
+      }
+    )
+    let session = URLSession(configuration: .ephemeral)
+    let currentTask = session.webSocketTask(
+      with: try XCTUnwrap(URL(string: "wss://current.example.com"))
+    )
+    let staleTask = session.webSocketTask(
+      with: try XCTUnwrap(URL(string: "wss://stale.example.com"))
+    )
+
+    relay.webSocketTask = currentTask
+    relay.connected = false
+    relay.isConnecting = true
+    relay.shouldReconnect = true
+
+    relay.urlSession(session, webSocketTask: staleTask, didOpenWithProtocol: nil)
+    XCTAssertFalse(relay.connected)
+    XCTAssertTrue(relay.isConnecting)
+    XCTAssertTrue(relay.webSocketTask === currentTask)
+
+    relay.urlSession(
+      session,
+      webSocketTask: staleTask,
+      didCloseWith: .abnormalClosure,
+      reason: nil
+    )
+    XCTAssertFalse(relay.connected)
+    XCTAssertTrue(relay.isConnecting)
+    XCTAssertTrue(relay.webSocketTask === currentTask)
+
+    relay.disconnect()
+    session.invalidateAndCancel()
+  }
+
+  func testCapacitySaturatesOnceAndDropsHomeOnlyOverflow() {
+    let admission = HomeLiveEventAdmission(capacity: 3, refreshCapacity: 2)
+    _ = admission.activate()
+
+    XCTAssertEqual(admit("a", at: 1, to: admission), .collectBacklog)
+    XCTAssertEqual(admit("b", at: 2, to: admission), .collectBacklog)
+
+    let capacityResult = admission.admit(eventID: "c", createdAt: 3, item: item("c", at: 3))
+    XCTAssertEqual(capacityResult.decision, .collectBacklog)
+    XCTAssertEqual(capacityResult.snapshot.state, .saturated(displayCount: 3))
+    XCTAssertEqual(capacityResult.snapshot.pendingCount, 3)
+
+    let overflowResult = admission.admit(eventID: "d", createdAt: 4, item: item("d", at: 4))
+    XCTAssertEqual(overflowResult.decision, .dropSaturated)
+    XCTAssertFalse(overflowResult.shouldNotifyObservers)
+    XCTAssertEqual(overflowResult.snapshot.state, .saturated(displayCount: 3))
+    XCTAssertEqual(overflowResult.snapshot.pendingCount, 3)
+    XCTAssertEqual(overflowResult.snapshot.latestObservedCursor, 4)
+  }
+
+  func testDuplicateRelayDeliveryDoesNotConsumeCapacity() {
+    let admission = HomeLiveEventAdmission(capacity: 2, refreshCapacity: 2)
+    _ = admission.activate()
+
+    XCTAssertEqual(admit("same", at: 1, to: admission), .collectBacklog)
+    let duplicate = admission.admit(eventID: "same", createdAt: 1, item: item("same", at: 1))
+    XCTAssertEqual(duplicate.decision, .dropDuplicate)
+    XCTAssertFalse(duplicate.shouldNotifyObservers)
+    XCTAssertEqual(admission.snapshot().pendingCount, 1)
+    XCTAssertEqual(admit("other", at: 2, to: admission), .collectBacklog)
+    XCTAssertEqual(admission.snapshot().state, .saturated(displayCount: 2))
+  }
+
+  func testInactiveHomeDropsCandidateAndRequestsBoundedRebase() {
+    let admission = HomeLiveEventAdmission(capacity: 3, refreshCapacity: 2)
+
+    let result = admission.admit(eventID: "a", createdAt: 10, item: item("a", at: 10))
+    XCTAssertEqual(result.decision, .dropInactive)
+    XCTAssertEqual(result.snapshot.pendingCount, 0)
+    XCTAssertEqual(result.snapshot.latestObservedCursor, 10)
+
+    let activation = admission.activate()
+    XCTAssertTrue(activation.needsRebase)
+    XCTAssertEqual(activation.snapshot.state, .inactive(needsRebase: true))
+  }
+
+  func testLatestRefreshMergesOnlyBoundedHandoffAndResetsBacklog() {
+    let admission = HomeLiveEventAdmission(capacity: 2, refreshCapacity: 2)
+    _ = admission.activate()
+    XCTAssertEqual(admit("old-a", at: 1, to: admission), .collectBacklog)
+    XCTAssertEqual(admit("old-b", at: 2, to: admission), .collectBacklog)
+
+    XCTAssertEqual(admission.beginRefresh().state, .refreshing)
+    XCTAssertEqual(admit("live-a", at: 12, to: admission), .collectRefreshHandoff)
+    XCTAssertEqual(admit("live-b", at: 11, to: admission), .collectRefreshHandoff)
+    XCTAssertEqual(admit("live-c", at: 13, to: admission), .dropSaturated)
+
+    let completed = admission.completeRefresh(
+      pageItems: [item("page", at: 10), item("live-a", at: 12)],
+      newestCursor: 12
+    )
+
+    XCTAssertEqual(completed.items.map(\.id), ["live-a", "live-b", "page"])
+    XCTAssertEqual(completed.snapshot.state, .collecting)
+    XCTAssertEqual(completed.snapshot.pendingCount, 0)
+    XCTAssertEqual(completed.snapshot.latestObservedCursor, 13)
+  }
+
+  func testMemoryWarningDropsBacklogButRetainsScalarCursorForRebase() {
+    let admission = HomeLiveEventAdmission(capacity: 3, refreshCapacity: 2)
+    _ = admission.activate()
+    XCTAssertEqual(admit("a", at: 10, to: admission), .collectBacklog)
+    XCTAssertEqual(admit("b", at: 12, to: admission), .collectBacklog)
+
+    let snapshot = admission.handleMemoryWarning()
+
+    XCTAssertEqual(snapshot.state, .inactive(needsRebase: true))
+    XCTAssertEqual(snapshot.pendingCount, 0)
+    XCTAssertEqual(snapshot.latestObservedCursor, 12)
+    XCTAssertTrue(admission.activate().needsRebase)
+  }
+
+  func testInactiveHomeRequiresBoundedRebaseAfterStaleInterval() {
+    let admission = HomeLiveEventAdmission(
+      capacity: 3,
+      refreshCapacity: 2,
+      staleInterval: 300
+    )
+    let departure = Date(timeIntervalSince1970: 1_000)
+    _ = admission.activate(now: departure)
+    _ = admission.deactivate(now: departure)
+
+    XCTAssertFalse(
+      admission.activate(now: departure.addingTimeInterval(299)).needsRebase
+    )
+
+    _ = admission.deactivate(now: departure)
+    XCTAssertTrue(
+      admission.activate(now: departure.addingTimeInterval(300)).needsRebase
+    )
+  }
+
+  func testIncrementalPresentationAppendsOneItemWithoutRemovingExistingItems() {
+    var items = [item("newest", at: 30), item("visible", at: 20)]
+    var visibleIDs = Set(items.map(\.id))
+    let originalIDs = items.map(\.id)
+
+    XCTAssertTrue(
+      IncrementalTailPresentation.append(
+        item("older", at: 10),
+        id: \.id,
+        to: &items,
+        visibleIDs: &visibleIDs,
+        belongsAfterTail: belongsAfterFeedTail
+      )
+    )
+    XCTAssertEqual(Array(items.dropLast()).map(\.id), originalIDs)
+    XCTAssertEqual(items.last?.id, "older")
+    XCTAssertEqual(items.count, originalIDs.count + 1)
+  }
+
+  func testIncrementalPresentationAppendsSeveralItemsInOneBatch() {
+    var items = [item("newest", at: 60), item("visible", at: 50)]
+    var candidates = [
+      item("older-1", at: 40),
+      item("older-2", at: 30),
+      item("older-3", at: 20),
+      item("buffered", at: 10),
+    ]
+    var visibleIDs = Set(items.map(\.id))
+
+    let appendedItems = IncrementalTailPresentation.appendBatch(
+      from: &candidates,
+      limit: 3,
+      id: \.id,
+      to: &items,
+      visibleIDs: &visibleIDs,
+      belongsAfterTail: belongsAfterFeedTail
+    )
+
+    XCTAssertEqual(appendedItems.map(\.id), ["older-1", "older-2", "older-3"])
+    XCTAssertEqual(
+      items.map(\.id),
+      ["newest", "visible", "older-1", "older-2", "older-3"]
+    )
+    XCTAssertEqual(candidates.map(\.id), ["buffered"])
+    XCTAssertEqual(visibleIDs, Set(items.map(\.id)))
+  }
+
+  func testIncrementalPresentationRejectsInsertionAboveVisibleTail() {
+    var items = [item("newest", at: 30), item("visible", at: 20)]
+    var visibleIDs = Set(items.map(\.id))
+    let originalIDs = items.map(\.id)
+
+    XCTAssertFalse(
+      IncrementalTailPresentation.append(
+        item("out-of-order", at: 25),
+        id: \.id,
+        to: &items,
+        visibleIDs: &visibleIDs,
+        belongsAfterTail: belongsAfterFeedTail
+      )
+    )
+    XCTAssertEqual(items.map(\.id), originalIDs)
+    XCTAssertFalse(visibleIDs.contains("out-of-order"))
+  }
+
+  func testIncrementalPresentationRejectsDuplicateWithoutMutation() {
+    var items = [item("newest", at: 30), item("visible", at: 20)]
+    var visibleIDs = Set(items.map(\.id))
+    let originalIDs = items.map(\.id)
+
+    XCTAssertFalse(
+      IncrementalTailPresentation.append(
+        item("visible", at: 10),
+        id: \.id,
+        to: &items,
+        visibleIDs: &visibleIDs,
+        belongsAfterTail: belongsAfterFeedTail
+      )
+    )
+    XCTAssertEqual(items.map(\.id), originalIDs)
+    XCTAssertEqual(visibleIDs, Set(originalIDs))
+  }
+
+  private func admit(
+    _ eventID: String,
+    at timestamp: Int64,
+    to admission: HomeLiveEventAdmission
+  ) -> HomeLiveAdmissionDecision {
+    admission.admit(
+      eventID: eventID,
+      createdAt: timestamp,
+      item: item(eventID, at: timestamp)
+    ).decision
+  }
+
+  private func item(_ id: String, at timestamp: Int64) -> FeedItem {
+    feedItem(id, at: timestamp)
+  }
+
+  private func feedItem(
+    _ id: String,
+    at timestamp: Int64,
+    tags: [NostrTag] = [],
+    replyTo: String? = nil,
+    repost: FeedRepost? = nil
+  ) -> FeedItem {
+    FeedItem(
+      id: id,
+      pubkey: "pubkey",
+      createdAt: Date(timeIntervalSince1970: TimeInterval(timestamp)),
+      createdAtTimestamp: timestamp,
+      content: id,
+      tags: tags,
+      replyTo: replyTo,
+      rootEventId: nil,
+      hashtags: [],
+      isSensitiveContent: false,
+      sensitiveContentReason: "",
+      repost: repost
+    )
+  }
+
+  private func textNoteEvent(id: Character, tags: [[String]]) throws -> Event {
+    let object: [String: Any] = [
+      "id": String(repeating: id, count: 64),
+      "pubkey": String(repeating: "a", count: 64),
+      "created_at": 1_700_000_000,
+      "kind": 1,
+      "tags": tags,
+      "content": "Human text",
+      "sig": String(repeating: "0", count: 128),
+    ]
+    let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+    return try JSONDecoder().decode(Event.self, from: data)
+  }
+
+  private func belongsAfterFeedTail(_ candidate: FeedItem, _ tail: FeedItem) -> Bool {
+    candidate.createdAtTimestamp < tail.createdAtTimestamp
+      || (
+        candidate.createdAtTimestamp == tail.createdAtTimestamp
+          && candidate.id > tail.id
+      )
+  }
+}
+
+@MainActor
+final class FeedCollectionScrollingTests: XCTestCase {
+  private struct Row: Identifiable, Equatable {
+    let id: String
+    let height: CGFloat
+  }
+
+  private final class Model: ObservableObject {
+    @Published var rows: [Row]
+    @Published var scrollToTopRequest = 0
+    var nearEndCount = 0
+
+    init(rows: [Row]) {
+      self.rows = rows
+    }
+  }
+
+  private struct Harness: View {
+    @ObservedObject var model: Model
+
+    var body: some View {
+      FeedCollectionView(
+        rows: model.rows,
+        footer: FeedOlderPageState.available,
+        scrollToTopRequest: model.scrollToTopRequest,
+        rowSpacing: 20,
+        contentInsets: NSDirectionalEdgeInsets(top: 16, leading: 0, bottom: 16, trailing: 0),
+        rowContent: { row in Color.blue.frame(height: row.height) },
+        footerContent: { _ in Color.clear.frame(height: 44) },
+        onNearEnd: { model.nearEndCount += 1 }
+      )
+    }
+  }
+
+  private static func rows(_ prefix: String, count: Int) -> [Row] {
+    (0..<count).map { index in
+      Row(id: "\(prefix)-\(index)", height: [120, 340, 180, 520, 90, 260][index % 6])
+    }
+  }
+
+  private func settle() async throws {
+    for _ in 0..<6 {
+      try await Task.sleep(nanoseconds: 60_000_000)
+    }
+  }
+
+  private func readingY(of rowID: String, in collectionView: UICollectionView, model: Model) throws -> CGFloat {
+    let index = try XCTUnwrap(model.rows.firstIndex { $0.id == rowID })
+    let frame = try XCTUnwrap(
+      collectionView.layoutAttributesForItem(at: IndexPath(item: index, section: 0))?.frame
+    )
+    return frame.minY - collectionView.contentOffset.y
+  }
+
+  func testFeedKeepsTheReadingRowAcrossPagesAndLoadsAheadOnce() async throws {
+    let model = Model(rows: Self.rows("page1", count: 40))
+    let host = UIHostingController(rootView: Harness(model: model))
+    let scene = try XCTUnwrap(
+      UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+    )
+    let window = UIWindow(windowScene: scene)
+    window.frame = CGRect(x: 0, y: 0, width: 390, height: 700)
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer { window.isHidden = true }
+    try await settle()
+
+    let collectionView = try XCTUnwrap(host.view.firstFeedSubview(ofType: UICollectionView.self))
+    XCTAssertEqual(model.nearEndCount, 0)
+
+    collectionView.setContentOffset(CGPoint(x: 0, y: 2_400), animated: false)
+    try await settle()
+    let readingRow = "page1-10"
+    let readingY = try readingY(of: readingRow, in: collectionView, model: model)
+
+    model.rows.append(contentsOf: Self.rows("page2", count: 20))
+    try await settle()
+    XCTAssertEqual(try self.readingY(of: readingRow, in: collectionView, model: model), readingY, accuracy: 0.5)
+
+    model.rows = Self.rows("newer", count: 8) + model.rows
+    try await settle()
+    XCTAssertEqual(try self.readingY(of: readingRow, in: collectionView, model: model), readingY, accuracy: 0.5)
+
+    let bottomY = collectionView.contentSize.height + collectionView.adjustedContentInset.bottom
+      - collectionView.bounds.height
+    collectionView.setContentOffset(CGPoint(x: 0, y: bottomY - 200), animated: false)
+    try await settle()
+    collectionView.setContentOffset(CGPoint(x: 0, y: bottomY), animated: false)
+    try await settle()
+    XCTAssertEqual(model.nearEndCount, 1)
+
+    model.rows.append(contentsOf: Self.rows("page3", count: 20))
+    try await settle()
+    let newBottomY = collectionView.contentSize.height + collectionView.adjustedContentInset.bottom
+      - collectionView.bounds.height
+    collectionView.setContentOffset(CGPoint(x: 0, y: newBottomY), animated: false)
+    try await settle()
+    XCTAssertEqual(model.nearEndCount, 2)
+
+    model.scrollToTopRequest += 1
+    try await settle()
+    let deadline = Date().addingTimeInterval(3)
+    while collectionView.contentOffset.y + collectionView.adjustedContentInset.top > 0.5, Date() < deadline {
+      try await Task.sleep(nanoseconds: 20_000_000)
+    }
+    XCTAssertEqual(
+      collectionView.contentOffset.y,
+      -collectionView.adjustedContentInset.top,
+      accuracy: 0.5
+    )
+  }
+}
+
+private extension UIView {
+  func firstFeedSubview<View: UIView>(ofType type: View.Type) -> View? {
+    for subview in subviews {
+      if let match = subview as? View ?? subview.firstFeedSubview(ofType: type) {
+        return match
+      }
+    }
+    return nil
+  }
+}

@@ -1,15 +1,6 @@
 {
-  "originHash" : "44a74419c4004cd3c7cfa16de72dbefad2a04c2be6dbf24cff74e64025b8c8f2",
+  "originHash" : "12b90ba7efb091a6ea20ff65b65eb0cc640d7f1ec787acda1f5f209fb63bec8e",
   "pins" : [
-    {
-      "identity" : "bc-lifehash",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/BlockchainCommons/bc-lifehash",
-      "state" : {
-        "revision" : "9f1d125749b763b932619e682588bb7f26933d29",
-        "version" : "0.4.1"
-      }
-    },
     {
       "identity" : "keychain-swift",
       "kind" : "remoteSourceControl",
@@ -29,39 +20,12 @@
       }
     },
     {
-      "identity" : "lifehash",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/BlockchainCommons/LifeHash",
-      "state" : {
-        "revision" : "fb842d1378b960be6750267e98ae6ce8f287054d",
-        "version" : "6.3.2"
-      }
-    },
-    {
       "identity" : "nostrkit",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/cnixbtc/NostrKit.git",
       "state" : {
         "branch" : "master",
         "revision" : "9b343826a0d60c5d77f790166f42fe8bbd263172"
-      }
-    },
-    {
-      "identity" : "realm-core",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/realm/realm-core.git",
-      "state" : {
-        "revision" : "cccb3ca9e26ec452a29f2f0d4050d1e38b8a3d43",
-        "version" : "14.14.0"
-      }
-    },
-    {
-      "identity" : "realm-swift",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/realm/realm-swift.git",
-      "state" : {
-        "branch" : "master",
-        "revision" : "5fcba6408c99eb3596bf5ae148bfc1a33b5adebd"
       }
     },
     {
@@ -98,15 +62,6 @@
       "state" : {
         "revision" : "b80388789a8058fc99202436225f8f15d35dfbea",
         "version" : "0.8.1"
-      }
-    },
-    {
-      "identity" : "simpletoast",
-      "kind" : "remoteSourceControl",
-      "location" : "https://github.com/sanzaru/SimpleToast.git",
-      "state" : {
-        "revision" : "8d49c8c16d218b03c3428a0d1c8fe79f4e2707a6",
-        "version" : "0.11.0"
       }
     },
     {

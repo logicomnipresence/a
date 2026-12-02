@@ -1,0 +1,125 @@
+---
+import LegalLayout from "../components/LegalLayout.astro";
+import { site } from "../config";
+---
+
+<LegalLayout
+  title="Terms of Use"
+  summary="The terms that govern use of a, including network boundaries, identity responsibility, safety, and availability."
+  lastUpdated="December 1, 2026"
+  documentVersion="1.2"
+>
+  <h2>1. Agreement and eligibility</h2>
+  <p>
+    These Terms govern your use of <strong>a social media</strong> ("a"),
+    operated by {site.operator}. By using a, you agree to these Terms and the{" "}
+    <a href="/community-standards">Community Standards</a>. a is for users
+    aged 18 or older.
+  </p>
+
+  <h2>2. What a is</h2>
+  <p>
+    a is client software for decentralized social networks. It lets your device
+    connect directly to network services operated by independent providers. Logic
+    also operates services for a, including safety reporting and recovery of
+    public profile and relay settings. Logic does not host a centralized social
+    account, proxy ordinary social traffic, or guarantee that an independent
+    provider will accept, retain, deliver, or remove content.
+  </p>
+
+  <h2>3. Your identity and credentials</h2>
+  <p>
+    You are responsible for safeguarding your private identity credentials,
+    device access, and backups. Anyone with a private credential may be able to
+    act as that identity. Logic cannot recover a lost credential, reverse
+    signed content, or restore data that was available only on your device.
+  </p>
+  <p>
+    You may use a public-only identity for read access where supported. Features
+    that require signing, encryption, or decryption require the corresponding
+    private credential on your device.
+  </p>
+
+  <h2>4. Network providers and external services</h2>
+  <p>
+    Independent network providers, media hosts, linked websites,
+    identity-verification domains, and other clients are operated by third
+    parties. Each is responsible for its own availability, rules, moderation,
+    retention, security, and privacy practices. You choose which network
+    providers to enable and may remove them at any time.
+  </p>
+
+  <h2>5. Your content and conduct</h2>
+  <p>
+    You remain responsible for content you create, sign, publish, transmit, or
+    share. You must have the rights required to publish it and must comply with
+    applicable law, these Terms, the Community Standards, and the policies of
+    the independent services you select.
+  </p>
+  <p>
+    You may not use a to exploit children, distribute non-consensual sexual
+    material or explicit pornography, publish prolonged graphic or sadistic
+    violence, threaten violence, harass or target people, promote hatred,
+    impersonate others deceptively, spread malware, commit fraud, expose
+    private personal information, or facilitate unlawful activity.
+  </p>
+
+  <h2>6. Sensitive content</h2>
+  <p>
+    General content warnings are hidden by default and can be managed in
+    Settings. NSFW content and unrecognized warnings remain unavailable and are
+    not downloaded. These controls apply to a and do not change the underlying
+    network. Do not use a to distribute explicit pornographic content or evade
+    safety controls.
+  </p>
+
+  <h2>7. Reports, blocks, and enforcement</h2>
+  <p>
+    You can hide content locally, block a public identity, send a private report
+    to Logic, and separately choose an interoperable network report where
+    available. Logic may refuse to present content or an identity in a when
+    necessary for safety, law, these Terms, the Community Standards, or App
+    Store obligations.
+  </p>
+  <p>
+    These actions affect the a experience. They do not delete content from an
+    underlying network or prevent another provider or client from displaying it.
+  </p>
+
+  <h2>8. Software changes and availability</h2>
+  <p>
+    We may change or discontinue a feature, update supported protocol behavior,
+    or require a newer app version to protect users or maintain compatibility.
+    We do not guarantee uninterrupted service, provider availability, message
+    delivery, profile verification, or permanent access to network content.
+  </p>
+
+  <h2>9. No warranties</h2>
+  <p>
+    To the extent permitted by law, a is provided "as is" and "as available."
+    Nothing in these Terms excludes a warranty, consumer right, or liability
+    that applicable law does not allow to be excluded.
+  </p>
+
+  <h2>10. Limitation of responsibility</h2>
+  <p>
+    To the extent permitted by law, Logic is not responsible for acts of
+    independent network operators, external hosts, other clients, or other
+    users; loss caused by disclosure or loss of a private identity credential;
+    or content copied or retained outside a. This limitation does not apply
+    where prohibited by mandatory law.
+  </p>
+
+  <h2>11. Governing law</h2>
+  <p>
+    These Terms are governed by the laws of the Republic of Argentina, without
+    limiting mandatory rights available to you under the law of your place of
+    residence.
+  </p>
+
+  <h2>12. Contact</h2>
+  <p>
+    Questions about these Terms may be sent to{" "}
+    <a href={`mailto:${site.supportEmail}`}>{site.supportEmail}</a>.
+  </p>
+</LegalLayout>

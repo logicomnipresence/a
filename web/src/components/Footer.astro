@@ -1,0 +1,23 @@
+---
+import { legalNavigation, site } from "../config";
+---
+
+<footer class="shell site-footer">
+  <div>
+    <p>
+      <a href={site.operatorURL}>{site.operator}</a> builds <strong>a</strong>.
+    </p>
+    <p>
+      Contact <a href={`mailto:${site.supportEmail}`}>{site.supportEmail}</a>.
+    </p>
+  </div>
+
+  <nav class="footer-nav" aria-label="Footer">
+    <a href={site.repositoryURL}>Code</a>
+    {
+      legalNavigation.map((item) => (
+        <a href={item.href}>{item.label}</a>
+      ))
+    }
+  </nav>
+</footer>

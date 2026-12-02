@@ -1,0 +1,216 @@
+{
+  "schemaVersion": 1,
+  "identityVersion": 1,
+  "eyeDiameterRatio": 0.145,
+  "emotions": [
+    {
+      "id": "observant",
+      "category": "lateral",
+      "weight": 14,
+      "gestures": [
+        {
+          "id": "side-and-back",
+          "weight": 3,
+          "steps": [
+            { "x": 1.2, "y": 0.04, "durationScale": 1.0, "holdScale": 1.15, "curve": { "x1": 0.42, "y1": 0.0, "x2": 0.58, "y2": 1.0 } },
+            { "x": 0.0, "y": 0.0, "durationScale": 0.9, "holdScale": 1.0, "curve": { "x1": 0.42, "y1": 0.0, "x2": 0.58, "y2": 1.0 } }
+          ]
+        },
+        {
+          "id": "double-check",
+          "weight": 1,
+          "steps": [
+            { "x": 0.95, "y": -0.04, "durationScale": 0.9, "holdScale": 0.75, "curve": { "x1": 0.33, "y1": 0.0, "x2": 0.2, "y2": 1.0 } },
+            { "x": -1.15, "y": 0.04, "durationScale": 1.05, "holdScale": 1.1, "curve": { "x1": 0.65, "y1": 0.0, "x2": 0.35, "y2": 1.0 } },
+            { "x": 0.0, "y": 0.0, "durationScale": 0.9, "holdScale": 1.0, "curve": { "x1": 0.42, "y1": 0.0, "x2": 0.58, "y2": 1.0 } }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "calm",
+      "category": "lateral",
+      "weight": 11,
+      "gestures": [
+        {
+          "id": "slow-side",
+          "weight": 1,
+          "steps": [
+            { "x": 1.02, "y": 0.02, "durationScale": 1.75, "holdScale": 1.65, "curve": { "x1": 0.25, "y1": 0.1, "x2": 0.25, "y2": 1.0 } },
+            { "x": 0.0, "y": 0.0, "durationScale": 1.45, "holdScale": 1.2, "curve": { "x1": 0.25, "y1": 0.1, "x2": 0.25, "y2": 1.0 } }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "alert",
+      "category": "lateral",
+      "weight": 11,
+      "gestures": [
+        {
+          "id": "quick-scan",
+          "weight": 1,
+          "steps": [
+            { "x": 1.2, "y": -0.05, "durationScale": 0.62, "holdScale": 0.32, "curve": { "x1": 0.18, "y1": 0.0, "x2": 0.16, "y2": 1.0 } },
+            { "x": -1.2, "y": -0.05, "durationScale": 0.68, "holdScale": 0.42, "curve": { "x1": 0.2, "y1": 0.0, "x2": 0.2, "y2": 1.0 } },
+            { "x": 0.0, "y": 0.0, "durationScale": 0.88, "holdScale": 0.8, "curve": { "x1": 0.42, "y1": 0.0, "x2": 0.58, "y2": 1.0 } }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "shy",
+      "category": "lateral",
+      "weight": 10,
+      "gestures": [
+        {
+          "id": "side-down",
+          "weight": 1,
+          "steps": [
+            { "x": 0.82, "y": 0.42, "durationScale": 1.25, "holdScale": 1.6, "curve": { "x1": 0.36, "y1": 0.0, "x2": 0.28, "y2": 1.0 } },
+            { "x": 0.0, "y": 0.12, "durationScale": 1.1, "holdScale": 1.0, "curve": { "x1": 0.42, "y1": 0.0, "x2": 0.58, "y2": 1.0 } },
+            { "x": 0.0, "y": 0.0, "durationScale": 1.0, "holdScale": 1.0, "curve": { "x1": 0.42, "y1": 0.0, "x2": 0.58, "y2": 1.0 } }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "skeptical",
+      "category": "lateral",
+      "weight": 9,
+      "gestures": [
+        {
+          "id": "held-side-eye",
+          "weight": 1,
+          "steps": [
+            { "x": 1.18, "y": -0.12, "durationScale": 1.08, "holdScale": 2.0, "curve": { "x1": 0.34, "y1": 0.0, "x2": 0.22, "y2": 1.0 } },
+            { "x": 0.38, "y": -0.08, "durationScale": 1.3, "holdScale": 0.75, "curve": { "x1": 0.42, "y1": 0.0, "x2": 0.58, "y2": 1.0 } },
+            { "x": 0.0, "y": 0.0, "durationScale": 1.0, "holdScale": 1.0, "curve": { "x1": 0.42, "y1": 0.0, "x2": 0.58, "y2": 1.0 } }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "restless",
+      "category": "lateral",
+      "weight": 9,
+      "gestures": [
+        {
+          "id": "zigzag",
+          "weight": 1,
+          "steps": [
+            { "x": 1.2, "y": -0.06, "durationScale": 0.58, "holdScale": 0.4, "curve": { "x1": 0.15, "y1": 0.0, "x2": 0.2, "y2": 1.0 } },
+            { "x": -1.2, "y": -0.06, "durationScale": 0.55, "holdScale": 0.35, "curve": { "x1": 0.15, "y1": 0.0, "x2": 0.2, "y2": 1.0 } },
+            { "x": 1.2, "y": -0.06, "durationScale": 0.62, "holdScale": 0.4, "curve": { "x1": 0.15, "y1": 0.0, "x2": 0.2, "y2": 1.0 } },
+            { "x": 0.0, "y": 0.0, "durationScale": 0.85, "holdScale": 0.8, "curve": { "x1": 0.42, "y1": 0.0, "x2": 0.58, "y2": 1.0 } }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "playful",
+      "category": "lateral",
+      "weight": 6,
+      "gestures": [
+        {
+          "id": "side-bounce",
+          "weight": 1,
+          "steps": [
+            { "x": 1.08, "y": -0.2, "durationScale": 0.8, "holdScale": 0.55, "curve": { "x1": 0.2, "y1": 0.8, "x2": 0.25, "y2": 1.15 } },
+            { "x": -0.92, "y": 0.18, "durationScale": 0.86, "holdScale": 0.6, "curve": { "x1": 0.25, "y1": -0.1, "x2": 0.3, "y2": 1.0 } },
+            { "x": 0.0, "y": 0.0, "durationScale": 0.82, "holdScale": 0.75, "curve": { "x1": 0.42, "y1": 0.0, "x2": 0.58, "y2": 1.0 } }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "curious",
+      "category": "mixed",
+      "weight": 7,
+      "gestures": [
+        {
+          "id": "side-up",
+          "weight": 1,
+          "steps": [
+            { "x": 0.92, "y": 0.0, "durationScale": 0.95, "holdScale": 0.7, "curve": { "x1": 0.3, "y1": 0.0, "x2": 0.2, "y2": 1.0 } },
+            { "x": 0.46, "y": -0.86, "durationScale": 1.9, "holdScale": 1.35, "curve": { "x1": 0.3, "y1": 0.0, "x2": 0.18, "y2": 1.0 } },
+            { "x": 0.0, "y": 0.0, "durationScale": 1.0, "holdScale": 0.9, "curve": { "x1": 0.42, "y1": 0.0, "x2": 0.58, "y2": 1.0 } }
+          ]
+        },
+        {
+          "id": "side-down",
+          "weight": 1,
+          "steps": [
+            { "x": 0.9, "y": 0.0, "durationScale": 0.9, "holdScale": 0.65, "curve": { "x1": 0.3, "y1": 0.0, "x2": 0.2, "y2": 1.0 } },
+            { "x": 0.42, "y": 0.76, "durationScale": 1.3, "holdScale": 1.05, "curve": { "x1": 0.34, "y1": 0.0, "x2": 0.22, "y2": 1.0 } },
+            { "x": 0.0, "y": 0.0, "durationScale": 0.95, "holdScale": 0.9, "curve": { "x1": 0.42, "y1": 0.0, "x2": 0.58, "y2": 1.0 } }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dreamy",
+      "category": "mixed",
+      "weight": 6,
+      "gestures": [
+        {
+          "id": "far-up-side",
+          "weight": 1,
+          "steps": [
+            { "x": 0.72, "y": -0.52, "durationScale": 2.3, "holdScale": 2.1, "curve": { "x1": 0.24, "y1": 0.1, "x2": 0.28, "y2": 1.0 } },
+            { "x": 0.24, "y": -0.32, "durationScale": 1.75, "holdScale": 1.25, "curve": { "x1": 0.25, "y1": 0.1, "x2": 0.25, "y2": 1.0 } },
+            { "x": 0.0, "y": 0.0, "durationScale": 1.4, "holdScale": 1.1, "curve": { "x1": 0.42, "y1": 0.0, "x2": 0.58, "y2": 1.0 } }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "distracted",
+      "category": "mixed",
+      "weight": 7,
+      "gestures": [
+        {
+          "id": "look-away",
+          "weight": 1,
+          "steps": [
+            { "x": -1.08, "y": 0.08, "durationScale": 0.88, "holdScale": 1.4, "curve": { "x1": 0.24, "y1": 0.0, "x2": 0.18, "y2": 1.0 } },
+            { "x": -0.42, "y": 0.62, "durationScale": 1.45, "holdScale": 1.05, "curve": { "x1": 0.38, "y1": 0.0, "x2": 0.3, "y2": 1.0 } },
+            { "x": 0.0, "y": 0.0, "durationScale": 1.0, "holdScale": 0.85, "curve": { "x1": 0.42, "y1": 0.0, "x2": 0.58, "y2": 1.0 } }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "surprised",
+      "category": "vertical",
+      "weight": 5,
+      "gestures": [
+        {
+          "id": "up-down",
+          "weight": 1,
+          "steps": [
+            { "x": 0.08, "y": -0.94, "durationScale": 0.72, "holdScale": 0.55, "curve": { "x1": 0.16, "y1": 0.0, "x2": 0.12, "y2": 1.0 } },
+            { "x": -0.06, "y": 0.72, "durationScale": 0.88, "holdScale": 0.62, "curve": { "x1": 0.22, "y1": 0.0, "x2": 0.2, "y2": 1.0 } },
+            { "x": 0.0, "y": 0.0, "durationScale": 0.9, "holdScale": 0.8, "curve": { "x1": 0.42, "y1": 0.0, "x2": 0.58, "y2": 1.0 } }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "sleepy",
+      "category": "vertical",
+      "weight": 5,
+      "gestures": [
+        {
+          "id": "slow-down",
+          "weight": 1,
+          "steps": [
+            { "x": 0.04, "y": 0.78, "durationScale": 2.4, "holdScale": 2.2, "curve": { "x1": 0.34, "y1": 0.0, "x2": 0.4, "y2": 1.0 } },
+            { "x": 0.0, "y": 0.18, "durationScale": 1.8, "holdScale": 1.35, "curve": { "x1": 0.42, "y1": 0.0, "x2": 0.58, "y2": 1.0 } },
+            { "x": 0.0, "y": 0.0, "durationScale": 1.6, "holdScale": 1.0, "curve": { "x1": 0.42, "y1": 0.0, "x2": 0.58, "y2": 1.0 } }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+---
+import Base from "./Base.astro";
+import DotWorld from "./DotWorld.astro";
+import LaunchCurtain from "./LaunchCurtain.astro";
+import { landingCopy, type Locale } from "../i18n";
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const copy = landingCopy[locale];
+---
+
+<Base
+  theme="dark"
+  immersive
+  localizedHome
+  locale={locale}
+  description={copy.metaDescription}
+>
+  <LaunchCurtain />
+  <DotWorld copy={copy} />
+</Base>

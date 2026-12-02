@@ -1,0 +1,40 @@
+---
+import Base from "./Base.astro";
+import Prose from "./Prose.astro";
+import { site } from "../config";
+
+interface Props {
+  title: string;
+  summary: string;
+  description?: string;
+  lastUpdated?: string;
+  documentVersion?: string;
+}
+
+const {
+  title,
+  summary,
+  description = summary,
+  lastUpdated = site.lastUpdated,
+  documentVersion = site.documentVersion,
+} = Astro.props;
+---
+
+<Base title={title} description={description}>
+  <main>
+    <header class="document-shell legal-header">
+      <p class="legal-kicker">a social media</p>
+      <h1 class="legal-title">{title}</h1>
+      <p class="legal-summary">{summary}</p>
+      <div class="document-meta" aria-label="Document information">
+        <span>Last updated {lastUpdated}</span>
+        <span>Version {documentVersion}</span>
+      </div>
+    </header>
+    <div class="document-shell">
+      <Prose>
+        <slot />
+      </Prose>
+    </div>
+  </main>
+</Base>

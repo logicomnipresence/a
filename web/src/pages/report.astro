@@ -1,0 +1,69 @@
+---
+import LegalLayout from "../components/LegalLayout.astro";
+import { site } from "../config";
+---
+
+<LegalLayout
+  title="Report"
+  summary="How to report content or an identity privately to Logic, what happens immediately, and what a can and cannot change."
+>
+  <h2>Report from a</h2>
+  <p>
+    Open the content or profile menu in a and choose <strong>Report</strong>. The
+    app immediately hides the content or blocks the public identity for your active
+    identity. Selecting a report reason publishes a public Nostr report to your
+    selected relays when a signing key is available. The same signed report is
+    also submitted to Logic's safety team. The app confirms whether that delivery
+    succeeded.
+  </p>
+  <p>
+    Choose <strong>Report to a</strong> to submit a signed report privately to
+    the safety team without publishing it to relays. To contact Logic by email,
+    choose <strong>Email Safety Support</strong> in
+    the report menu, or email the address below. Review and send the email in
+    your email app. The email action includes the public content identifier or
+    public key and does not publish your email to Nostr.
+  </p>
+
+  <h2>What to report</h2>
+  <p>
+    Report child exploitation, non-consensual sexual content, threats, violent
+    extremism, targeted harassment, hateful conduct, doxxing, fraud,
+    impersonation, malware, spam, illegal activity, or another violation of the{" "}
+    <a href="/community-standards">Community Standards</a>.
+  </p>
+
+  <h2>What Logic receives</h2>
+  <p>
+    Email reports include your sender email address, the target content
+    identifier or public identity, and the reason and context you write.
+    They do not require a Logic account. Do not include
+    a private identity credential, an unrelated private message, or unnecessary
+    personal information.
+  </p>
+
+  <h2>Review and outcome</h2>
+  <p>
+    Logic Omnipresence reviews each report received by its safety service and
+    takes any required app-level action within 24 hours. Imminent harm and
+    child-safety issues receive the highest priority. Confirmed violations may
+    be removed from the a feed and the responsible public identity may be
+    restricted across a, but Logic cannot delete the content from every
+    independent network provider or other client.
+  </p>
+
+  <h2>Report without the app</h2>
+  <p>
+    Email <a href={`mailto:${site.supportEmail}`}>{site.supportEmail}</a> with
+    the content identifier or public identity and a concise reason. Do not send
+    a private identity credential. If there is immediate danger, contact the
+    appropriate emergency service or competent authority instead.
+  </p>
+
+  <div class="report-route">
+    <p>
+      Read the <a href="/privacy">Privacy Policy</a> for report data and
+      retention, or visit <a href="/support">Support</a> for product help.
+    </p>
+  </div>
+</LegalLayout>

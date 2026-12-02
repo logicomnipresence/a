@@ -1,0 +1,139 @@
+---
+import { landingCopy, localePath, locales, type Locale } from "../i18n";
+
+interface Props {
+  locale: Locale;
+}
+
+const { locale } = Astro.props;
+const copy = landingCopy[locale];
+---
+
+<details class="language-picker" data-language-picker>
+  <summary aria-label={copy.ui.language}>
+    <span>{copy.shortLabel}</span>
+    <svg viewBox="0 0 12 8" aria-hidden="true">
+      <path d="m1 1 5 5 5-5"></path>
+    </svg>
+  </summary>
+  <ul>
+    {
+      locales.map((item) => (
+        <li>
+          <a
+            href={localePath(item)}
+            lang={landingCopy[item].htmlLang}
+            hreflang={landingCopy[item].htmlLang}
+            aria-current={item === locale ? "page" : undefined}
+            data-locale-link={item}
+          >
+            {landingCopy[item].label}
+          </a>
+        </li>
+      ))
+    }
+  </ul>
+</details>
+
+<script is:inline data-astro-rerun>
+  document.querySelectorAll("[data-locale-link]").forEach((link) => {
+    if (!(link instanceof HTMLAnchorElement) || link.dataset.localeReady) return;
+    link.dataset.localeReady = "true";
+    link.addEventListener("click", () => {
+      const locale = link.dataset.localeLink;
+      if (locale) localStorage.setItem("a:locale", locale);
+    });
+  });
+</script>
+
+<style>
+  .language-picker {
+    position: relative;
+    color: inherit;
+    font-size: 13px;
+  }
+
+  .language-picker summary {
+    display: flex;
+    min-width: 52px;
+    height: 36px;
+    padding: 0 11px;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    border: 1px solid rgb(255 255 255 / 46%);
+    border-radius: 999px;
+    background: rgb(255 255 255 / 24%);
+    box-shadow: inset 0 1px 0 rgb(255 255 255 / 42%);
+    cursor: pointer;
+    font-weight: 590;
+    list-style: none;
+    -webkit-backdrop-filter: blur(14px) saturate(115%);
+    backdrop-filter: blur(14px) saturate(115%);
+    touch-action: manipulation;
+  }
+
+  .language-picker summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .language-picker summary svg {
+    width: 9px;
+    height: 6px;
+    fill: none;
+    transition: transform 160ms ease;
+  }
+
+  .language-picker summary path {
+    stroke: currentColor;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    stroke-width: 1.6;
+  }
+
+  .language-picker[open] summary svg {
+    transform: rotate(180deg);
+  }
+
+  .language-picker ul {
+    position: absolute;
+    top: calc(100% + 10px);
+    right: 0;
+    width: max-content;
+    min-width: 148px;
+    margin: 0;
+    padding: 6px;
+    border: 1px solid rgb(255 255 255 / 56%);
+    border-radius: 14px;
+    background: rgb(247 247 243 / 88%);
+    box-shadow: 0 14px 36px rgb(26 34 42 / 16%);
+    color: #171717;
+    list-style: none;
+    -webkit-backdrop-filter: blur(20px) saturate(120%);
+    backdrop-filter: blur(20px) saturate(120%);
+  }
+
+  .language-picker a {
+    display: block;
+    padding: 8px 10px;
+    border-radius: 9px;
+    font-weight: 500;
+    text-decoration: none;
+  }
+
+  .language-picker a:hover {
+    background: rgb(21 21 21 / 7%);
+    text-decoration: none;
+  }
+
+  .language-picker a[aria-current="page"] {
+    background: #171717;
+    color: #fff;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .language-picker summary svg {
+      transition: none;
+    }
+  }
+</style>

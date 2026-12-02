@@ -1,0 +1,1522 @@
+// a
+
+import Foundation
+import NostrKit
+import SwiftData
+
+enum OwnedIdentityEventPolicy {
+  static let endpoint = URL(string: "https://a.logicomnipresence.com/api/identity-events")!
+  static let allowedKinds = [
+    0,
+    PublishedRelayListPolicy.outboxKind,
+    PublishedRelayListPolicy.inboxKind,
+    OfficialRecommendedRelayPolicy.kind,
+  ]
+
+  static func accepts(_ event: Event) -> Bool {
+    allowedKinds.contains(event.kind.integerValue)
+      && (try? NostrEventFactory.validateEventSignature(event)) != nil
+  }
+}
+
+enum OwnedIdentityEventStoreError: LocalizedError {
+  case invalidEvent
+  case uploadFailed
+
+  var errorDescription: String? {
+    switch self {
+    case .invalidEvent:
+      return "The signed identity event is invalid."
+    case .uploadFailed:
+      return "The event could not be published to a right now. It was saved for retry."
+    }
+  }
+}
+
+private struct OwnedIdentityEventRequest: Encodable {
+  let event: Event
+}
+
+private struct OwnedIdentityEventResponse: Decodable {
+  let events: [Event]
+}
+
+/// Durable best-effort delivery to Logic's HTTP recovery store. The queue holds
+/// only already-signed public events; private key material never enters it.
+actor OwnedIdentityEventStore {
+  static let shared = OwnedIdentityEventStore()
+
+  private static let pendingDefaultsKey = "identityEvents.pending.v1"
+  private let endpoint: URL
+  private let session: URLSession
+  private var isDraining = false
+
+  init(endpoint: URL = OwnedIdentityEventPolicy.endpoint, session: URLSession = .shared) {
+    self.endpoint = endpoint
+    self.session = session
+  }
+
+  func enqueue(_ event: Event) {
+    guard OwnedIdentityEventPolicy.accepts(event),
+      (try? NostrCanonicalJSON.encode(event)) != nil
+    else { return }
+
+    savePending(event)
+    guard !isDraining else { return }
+    Task { await drain() }
+  }
+
+  /// Explicit backoffice publication. A failed upload remains in the durable
+  /// queue, but the caller still receives the failure instead of showing a
+  /// successful publication prematurely.
+  func publish(_ event: Event) async throws {
+    guard OwnedIdentityEventPolicy.accepts(event),
+      (try? NostrCanonicalJSON.encode(event)) != nil
+    else {
+      throw OwnedIdentityEventStoreError.invalidEvent
+    }
+
+    savePending(event)
+    guard await upload(event) else {
+      throw OwnedIdentityEventStoreError.uploadFailed
+    }
+    removePending(eventID: event.id)
+  }
+
+  func fetch(publicKey: String) async -> [Event]? {
+    // A previous best-effort upload may have been interrupted while the app
+    // was backgrounded. Retry the durable queue before reading recovery state.
+    await drain()
+
+    let url = endpoint.appendingPathComponent(publicKey.lowercased())
+    do {
+      var request = URLRequest(url: url)
+      request.timeoutInterval = 10
+      request.cachePolicy = .reloadIgnoringLocalCacheData
+      let (data, response) = try await session.data(for: request)
+      guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+        return nil
+      }
+      return try JSONDecoder().decode(OwnedIdentityEventResponse.self, from: data).events.filter {
+        $0.publicKey.lowercased() == publicKey.lowercased() && OwnedIdentityEventPolicy.accepts($0)
+      }
+    } catch {
+      return nil
+    }
+  }
+
+  private func drain() async {
+    guard !isDraining else { return }
+    isDraining = true
+    defer { isDraining = false }
+
+    for event in pendingEvents() {
+      guard OwnedIdentityEventPolicy.accepts(event) else {
+        removePending(eventID: event.id)
+        continue
+      }
+      guard await upload(event) else { continue }
+      removePending(eventID: event.id)
+    }
+  }
+
+  private func savePending(_ event: Event) {
+    var pending = pendingEvents()
+    let replacementKey = pendingReplacementKey(for: event)
+    pending.removeAll {
+      $0.id == event.id || pendingReplacementKey(for: $0) == replacementKey
+    }
+    pending.append(event)
+    persistPending(pending)
+  }
+
+  private func pendingReplacementKey(for event: Event) -> String {
+    let identifier = event.kind.integerValue >= 30_000 && event.kind.integerValue < 40_000
+      ? event.tags.first(where: { $0.id == "d" })?.otherInformation.first ?? ""
+      : ""
+    return "\(event.publicKey.lowercased())|\(event.kind.integerValue)|\(identifier)"
+  }
+
+  private func removePending(eventID: String) {
+    var remaining = pendingEvents()
+    remaining.removeAll { $0.id == eventID }
+    persistPending(remaining)
+  }
+
+  private func upload(_ event: Event) async -> Bool {
+    do {
+      var request = URLRequest(url: endpoint)
+      request.httpMethod = "POST"
+      request.timeoutInterval = 10
+      request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+      request.httpBody = try NostrCanonicalJSON.encode(OwnedIdentityEventRequest(event: event))
+      let (_, response) = try await session.data(for: request)
+      guard let http = response as? HTTPURLResponse else { return false }
+      return (200..<300).contains(http.statusCode)
+    } catch {
+      return false
+    }
+  }
+
+  private func pendingEvents() -> [Event] {
+    (UserDefaults.standard.stringArray(forKey: Self.pendingDefaultsKey) ?? []).compactMap {
+      try? JSONDecoder().decode(Event.self, from: Data($0.utf8))
+    }
+  }
+
+  private func persistPending(_ events: [Event]) {
+    let json = events.compactMap { event -> String? in
+      guard let data = try? NostrCanonicalJSON.encode(event) else { return nil }
+      return String(data: data, encoding: .utf8)
+    }
+    UserDefaults.standard.set(json, forKey: Self.pendingDefaultsKey)
+  }
+}
+
+enum OfficialRecommendedRelayError: LocalizedError {
+  case wrongIdentity
+  case tooManyRelays
+  case missingPurpose
+  case encodingFailed
+
+  var errorDescription: String? {
+    switch self {
+    case .wrongIdentity:
+      return "Select the a social media owner key to publish this list."
+    case .tooManyRelays:
+      return "Keep the official list to eight relays or fewer."
+    case .missingPurpose:
+      return "Choose Posts, Direct Messages, or both for every relay."
+    case .encodingFailed:
+      return "The official relay recommendations could not be encoded."
+    }
+  }
+}
+
+struct OfficialRecommendedRelay: Codable, Hashable, Identifiable, Sendable {
+  var address: String
+  var posts: Bool
+  var directMessages: Bool
+
+  var id: String { address.lowercased() }
+
+  var purposeSummary: String {
+    switch (posts, directMessages) {
+    case (true, true): "Posts · Direct Messages"
+    case (true, false): "Posts"
+    case (false, true): "Direct Messages"
+    case (false, false): "No purpose selected"
+    }
+  }
+}
+
+enum OfficialRecommendedRelayPolicy {
+  private struct Document: Codable {
+    let version: Int
+    let relays: [OfficialRecommendedRelay]
+  }
+
+  static let kind = 30078
+  static let identifier = "a:official-recommended-relays"
+  static let maxRelayCount = 8
+
+  static func signedEvent(
+    recommendations: [OfficialRecommendedRelay],
+    privateKeyHex: String,
+    ownerPublicKey: String
+  ) throws -> Event {
+    guard privkey_to_pubkey(privkey: privateKeyHex) == ownerPublicKey else {
+      throw OfficialRecommendedRelayError.wrongIdentity
+    }
+
+    guard recommendations.count <= maxRelayCount else {
+      throw OfficialRecommendedRelayError.tooManyRelays
+    }
+    guard recommendations.allSatisfy({ $0.posts || $0.directMessages }) else {
+      throw OfficialRecommendedRelayError.missingPurpose
+    }
+    guard let normalized = normalizedRecommendations(recommendations),
+      let contentData = try? JSONEncoder().encode(Document(version: 1, relays: normalized)),
+      let content = String(data: contentData, encoding: .utf8)
+    else {
+      throw OfficialRecommendedRelayError.encodingFailed
+    }
+
+    return try NostrEventFactory.signedEvent(
+      privateKeyHex: privateKeyHex,
+      kind: .custom(kind),
+      tags: [EventTag(id: "d", otherInformation: identifier)],
+      content: content,
+      createdAt: Timestamp(date: Date())
+    )
+  }
+
+  static func recommendations(from event: Event) -> [OfficialRecommendedRelay]? {
+    guard event.kind.integerValue == kind,
+      event.tags.count == 1,
+      event.tags[0].id == "d",
+      event.tags[0].otherInformation == [identifier],
+      let contentData = event.content.data(using: .utf8),
+      let document = try? JSONDecoder().decode(Document.self, from: contentData),
+      document.version == 1,
+      document.relays.count <= maxRelayCount
+    else {
+      return nil
+    }
+
+    return normalizedRecommendations(document.relays)
+  }
+
+  static func currentRecommendations(
+    from events: [Event],
+    ownerPublicKey: String
+  ) -> [OfficialRecommendedRelay] {
+    events
+      .filter {
+        $0.publicKey == ownerPublicKey
+          && $0.kind.integerValue == kind
+          && recommendations(from: $0) != nil
+      }
+      .max { $0.createdAt.timestamp < $1.createdAt.timestamp }
+      .flatMap(recommendations(from:)) ?? []
+  }
+
+  static func fetchCurrentRecommendations() async -> [OfficialRecommendedRelay] {
+    let ownerPublicKey = ModerationConfiguration.current.ownerPublicKey
+    guard ModerationConfiguration.isIdentifier(ownerPublicKey),
+      let events = await OwnedIdentityEventStore.shared.fetch(publicKey: ownerPublicKey)
+    else {
+      return []
+    }
+
+    return currentRecommendations(
+      from: events,
+      ownerPublicKey: ownerPublicKey
+    )
+  }
+
+  private static func normalizedRecommendations(
+    _ recommendations: [OfficialRecommendedRelay]
+  ) -> [OfficialRecommendedRelay]? {
+    var seen = Set<String>()
+    var normalized: [OfficialRecommendedRelay] = []
+    for recommendation in recommendations {
+      guard recommendation.posts || recommendation.directMessages,
+        let url = PublishedRelayListPolicy.normalizedRelayURL(recommendation.address)
+      else {
+        return nil
+      }
+      let address = url.absoluteString
+      guard seen.insert(address.lowercased()).inserted else { return nil }
+      normalized.append(OfficialRecommendedRelay(
+        address: address,
+        posts: recommendation.posts,
+        directMessages: recommendation.directMessages
+      ))
+    }
+    return normalized
+  }
+}
+
+enum PublishedRelayRole: String, Sendable {
+  case read
+  case write
+  case inbox
+}
+
+struct PublishedRelayTag: Hashable, Sendable {
+  let url: URL
+  let role: PublishedRelayRole
+}
+
+struct PublishedRelayListEvent: Hashable, Sendable {
+  let eventID: String
+  let publicKey: String
+  let kind: Int
+  let createdAt: Date
+  let tags: [PublishedRelayTag]
+
+  var urls: [URL] {
+    tags.map(\.url)
+  }
+
+  func urls(for role: PublishedRelayRole) -> [URL] {
+    tags.filter { $0.role == role }.map(\.url)
+  }
+}
+
+struct PublishedRelayDisplayItem: Identifiable, Equatable, Sendable {
+  let url: URL
+  let isRead: Bool
+  let isWrite: Bool
+  let isDMInbox: Bool
+
+  var id: String {
+    url.absoluteString.lowercased()
+  }
+}
+
+enum PublishedRelayDisplayPolicy {
+  static func items(
+    outboxEvent: PublishedRelayListEvent?,
+    inboxEvent: PublishedRelayListEvent?
+  ) -> [PublishedRelayDisplayItem] {
+    var urlsByKey: [String: URL] = [:]
+    var rolesByKey: [String: Set<PublishedRelayRole>] = [:]
+    for tag in (outboxEvent?.tags ?? []) + (inboxEvent?.tags ?? []) {
+      let key = tag.url.absoluteString.lowercased()
+      urlsByKey[key] = tag.url
+      rolesByKey[key, default: []].insert(tag.role)
+    }
+
+    return urlsByKey.keys.sorted().compactMap { key in
+      guard let url = urlsByKey[key] else { return nil }
+      let roles = rolesByKey[key] ?? []
+      return PublishedRelayDisplayItem(
+        url: url,
+        isRead: roles.contains(.read),
+        isWrite: roles.contains(.write),
+        isDMInbox: roles.contains(.inbox)
+      )
+    }
+  }
+
+  static func copyAllText(for items: [PublishedRelayDisplayItem]) -> String {
+    items.map(\.url.absoluteString).joined(separator: "\n")
+  }
+}
+
+struct LocalRelayRoles: Equatable, Sendable {
+  var active: [URL]
+  var read: [URL]
+  var write: [URL]
+  var inbox: [URL]
+}
+
+struct PublishedRelayHarvestResult: Sendable {
+  let didComplete: Bool
+  let events: [PublishedRelayListEvent]
+}
+
+@Model
+final class RPublishedRelayObservation {
+  @Attribute(.unique) var id: String
+  var ownerPublicKey: String
+  var kind: Int
+  var eventId: String
+  var createdAt: Date
+  var relayURL: String
+  var role: String
+
+  init(
+    ownerPublicKey: String,
+    kind: Int,
+    eventId: String,
+    createdAt: Date,
+    relayURL: String,
+    role: PublishedRelayRole
+  ) {
+    self.id = Self.observationID(
+      ownerPublicKey: ownerPublicKey,
+      kind: kind,
+      eventId: eventId,
+      relayURL: relayURL,
+      role: role
+    )
+    self.ownerPublicKey = ownerPublicKey
+    self.kind = kind
+    self.eventId = eventId
+    self.createdAt = createdAt
+    self.relayURL = relayURL
+    self.role = role.rawValue
+  }
+
+  static func observationID(
+    ownerPublicKey: String,
+    kind: Int,
+    eventId: String,
+    relayURL: String,
+    role: PublishedRelayRole
+  ) -> String {
+    [
+      ownerPublicKey.lowercased(),
+      String(kind),
+      eventId.lowercased(),
+      relayURL.lowercased(),
+      role.rawValue,
+    ].joined(separator: "|")
+  }
+}
+
+enum PublishedRelayListPolicy {
+  static let outboxKind = 10002
+  static let inboxKind = 10050
+  static let maxInboxRelays = 3
+  /// Relay-list indexers for kind 10002/10050, so clients can discover where
+  /// an author writes and receives DMs without first sharing a relay with them.
+  static let indexerRelayURLs: [URL] = [
+    URL(string: "wss://purplepag.es")!,
+    URL(string: "wss://user.kindpag.es")!,
+  ]
+
+  static func parsedEvent(from event: Event) -> PublishedRelayListEvent? {
+    switch event.kind {
+    case .custom(Self.outboxKind):
+      let tags = event.tags.flatMap { tag -> [PublishedRelayTag] in
+        guard tag.id == "r",
+          let relayString = tag.otherInformation.first,
+          let url = normalizedRelayURL(relayString)
+        else {
+          return []
+        }
+
+        let marker = tag.otherInformation.dropFirst().first?.lowercased()
+        switch marker {
+        case "read":
+          return [PublishedRelayTag(url: url, role: .read)]
+        case "write":
+          return [PublishedRelayTag(url: url, role: .write)]
+        default:
+          return [
+            PublishedRelayTag(url: url, role: .read),
+            PublishedRelayTag(url: url, role: .write),
+          ]
+        }
+      }
+      guard !tags.isEmpty else { return nil }
+      return PublishedRelayListEvent(
+        eventID: event.id,
+        publicKey: event.publicKey,
+        kind: Self.outboxKind,
+        createdAt: Date(timeIntervalSince1970: Double(event.createdAt.timestamp)),
+        tags: uniqueTags(tags)
+      )
+    case .custom(Self.inboxKind):
+      let tags = event.tags.compactMap { tag -> PublishedRelayTag? in
+        guard tag.id == "relay",
+          let relayString = tag.otherInformation.first,
+          let url = normalizedRelayURL(relayString)
+        else {
+          return nil
+        }
+        return PublishedRelayTag(url: url, role: .inbox)
+      }
+      guard !tags.isEmpty else { return nil }
+      return PublishedRelayListEvent(
+        eventID: event.id,
+        publicKey: event.publicKey,
+        kind: Self.inboxKind,
+        createdAt: Date(timeIntervalSince1970: Double(event.createdAt.timestamp)),
+        tags: uniqueTags(tags)
+      )
+    default:
+      return nil
+    }
+  }
+
+  static func currentAd(
+    in events: [PublishedRelayListEvent],
+    kind: Int
+  ) -> PublishedRelayListEvent? {
+    events
+      .filter { $0.kind == kind }
+      .max {
+        if $0.createdAt == $1.createdAt {
+          return $0.eventID < $1.eventID
+        }
+        return $0.createdAt < $1.createdAt
+      }
+  }
+
+  static func recoveryURLs(
+    in events: [PublishedRelayListEvent],
+    kind: Int,
+    role: PublishedRelayRole? = nil
+  ) -> [URL] {
+    uniqueURLs(
+      events
+        .filter { $0.kind == kind }
+        .flatMap { event in
+          role.map { event.urls(for: $0) } ?? event.urls
+        }
+    )
+  }
+
+  static func shouldPublish(
+    proposed: [PublishedRelayTag],
+    currentAd: PublishedRelayListEvent?
+  ) -> Bool {
+    let proposedKeys = Set(proposed.map(tagKey))
+    let currentKeys = Set((currentAd?.tags ?? []).map(tagKey))
+    return proposedKeys != currentKeys
+  }
+
+  /// A new outbox advertisement must not silently strand notes that may still
+  /// live only on a relay from the current advertisement. Relay removal needs
+  /// an explicit history migration workflow; until then, publishing stops and
+  /// lets the user keep that relay enabled as a write destination.
+  static func removedCurrentWriteURLs(
+    proposed: [PublishedRelayTag],
+    currentAd: PublishedRelayListEvent?
+  ) -> [URL] {
+    let proposedWriteKeys = Set(
+      proposed
+        .filter { $0.role == .write }
+        .map { normalizedString($0.url) }
+    )
+    return uniqueURLs(currentAd?.urls(for: .write) ?? [])
+      .filter { !proposedWriteKeys.contains(normalizedString($0)) }
+  }
+
+  static func preferredInboxRelays(
+    localInbox: [URL],
+    localWrite: [URL],
+    currentAd: [URL],
+    recovery: [URL],
+    limit: Int = maxInboxRelays
+  ) -> [URL] {
+    let local = localInbox.isEmpty ? localWrite : localInbox
+    var ordered: [URL] = []
+    appendUnique(currentAd.filter { contains($0, in: local + recovery) }, into: &ordered)
+    appendUnique(local, into: &ordered)
+    appendUnique(recovery, into: &ordered)
+    return Array(ordered.prefix(limit))
+  }
+
+  static func outboxTags(readURLs: [URL], writeURLs: [URL]) -> [PublishedRelayTag] {
+    let reads = Set(readURLs.map { normalizedString($0) })
+    let writes = Set(writeURLs.map { normalizedString($0) })
+    let all = uniqueURLs(readURLs + writeURLs)
+    return all.flatMap { url -> [PublishedRelayTag] in
+      let key = normalizedString(url)
+      let isRead = reads.contains(key)
+      let isWrite = writes.contains(key)
+      if isRead && isWrite {
+        return [
+          PublishedRelayTag(url: url, role: .read),
+          PublishedRelayTag(url: url, role: .write),
+        ]
+      }
+      if isRead {
+        return [PublishedRelayTag(url: url, role: .read)]
+      }
+      if isWrite {
+        return [PublishedRelayTag(url: url, role: .write)]
+      }
+      return []
+    }
+  }
+
+  static func normalizedRelayURL(_ address: String) -> URL? {
+    var trimmed = address
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .replacingOccurrences(of: " ", with: "")
+      .lowercased()
+
+    if trimmed.hasPrefix("https://") {
+      trimmed = "wss://" + trimmed.dropFirst("https://".count)
+    } else if trimmed.hasPrefix("http://") || trimmed.hasPrefix("ws://") {
+      return nil
+    } else if !trimmed.hasPrefix("wss://") {
+      trimmed = "wss://" + trimmed
+    }
+
+    guard let url = URL(string: trimmed),
+      url.scheme == "wss",
+      url.host != nil
+    else {
+      return nil
+    }
+
+    var normalized = url.absoluteString
+    if url.path == "/" && normalized.hasSuffix("/") {
+      normalized.removeLast()
+    }
+    return URL(string: normalized)
+  }
+
+  static func normalizedRelayURLs(from input: String) -> [URL] {
+    uniqueURLs(
+      input
+        .split(separator: ",")
+        .compactMap { normalizedRelayURL(String($0)) }
+    )
+  }
+
+  static func uniqueURLs(_ urls: [URL]) -> [URL] {
+    var seen = Set<String>()
+    var result: [URL] = []
+    for url in urls {
+      let key = normalizedString(url)
+      guard seen.insert(key).inserted else { continue }
+      result.append(url)
+    }
+    return result
+  }
+
+  private static func uniqueTags(_ tags: [PublishedRelayTag]) -> [PublishedRelayTag] {
+    var seen = Set<String>()
+    var result: [PublishedRelayTag] = []
+    for tag in tags {
+      let key = tagKey(tag)
+      guard seen.insert(key).inserted else { continue }
+      result.append(tag)
+    }
+    return result
+  }
+
+  private static func tagKey(_ tag: PublishedRelayTag) -> String {
+    "\(normalizedString(tag.url))|\(tag.role.rawValue)"
+  }
+
+  private static func normalizedString(_ url: URL) -> String {
+    url.absoluteString.lowercased()
+  }
+
+  private static func contains(_ url: URL, in urls: [URL]) -> Bool {
+    let key = normalizedString(url)
+    return urls.contains { normalizedString($0) == key }
+  }
+
+  private static func appendUnique(_ urls: [URL], into result: inout [URL]) {
+    for url in urls where !contains(url, in: result) {
+      result.append(url)
+    }
+  }
+}
+
+enum PublishedRelayListStore {
+  static func persist(
+    _ events: [PublishedRelayListEvent],
+    in context: ModelContext
+  ) throws {
+    for event in events {
+      for tag in event.tags {
+        let observation = RPublishedRelayObservation(
+          ownerPublicKey: event.publicKey,
+          kind: event.kind,
+          eventId: event.eventID,
+          createdAt: event.createdAt,
+          relayURL: tag.url.absoluteString,
+          role: tag.role
+        )
+        let observationID = observation.id
+        var descriptor = FetchDescriptor<RPublishedRelayObservation>(
+          predicate: #Predicate { $0.id == observationID }
+        )
+        descriptor.fetchLimit = 1
+        if (try context.fetch(descriptor).first) == nil {
+          context.insert(observation)
+        }
+      }
+    }
+    try context.save()
+  }
+
+  static func events(
+    ownerPublicKey: String,
+    kind: Int? = nil,
+    in context: ModelContext
+  ) -> [PublishedRelayListEvent] {
+    let publicKey = ownerPublicKey
+    let descriptor = FetchDescriptor<RPublishedRelayObservation>(
+      predicate: #Predicate { $0.ownerPublicKey == publicKey }
+    )
+    let rows = ((try? context.fetch(descriptor)) ?? []).filter { row in
+      kind.map { $0 == row.kind } ?? true
+    }
+
+    var tagsByEvent: [String: [PublishedRelayTag]] = [:]
+    var metaByEvent: [String: (kind: Int, createdAt: Date)] = [:]
+    for row in rows {
+      guard let url = PublishedRelayListPolicy.normalizedRelayURL(row.relayURL),
+        let role = PublishedRelayRole(rawValue: row.role)
+      else {
+        continue
+      }
+      tagsByEvent[row.eventId, default: []].append(PublishedRelayTag(url: url, role: role))
+      metaByEvent[row.eventId] = (row.kind, row.createdAt)
+    }
+
+    return tagsByEvent.compactMap { eventID, tags in
+      guard let meta = metaByEvent[eventID] else { return nil }
+      return PublishedRelayListEvent(
+        eventID: eventID,
+        publicKey: publicKey,
+        kind: meta.kind,
+        createdAt: meta.createdAt,
+        tags: tags
+      )
+    }
+  }
+
+  static func inboxRecoveryURLs(
+    ownerPublicKey: String,
+    activeRelayURLs: [URL],
+    modelContainer: ModelContainer
+  ) -> [URL] {
+    let context = ModelContext(modelContainer)
+    let events = events(
+      ownerPublicKey: ownerPublicKey,
+      kind: PublishedRelayListPolicy.inboxKind,
+      in: context
+    )
+    let receiptURLs = giftWrapReceiptURLs(ownerPublicKey: ownerPublicKey, in: context)
+    return PublishedRelayListPolicy.uniqueURLs(
+      activeRelayURLs
+        + PublishedRelayListPolicy.recoveryURLs(in: events, kind: PublishedRelayListPolicy.inboxKind)
+        + receiptURLs
+    )
+  }
+
+  static func inboxLiveURLs(
+    ownerPublicKey: String,
+    activeRelayURLs: [URL],
+    modelContainer: ModelContainer
+  ) -> [URL] {
+    let context = ModelContext(modelContainer)
+    let events = events(
+      ownerPublicKey: ownerPublicKey,
+      kind: PublishedRelayListPolicy.inboxKind,
+      in: context
+    )
+    let currentAd = PublishedRelayListPolicy.currentAd(
+      in: events,
+      kind: PublishedRelayListPolicy.inboxKind
+    )
+    return PublishedRelayListPolicy.uniqueURLs(activeRelayURLs + (currentAd?.urls ?? []))
+  }
+
+  static func writeURLs(
+    ownerPublicKey: String,
+    modelContainer: ModelContainer
+  ) -> [URL] {
+    let context = ModelContext(modelContainer)
+    let events = events(
+      ownerPublicKey: ownerPublicKey,
+      kind: PublishedRelayListPolicy.outboxKind,
+      in: context
+    )
+    return PublishedRelayListPolicy.recoveryURLs(
+      in: events,
+      kind: PublishedRelayListPolicy.outboxKind,
+      role: .write
+    )
+  }
+
+  static func currentWriteURLs(
+    ownerPublicKey: String,
+    modelContainer: ModelContainer
+  ) -> [URL] {
+    let context = ModelContext(modelContainer)
+    let events = events(
+      ownerPublicKey: ownerPublicKey,
+      kind: PublishedRelayListPolicy.outboxKind,
+      in: context
+    )
+    return PublishedRelayListPolicy.currentAd(in: events, kind: PublishedRelayListPolicy.outboxKind)?
+      .urls(for: .write) ?? []
+  }
+
+  private static func giftWrapReceiptURLs(
+    ownerPublicKey: String,
+    in context: ModelContext
+  ) -> [URL] {
+    let publicKey = ownerPublicKey
+    let descriptor = FetchDescriptor<RMessagingGiftWrapReceipt>(
+      predicate: #Predicate { $0.recipientPublicKey == publicKey }
+    )
+    let receipts = (try? context.fetch(descriptor)) ?? []
+    return PublishedRelayListPolicy.uniqueURLs(
+      receipts.flatMap(\.relayURLs).compactMap(PublishedRelayListPolicy.normalizedRelayURL)
+    )
+  }
+}
+
+@MainActor
+final class PublishedRelayListCoordinator {
+  static let shared = PublishedRelayListCoordinator()
+
+  static let automaticHarvestInterval: TimeInterval = 60 * 10
+
+  private let indexerRelayURLs: [URL]
+  private let ownedIdentityEventFetcher: @Sendable (String) async -> [Event]?
+  private var harvestedPublicKeys = Set<String>()
+  private var lastHarvestDates: [String: Date] = [:]
+  private var inFlight: [String: Task<PublishedRelayHarvestResult, Never>] = [:]
+
+  init(
+    indexerRelayURLs: [URL] = PublishedRelayListPolicy.indexerRelayURLs,
+    ownedIdentityEventFetcher: @escaping @Sendable (String) async -> [Event]? = { publicKey in
+      await OwnedIdentityEventStore.shared.fetch(publicKey: publicKey)
+    }
+  ) {
+    self.indexerRelayURLs = indexerRelayURLs
+    self.ownedIdentityEventFetcher = ownedIdentityEventFetcher
+  }
+
+  func hasHarvested(publicKey: String) -> Bool {
+    harvestedPublicKeys.contains(publicKey.lowercased())
+  }
+
+  /// Foreground activations call this; it returns nil when a recent harvest
+  /// already ran, so returning to the app does not reopen every relay.
+  func harvestIfStale(
+    publicKey: String,
+    discoveryRelayURLs: [URL],
+    modelContainer: ModelContainer
+  ) async -> PublishedRelayHarvestResult? {
+    let key = publicKey.lowercased()
+    if inFlight[key] == nil,
+      let last = lastHarvestDates[key],
+      Date().timeIntervalSince(last) < Self.automaticHarvestInterval
+    {
+      return nil
+    }
+    return await harvest(
+      publicKey: publicKey,
+      discoveryRelayURLs: discoveryRelayURLs,
+      modelContainer: modelContainer
+    )
+  }
+
+  func harvest(
+    publicKey: String,
+    discoveryRelayURLs: [URL],
+    modelContainer: ModelContainer
+  ) async -> PublishedRelayHarvestResult {
+    let key = publicKey.lowercased()
+    if let existing = inFlight[key] {
+      return await existing.value
+    }
+
+    let ownedEvents = await ownedIdentityEventFetcher(publicKey)
+    let ownedRelayLists = (ownedEvents ?? []).compactMap(PublishedRelayListPolicy.parsedEvent(from:))
+    if !ownedRelayLists.isEmpty {
+      try? PublishedRelayListStore.persist(
+        ownedRelayLists,
+        in: ModelContext(modelContainer)
+      )
+    }
+
+    let knownURLs = PublishedRelayListPolicy.uniqueURLs(
+      PublishedRelayListStore.inboxRecoveryURLs(
+        ownerPublicKey: publicKey,
+        activeRelayURLs: discoveryRelayURLs,
+        modelContainer: modelContainer
+      )
+        + PublishedRelayListStore.writeURLs(ownerPublicKey: publicKey, modelContainer: modelContainer)
+        + indexerRelayURLs
+    )
+    let task = Task.detached(priority: .userInitiated) {
+      await PublishedRelayListHarvester.harvest(
+        publicKey: publicKey,
+        relayURLs: knownURLs,
+        modelContainer: modelContainer
+      )
+    }
+    inFlight[key] = task
+    let relayResult = await task.value
+    var eventsByID = Dictionary(
+      ownedRelayLists.map { ($0.eventID, $0) },
+      uniquingKeysWith: { first, _ in first }
+    )
+    for event in relayResult.events {
+      eventsByID[event.eventID] = event
+    }
+    let result = PublishedRelayHarvestResult(
+      // An empty HTTP response does not prove that every previously published
+      // relay-list version was observed. Only a recovered signed list can
+      // substitute for a responsive relay during the read-before-write gate.
+      didComplete: relayResult.didComplete || !ownedRelayLists.isEmpty,
+      events: Array(eventsByID.values)
+    )
+    inFlight[key] = nil
+    if result.didComplete {
+      harvestedPublicKeys.insert(key)
+      lastHarvestDates[key] = Date()
+    }
+    return result
+  }
+
+  func publishAdvertisedLists(
+    privateKeyHex: String,
+    publicKey: String,
+    roles: LocalRelayRoles,
+    modelContainer: ModelContainer,
+    messagingService: MessagingService,
+    includeOutbox: Bool,
+    includeInbox: Bool
+  ) async throws {
+    let localInboxURLs = roles.inbox
+    let localReadURLs = roles.read
+    let localWriteURLs = roles.write
+    let publishRelayURLs = roles.active
+    guard !publishRelayURLs.isEmpty else {
+      throw MessagingError.missingRelay
+    }
+
+    let harvest = await harvest(
+      publicKey: publicKey,
+      discoveryRelayURLs: publishRelayURLs,
+      modelContainer: modelContainer
+    )
+    guard harvest.didComplete || hasHarvested(publicKey: publicKey) else {
+      throw MessagingError.relayListHarvestIncomplete
+    }
+
+    let context = ModelContext(modelContainer)
+    let storedEvents = PublishedRelayListStore.events(ownerPublicKey: publicKey, in: context)
+    var eventsByID = Dictionary(storedEvents.map { ($0.eventID, $0) }, uniquingKeysWith: { lhs, _ in lhs })
+    for event in harvest.events {
+      eventsByID[event.eventID] = event
+    }
+    let events = Array(eventsByID.values)
+
+    if includeInbox {
+      try await publishInbox(
+        privateKeyHex: privateKeyHex,
+        events: events,
+        localInboxURLs: localInboxURLs,
+        localWriteURLs: localWriteURLs,
+        publishRelayURLs: publishRelayURLs,
+        messagingService: messagingService
+      )
+    }
+
+    if includeOutbox {
+      try await publishOutbox(
+        privateKeyHex: privateKeyHex,
+        events: events,
+        localReadURLs: localReadURLs,
+        localWriteURLs: localWriteURLs,
+        publishRelayURLs: publishRelayURLs,
+        messagingService: messagingService
+      )
+    }
+  }
+
+  private func publishInbox(
+    privateKeyHex: String,
+    events: [PublishedRelayListEvent],
+    localInboxURLs: [URL],
+    localWriteURLs: [URL],
+    publishRelayURLs: [URL],
+    messagingService: MessagingService
+  ) async throws {
+    let currentAd = PublishedRelayListPolicy.currentAd(
+      in: events,
+      kind: PublishedRelayListPolicy.inboxKind
+    )
+    let proposed = PublishedRelayListPolicy.preferredInboxRelays(
+      localInbox: localInboxURLs,
+      localWrite: localWriteURLs,
+      currentAd: currentAd?.urls ?? [],
+      recovery: PublishedRelayListPolicy.recoveryURLs(
+        in: events,
+        kind: PublishedRelayListPolicy.inboxKind
+      )
+    )
+    // This is an explicit publish action. Re-sign the inbox list even when its
+    // contents are unchanged so existing users also spread it to newly added
+    // discovery indexers.
+    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+      messagingService.publishInboxRelayList(
+        privateKeyHex: privateKeyHex,
+        relayURLs: proposed,
+        publishRelayURLs: publishRelayURLs
+      ) { continuation.resume(with: $0) }
+    }
+  }
+
+  private func publishOutbox(
+    privateKeyHex: String,
+    events: [PublishedRelayListEvent],
+    localReadURLs: [URL],
+    localWriteURLs: [URL],
+    publishRelayURLs: [URL],
+    messagingService: MessagingService
+  ) async throws {
+    let currentAd = PublishedRelayListPolicy.currentAd(
+      in: events,
+      kind: PublishedRelayListPolicy.outboxKind
+    )
+    let proposed = PublishedRelayListPolicy.outboxTags(
+      readURLs: localReadURLs,
+      writeURLs: localWriteURLs
+    )
+    let removedWriteURLs = PublishedRelayListPolicy.removedCurrentWriteURLs(
+      proposed: proposed,
+      currentAd: currentAd
+    )
+    guard removedWriteURLs.isEmpty else {
+      throw MessagingError.relayListWouldDropWriteRelays(
+        removedWriteURLs.map(\.absoluteString)
+      )
+    }
+    // This is an explicit publish action. Re-sign the outbox list even when
+    // its contents are unchanged so existing users refresh both the owned HTTP
+    // recovery store and public discovery indexers.
+    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+      messagingService.publishOutboxRelayList(
+        privateKeyHex: privateKeyHex,
+        tags: proposed,
+        publishRelayURLs: publishRelayURLs
+      ) { continuation.resume(with: $0) }
+    }
+  }
+}
+
+enum PublishedRelayListHarvester {
+  private static let requestTimeout: TimeInterval = 8
+
+  static func harvest(
+    publicKey: String,
+    relayURLs: [URL],
+    modelContainer: ModelContainer
+  ) async -> PublishedRelayHarvestResult {
+    let urls = PublishedRelayListPolicy.uniqueURLs(relayURLs)
+    guard !urls.isEmpty else {
+      return PublishedRelayHarvestResult(didComplete: false, events: [])
+    }
+
+    let results = await withTaskGroup(of: (didComplete: Bool, events: [PublishedRelayListEvent]).self) {
+      group in
+      for relayURL in urls {
+        group.addTask {
+          await fetchRelayLists(from: relayURL, publicKey: publicKey)
+        }
+      }
+
+      var eventsByID: [String: PublishedRelayListEvent] = [:]
+      var completedCount = 0
+      for await result in group {
+        if result.didComplete {
+          completedCount += 1
+        }
+        for event in result.events {
+          eventsByID[event.eventID] = event
+        }
+      }
+      return (completedCount > 0, Array(eventsByID.values))
+    }
+
+    if !results.1.isEmpty {
+      let context = ModelContext(modelContainer)
+      try? PublishedRelayListStore.persist(results.1, in: context)
+    }
+
+    return PublishedRelayHarvestResult(didComplete: results.0, events: results.1)
+  }
+
+  private static func fetchRelayLists(
+    from relayURL: URL,
+    publicKey: String
+  ) async -> (didComplete: Bool, events: [PublishedRelayListEvent]) {
+    let result = await NostrOneShotQuery.events(
+      matching: EventFilter(
+        authors: [publicKey],
+        eventKinds: [
+          .custom(PublishedRelayListPolicy.outboxKind),
+          .custom(PublishedRelayListPolicy.inboxKind),
+        ]
+      ),
+      from: relayURL,
+      timeout: requestTimeout
+    )
+    let events = result.events
+      .filter { $0.publicKey == publicKey }
+      .compactMap(PublishedRelayListPolicy.parsedEvent(from:))
+    return (result.didComplete || !events.isEmpty, events)
+  }
+}
+
+/// One REQ against one relay, closed at EOSE, CLOSED or timeout. Only events
+/// whose id and signature verify are returned.
+enum NostrOneShotQuery {
+  static func events(
+    matching filter: EventFilter,
+    from relayURL: URL,
+    timeout: TimeInterval
+  ) async -> (didComplete: Bool, events: [Event]) {
+    let subscription = Subscription(filters: [filter])
+    guard let requestMessage = try? ClientMessage.subscribe(subscription).string(),
+      let closeMessage = try? ClientMessage.unsubscribe(subscription.id).string()
+    else {
+      return (false, [])
+    }
+    let subscriptionID = subscription.id
+
+    return await withCheckedContinuation { continuation in
+      DispatchQueue.global(qos: .utility).async {
+
+        let session = URLSession(configuration: .default)
+        let webSocketTask = session.webSocketTask(with: relayURL)
+        let stateQueue = DispatchQueue(label: "nostr.one-shot.\(UUID().uuidString)")
+        var didFinish = false
+        var eventsByID: [String: Event] = [:]
+
+        func finish(didComplete: Bool) {
+          guard !didFinish else { return }
+          didFinish = true
+          webSocketTask.send(.string(closeMessage)) { _ in }
+          webSocketTask.cancel(with: .goingAway, reason: nil)
+          session.invalidateAndCancel()
+          continuation.resume(returning: (didComplete, Array(eventsByID.values)))
+        }
+
+        func receiveNext() {
+          webSocketTask.receive { result in
+            stateQueue.async {
+              guard !didFinish else { return }
+              guard case .success(let message) = result else {
+                finish(didComplete: false)
+                return
+              }
+              guard case .string(let text) = message,
+                let relayMessage = try? RelayMessage(text: text)
+              else {
+                receiveNext()
+                return
+              }
+
+              switch relayMessage {
+              case .event(let eventSubscriptionID, let event):
+                if eventSubscriptionID == subscriptionID,
+                  (try? NostrEventFactory.validateEventSignature(event)) != nil
+                {
+                  eventsByID[event.id] = event
+                }
+                receiveNext()
+              case .other(let values):
+                if values.count >= 2, values[1] == subscriptionID, values[0] == "EOSE" {
+                  finish(didComplete: true)
+                } else if values.count >= 2, values[1] == subscriptionID, values[0] == "CLOSED" {
+                  finish(didComplete: false)
+                } else {
+                  receiveNext()
+                }
+              case .notice:
+                receiveNext()
+              }
+            }
+          }
+        }
+
+        webSocketTask.resume()
+        webSocketTask.send(.string(requestMessage)) { error in
+          stateQueue.async {
+            guard !didFinish else { return }
+            if error != nil {
+              finish(didComplete: false)
+              return
+            }
+            receiveNext()
+            stateQueue.asyncAfter(deadline: .now() + timeout) {
+              finish(didComplete: false)
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Outbox model (NIP-65) for reads this device's relays cannot answer: find the
+/// author's write relays from their kind 10002 and ask those directly, without
+/// adding them to the shared relay pool and its feed subscriptions.
+enum AuthorOutboxLookup {
+  static let maximumWriteRelays = 4
+  private static let requestTimeout: TimeInterval = 8
+
+  @MainActor
+  static func writeRelayURLs(
+    for authorPublicKey: String,
+    discoveryRelayURLs: [URL],
+    modelContainer: ModelContainer
+  ) async -> [URL] {
+    let stored = PublishedRelayListStore.currentWriteURLs(
+      ownerPublicKey: authorPublicKey,
+      modelContainer: modelContainer
+    )
+    if !stored.isEmpty {
+      return Array(stored.prefix(maximumWriteRelays))
+    }
+    _ = await PublishedRelayListCoordinator.shared.harvestIfStale(
+      publicKey: authorPublicKey,
+      discoveryRelayURLs: discoveryRelayURLs,
+      modelContainer: modelContainer
+    )
+    return Array(
+      PublishedRelayListStore.currentWriteURLs(
+        ownerPublicKey: authorPublicKey,
+        modelContainer: modelContainer
+      )
+      .prefix(maximumWriteRelays)
+    )
+  }
+
+  @MainActor
+  static func fetchEvent(
+    id eventID: String,
+    authorPublicKey: String?,
+    hintRelayURLs: [URL] = [],
+    discoveryRelayURLs: [URL],
+    excludingRelayURLs: [URL],
+    modelContainer: ModelContainer
+  ) async -> Event? {
+    let excluded = Set(excludingRelayURLs.map { $0.absoluteString.lowercased() })
+    var candidates = Array(hintRelayURLs.prefix(maximumWriteRelays))
+    if let authorPublicKey {
+      candidates += await writeRelayURLs(
+        for: authorPublicKey,
+        discoveryRelayURLs: discoveryRelayURLs,
+        modelContainer: modelContainer
+      )
+    }
+    let relays = PublishedRelayListPolicy.uniqueURLs(candidates)
+      .filter { !excluded.contains($0.absoluteString.lowercased()) }
+    guard !relays.isEmpty else { return nil }
+
+    return await withTaskGroup(of: Event?.self) { group in
+      for relayURL in relays {
+        group.addTask {
+          await NostrOneShotQuery.events(
+            matching: EventFilter(ids: [eventID], limit: 1),
+            from: relayURL,
+            timeout: requestTimeout
+          )
+          .events
+          .first { $0.id == eventID && (authorPublicKey == nil || $0.publicKey == authorPublicKey) }
+        }
+      }
+      for await event in group {
+        if let event {
+          group.cancelAll()
+          return event
+        }
+      }
+      return nil
+    }
+  }
+}
+
+struct AuthorOutboxRelayGroup: Equatable, Sendable {
+  let relayURL: URL
+  let authors: [String]
+}
+
+/// Bounded NIP-65 routing for author-scoped feeds. Global and My Verse keep
+/// using only the relays selected for this device; Crew and profiles may add
+/// short-lived one-shot reads from the advertised write relays of their
+/// authors. These relays never enter NostrData's shared live connection pool.
+enum AuthorOutboxFeed {
+  static let maximumAuthors = 160
+  static let maximumRelayConnections = 8
+  static let maximumWriteRelaysPerAuthor = 4
+  static let maximumDiscoveryRelays = 4
+  static let discoveryAuthorChunkSize = 80
+  static let discoveryRefreshInterval: TimeInterval = 60 * 10
+  private static let requestTimeout: TimeInterval = 8
+  @MainActor private static var lastDiscoveryDates: [String: Date] = [:]
+
+  static func authors(for scope: FeedScope) -> [String] {
+    let authors: Set<String>
+    switch scope {
+    case .crew(let pubkeys):
+      authors = pubkeys
+    case .profile(let pubkey):
+      authors = [pubkey]
+    case .global, .verse:
+      return []
+    }
+
+    return Array(authors.map { $0.lowercased() }.sorted().prefix(maximumAuthors))
+  }
+
+  static func relayGroups(
+    authors: [String],
+    writeRelayURLsByAuthor: [String: [URL]],
+    excluding relayURLs: [URL]
+  ) -> [AuthorOutboxRelayGroup] {
+    let excluded = Set(relayURLs.map { $0.absoluteString.lowercased() })
+    var authorsByRelay: [String: Set<String>] = [:]
+    var urlByKey: [String: URL] = [:]
+
+    for author in authors.prefix(maximumAuthors) {
+      let key = author.lowercased()
+      for relayURL in (writeRelayURLsByAuthor[key] ?? []).prefix(maximumWriteRelaysPerAuthor) {
+        let relayKey = relayURL.absoluteString.lowercased()
+        guard !excluded.contains(relayKey) else { continue }
+        authorsByRelay[relayKey, default: []].insert(key)
+        urlByKey[relayKey] = relayURL
+      }
+    }
+
+    return authorsByRelay
+      .sorted {
+        if $0.value.count == $1.value.count { return $0.key < $1.key }
+        return $0.value.count > $1.value.count
+      }
+      .prefix(maximumRelayConnections)
+      .compactMap { relayKey, authors in
+        guard let relayURL = urlByKey[relayKey] else { return nil }
+        return AuthorOutboxRelayGroup(relayURL: relayURL, authors: authors.sorted())
+      }
+  }
+
+  @MainActor
+  static func fetchPage(
+    scope: FeedScope,
+    until: Date?,
+    limit: Int,
+    discoveryRelayURLs: [URL],
+    excludingRelayURLs: [URL],
+    modelContainer: ModelContainer
+  ) async -> FeedPage<FeedItem> {
+    let authors = authors(for: scope)
+    guard !authors.isEmpty else {
+      return FeedPage(items: [], cursor: nil, exhausted: true)
+    }
+
+    await refreshRelayListsIfNeeded(
+      authors: authors,
+      discoveryRelayURLs: discoveryRelayURLs,
+      modelContainer: modelContainer
+    )
+
+    let writeRelayURLsByAuthor = Dictionary(
+      uniqueKeysWithValues: authors.map { author in
+        (
+          author,
+          Array(
+            PublishedRelayListStore.currentWriteURLs(
+              ownerPublicKey: author,
+              modelContainer: modelContainer
+            )
+            .prefix(maximumWriteRelaysPerAuthor)
+          )
+        )
+      }
+    )
+    let groups = relayGroups(
+      authors: authors,
+      writeRelayURLsByAuthor: writeRelayURLsByAuthor,
+      excluding: excludingRelayURLs
+    )
+    guard !groups.isEmpty else {
+      return FeedPage(items: [], cursor: nil, exhausted: true)
+    }
+
+    let timestamp = until.map(Timestamp.init(date:))
+    let events = await withTaskGroup(of: [Event].self) { group in
+      for relayGroup in groups {
+        group.addTask {
+          let result = await NostrOneShotQuery.events(
+            matching: EventFilter(
+              authors: relayGroup.authors,
+              eventKinds: [.textNote, .custom(6)],
+              until: timestamp,
+              limit: limit
+            ),
+            from: relayGroup.relayURL,
+            timeout: requestTimeout
+          )
+          let expectedAuthors = Set(relayGroup.authors)
+          return result.events.filter { expectedAuthors.contains($0.publicKey.lowercased()) }
+        }
+      }
+
+      var eventsByID: [String: Event] = [:]
+      for await relayEvents in group {
+        for event in relayEvents {
+          eventsByID[event.id] = event
+        }
+      }
+      return Array(eventsByID.values)
+    }
+
+    let items = events
+      .compactMap { FeedItem(networkEvent: $0, includeReplies: scope.includesReplies) }
+      .filter { scope.textNoteFeedScope.matches($0) }
+      .sorted {
+        if $0.createdAtTimestamp == $1.createdAtTimestamp { return $0.id < $1.id }
+        return $0.createdAtTimestamp > $1.createdAtTimestamp
+      }
+    let pageItems = Array(items.prefix(limit))
+    let cursor = pageItems.last.map {
+      FeedCursor(until: max(0, $0.createdAtTimestamp - 1))
+    }
+    return FeedPage(items: pageItems, cursor: cursor, exhausted: items.isEmpty)
+  }
+
+  @MainActor
+  private static func refreshRelayListsIfNeeded(
+    authors: [String],
+    discoveryRelayURLs: [URL],
+    modelContainer: ModelContainer
+  ) async {
+    let now = Date()
+    let staleAuthors = authors.filter { author in
+      guard let lastDiscoveryDate = lastDiscoveryDates[author] else { return true }
+      return now.timeIntervalSince(lastDiscoveryDate) >= discoveryRefreshInterval
+    }
+    guard !staleAuthors.isEmpty else { return }
+
+    let discoveryRelays = Array(
+      PublishedRelayListPolicy.uniqueURLs(
+        PublishedRelayListPolicy.indexerRelayURLs + discoveryRelayURLs
+      )
+      .prefix(maximumDiscoveryRelays)
+    )
+    guard !discoveryRelays.isEmpty else { return }
+
+    let chunks = stride(from: 0, to: staleAuthors.count, by: discoveryAuthorChunkSize).map {
+      Array(staleAuthors[$0..<min($0 + discoveryAuthorChunkSize, staleAuthors.count)])
+    }
+    let discovery = await withTaskGroup(
+      of: (didComplete: Bool, events: [PublishedRelayListEvent]).self
+    ) { group in
+      for relayURL in discoveryRelays {
+        for chunk in chunks {
+          group.addTask {
+            let result = await NostrOneShotQuery.events(
+              matching: EventFilter(
+                authors: chunk,
+                eventKinds: [.custom(PublishedRelayListPolicy.outboxKind)],
+                limit: chunk.count
+              ),
+              from: relayURL,
+              timeout: requestTimeout
+            )
+            let expectedAuthors = Set(chunk)
+            return (
+              result.didComplete,
+              result.events
+                .filter { expectedAuthors.contains($0.publicKey.lowercased()) }
+                .compactMap(PublishedRelayListPolicy.parsedEvent(from:))
+            )
+          }
+        }
+      }
+
+      var eventsByID: [String: PublishedRelayListEvent] = [:]
+      var didComplete = false
+      for await result in group {
+        didComplete = didComplete || result.didComplete
+        for event in result.events { eventsByID[event.eventID] = event }
+      }
+      return (didComplete, Array(eventsByID.values))
+    }
+
+    if !discovery.1.isEmpty {
+      try? PublishedRelayListStore.persist(
+        discovery.1,
+        in: ModelContext(modelContainer)
+      )
+    }
+    if discovery.0 {
+      for author in staleAuthors { lastDiscoveryDates[author] = now }
+    }
+  }
+}

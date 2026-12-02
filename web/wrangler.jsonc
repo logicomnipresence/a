@@ -1,0 +1,18 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "a",
+  "pages_build_output_dir": "./dist",
+  "compatibility_date": "2026-09-04",
+  "compatibility_flags": ["nodejs_compat"],
+  "vars": {
+    "MODERATION_OWNER_PUBLIC_KEY": "ac44a2bad2e5308a18f38170fa5e0d9a4604a5ad1e37184c0284e4e6ce8f0df5",
+    "MODERATION_POLICY_PUBLIC_KEY": "fe19cea42bcddf01fbdc229213b4c9aa159d8bda587b547324e94dfbbf6de8d7"
+  },
+  "d1_databases": [
+    {
+      "binding": "REPORTS_DB",
+      "database_name": "a-moderation-production",
+      "database_id": "ccbb724d-7202-432e-bd06-4be60007e51b"
+    }
+  ]
+}
