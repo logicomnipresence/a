@@ -1,5 +1,3 @@
-![a running on iOS](preview.png)
-
 # a social media
 
 *A place to be together without being owned.*
@@ -12,6 +10,8 @@ without changing the product's core privacy and safety boundaries.
 Available on the App Store for iPhone.
 
 [![Download on the App Store](web/public/images/app-store/en.svg)](https://apps.apple.com/app/a-social-media/id6818392242)
+
+<img src="web/public/images/a-profile.webp" alt="A profile in a social media" width="230"> <img src="docs/screenshots/global-feed.png" alt="The Global feed in a social media" width="230">
 
 ## Product model
 
