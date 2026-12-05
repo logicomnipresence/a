@@ -3182,8 +3182,7 @@ private struct ZapSenderPill: View {
       .accessibilityHidden(true)
 
       Text(
-        "\(Text(sender.displayName).font(.caption.weight(.semibold)).foregroundStyle(.primary)) "
-          + "\(Text("zapped this").font(.caption.weight(.medium)).foregroundStyle(.secondary))"
+        "\(Text(sender.displayName).font(.caption.weight(.semibold)).foregroundStyle(.primary)) \(Text("zapped this").font(.caption.weight(.medium)).foregroundStyle(.secondary))"
       )
       .lineLimit(1)
     }
