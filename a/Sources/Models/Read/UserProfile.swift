@@ -404,7 +404,7 @@ actor ProfileCacheMaintenance {
     let contactLists = try modelContext.fetch(FetchDescriptor<RContactList>())
     for contactList in contactLists {
       protectedKeys.insert(contactList.publicKey)
-      protectedKeys.formUnion(contactList.following.map(\.publicKey))
+      protectedKeys.formUnion(contactList.effectiveFollowingPublicKeys)
       protectedKeys.formUnion(contactList.followedBy.map(\.publicKey))
     }
 

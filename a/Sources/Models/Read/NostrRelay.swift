@@ -727,7 +727,6 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   /// Followers are paged back through each relay until a page adds nobody new
   /// or this many have been found.
   private static let maxFollowedByScan = 10_000
-  private static let maxContactListProfiles = 300
 
   let urlString: String
   let modelContainer: ModelContainer
@@ -2150,17 +2149,18 @@ final class NostrRelay: NSObject, @unchecked Sendable {
         .init(eventKinds: Self.feedEventKinds, since: since, until: until, limit: limit)
       ]
     case .authors(let authors):
-      let relayAuthors = Array(authors).sorted().prefix(Self.maxProfileSubscriptionAuthors)
-      guard !relayAuthors.isEmpty else { return [] }
-      return [
+      guard !authors.isEmpty else { return [] }
+      let chunks = scope.relayAuthorChunks(maximumCount: Self.maxProfileSubscriptionAuthors)
+      let perFilterLimit = max(1, limit / chunks.count)
+      return chunks.map { relayAuthors in
         .init(
-          authors: Array(relayAuthors),
+          authors: relayAuthors,
           eventKinds: Self.feedEventKinds,
           since: since,
           until: until,
-          limit: limit
+          limit: perFilterLimit
         )
-      ]
+      }
     case .terms, .verse:
       return nil
     }
@@ -2319,6 +2319,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     var refreshID = UUID()
     var since: Timestamp?
     var hasReceivedEvent = false
+    var latestEvent: Event?
     var latestEventTimestamp: Timestamp?
     var oldestEventTimestamp: Timestamp?
     var newPublicKeysInPage = 0
@@ -2349,9 +2350,16 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   /// and a followers scan already in progress keeps running.
   func subscribeContactList(
     forPublicKey publicKey: String,
-    followers: FollowersRequest? = FollowersRequest()
+    followers: FollowersRequest? = FollowersRequest(),
+    includeFollowing: Bool = true
   ) {
-    let replacedTypes: Set<String> = followers == nil ? ["following"] : ["following", "followedBy"]
+    var replacedTypes = Set<String>()
+    if includeFollowing {
+      replacedTypes.insert("following")
+    }
+    if followers != nil {
+      replacedTypes.insert("followedBy")
+    }
     let isReplaced = { (sub: ContactListSub) in
       sub.publicKey == publicKey && replacedTypes.contains(sub.subType)
     }
@@ -2362,17 +2370,20 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       unsubscribe(subscriptionID: sub.subscription.id)
     }
 
-    let followingSub = Subscription(filters: [
-      .init(authors: [publicKey], eventKinds: [.custom(3)], limit: Self.contactListFollowingLimit)
-    ])
-    let following = ContactListSub(
-      subscription: followingSub,
-      subType: "following",
-      publicKey: publicKey,
-      publicKeys: []
-    )
-
-    var subs = [following]
+    var subs: [ContactListSub] = []
+    if includeFollowing {
+      let followingSub = Subscription(filters: [
+        .init(authors: [publicKey], eventKinds: [.custom(3)], limit: Self.contactListFollowingLimit)
+      ])
+      subs.append(
+        ContactListSub(
+          subscription: followingSub,
+          subType: "following",
+          publicKey: publicKey,
+          publicKeys: []
+        )
+      )
+    }
     if let followers {
       let since = followers.since.map(Timestamp.init(date:))
       subs.append(
@@ -3037,7 +3048,12 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   }
 
   private func persistContactList(_ contactSub: ContactListSub) {
-    guard contactSub.subType == "following" else { return }
+    guard contactSub.subType == "following",
+      let event = contactSub.latestEvent,
+      let snapshot = NIP02FollowListSnapshot(event: event)
+    else {
+      return
+    }
     let context = ModelContext(modelContainer)
 
     let targetPublicKey = contactSub.publicKey
@@ -3052,12 +3068,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       context.insert(contactList)
     }
 
-    var profileCache: [String: RUserProfile] = [:]
-    let contactPublicKeys = contactSub.publicKeys
-    contactList.following = contactPublicKeys
-      .prefix(Self.maxContactListProfiles)
-      .map { profileForPublicKey($0, in: context, profileCache: &profileCache) }
-    contactList.followingCount = contactPublicKeys.count
+    _ = contactList.applyFollowingSnapshot(snapshot, refreshedAt: Date(), in: context)
 
     do {
       try context.save()
@@ -3285,15 +3296,17 @@ final class NostrRelay: NSObject, @unchecked Sendable {
               self.contactListSubs[indexOf].hasReceivedEvent = true
 
               if contactSub.subType == "following" {
-                if let latestEventTimestamp = self.contactListSubs[indexOf].latestEventTimestamp,
-                  event.createdAt.timestamp < latestEventTimestamp.timestamp
+                guard let candidate = NIP02FollowListSnapshot(event: event) else { return }
+                if let currentEvent = self.contactListSubs[indexOf].latestEvent,
+                  let current = NIP02FollowListSnapshot(event: currentEvent),
+                  !candidate.isNewer(than: current)
                 {
                   return
                 }
 
+                self.contactListSubs[indexOf].latestEvent = event
                 self.contactListSubs[indexOf].latestEventTimestamp = event.createdAt
-                self.contactListSubs[indexOf].publicKeys = Set(
-                  event.tags.compactMap({ $0.otherInformation.first }))
+                self.contactListSubs[indexOf].publicKeys = Set(candidate.publicKeys)
 	              } else if contactSub.subType == "followedBy" {
 	                if self.contactListSubs[indexOf].publicKeys.insert(event.publicKey).inserted {
 	                  self.contactListSubs[indexOf].newPublicKeysInPage += 1

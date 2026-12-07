@@ -700,6 +700,97 @@ final class HomeFeedBackpressureTests: XCTestCase {
     XCTAssertEqual(contactList.followedBy.map(\.publicKey), ["a", "c", "e"])
   }
 
+  func testNIP02SelectsNewestReplaceableEventAndLowestIDForTimestampTie() throws {
+    let owner = String(repeating: "a", count: 64)
+    let date = Date(timeIntervalSince1970: 1_000)
+    let first = NIP02FollowListSnapshot(
+      eventID: String(repeating: "2", count: 64),
+      publicKey: owner,
+      createdAt: date,
+      tags: [EventTag(id: "p", otherInformation: String(repeating: "b", count: 64), "", "")]
+    )
+    let tieWinner = NIP02FollowListSnapshot(
+      eventID: String(repeating: "1", count: 64),
+      publicKey: owner,
+      createdAt: date,
+      tags: [EventTag(id: "p", otherInformation: String(repeating: "c", count: 64), "", "")]
+    )
+    let newer = NIP02FollowListSnapshot(
+      eventID: String(repeating: "f", count: 64),
+      publicKey: owner,
+      createdAt: date.addingTimeInterval(1),
+      tags: [EventTag(id: "p", otherInformation: String(repeating: "d", count: 64), "", "")]
+    )
+
+    XCTAssertEqual(NIP02FollowListSnapshot.newest(in: [first, tieWinner])?.eventID, tieWinner.eventID)
+    XCTAssertEqual(NIP02FollowListSnapshot.newest(in: [newer, first, tieWinner])?.eventID, newer.eventID)
+  }
+
+  func testNIP02MutationPreservesCompleteListOrderAndMetadataBeyondProfileCache() throws {
+    let existingKeys = (1...365).map { String(format: "%064x", $0) }
+    var tags = existingKeys.map { EventTag(id: "p", otherInformation: $0, "", "") }
+    tags[42] = EventTag(
+      id: "p",
+      otherInformation: existingKeys[42],
+      "wss://relay.example",
+      "friend"
+    )
+    let target = String(repeating: "f", count: 64)
+
+    let draft = NIP02.followList(
+      preserving: tags,
+      targetPublicKey: target,
+      shouldFollow: true
+    )
+    let keys = NIP02.publicKeys(from: draft.tags)
+
+    XCTAssertEqual(keys.count, 366)
+    XCTAssertEqual(Array(keys.prefix(365)), existingKeys)
+    XCTAssertEqual(keys.last, target)
+    XCTAssertEqual(
+      draft.tags[42].otherInformation,
+      [existingKeys[42], "wss://relay.example", "friend"]
+    )
+  }
+
+  @MainActor
+  func testOlderRelayResponseCannotOverwriteNewerFollowList() throws {
+    let schema = Schema([RUserProfile.self, RContactList.self])
+    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+    let container = try ModelContainer(for: schema, configurations: [configuration])
+    let context = ModelContext(container)
+    let owner = String(repeating: "a", count: 64)
+    let list = RContactList.createEmpty(withPublicKey: owner)
+    context.insert(list)
+    let newerKeys = [String(repeating: "b", count: 64), String(repeating: "c", count: 64)]
+    let newer = NIP02FollowListSnapshot(
+      eventID: String(repeating: "2", count: 64),
+      publicKey: owner,
+      createdAt: Date(timeIntervalSince1970: 2_000),
+      tags: newerKeys.map { EventTag(id: "p", otherInformation: $0, "", "") }
+    )
+    let older = NIP02FollowListSnapshot(
+      eventID: String(repeating: "1", count: 64),
+      publicKey: owner,
+      createdAt: Date(timeIntervalSince1970: 1_000),
+      tags: [EventTag(id: "p", otherInformation: String(repeating: "d", count: 64), "", "")]
+    )
+
+    XCTAssertTrue(list.applyFollowingSnapshot(newer, refreshedAt: Date(), in: context))
+    XCTAssertFalse(list.applyFollowingSnapshot(older, refreshedAt: Date(), in: context))
+    XCTAssertEqual(list.effectiveFollowingPublicKeys, newerKeys)
+    XCTAssertEqual(list.followingCount, newerKeys.count)
+  }
+
+  func testCrewRelayQueriesChunkEveryFollowedAuthorWithoutDroppingAny() {
+    let authors = Set((1...365).map { String(format: "%064x", $0) })
+    let chunks = TextNoteFeedScope.authors(authors).relayAuthorChunks(maximumCount: 160)
+
+    XCTAssertEqual(chunks.map(\.count), [160, 160, 45])
+    XCTAssertEqual(Set(chunks.flatMap { $0 }), authors)
+    XCTAssertEqual(AuthorOutboxFeed.authors(for: .crew(pubkeys: authors)).count, authors.count)
+  }
+
   @MainActor
   func testContactListRequestIsRetainedWhileRelayConnects() throws {
     let schema = Schema([RTextNote.self, RRepost.self, RUserProfile.self])

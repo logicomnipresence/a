@@ -2447,16 +2447,72 @@ enum BlossomAuthorization {
 
 enum NIP02 {
   static func followList(followedPublicKeys: [String]) -> NostrWriteEventDraft {
-    let tags = uniquePublicKeys(followedPublicKeys).map { publicKey in
+    let tags = uniquePublicKeys(followedPublicKeys.compactMap(normalizedPublicKey)).map { publicKey in
       EventTag(id: "p", otherInformation: publicKey, "", "")
     }
 
+    return followList(tags: tags)
+  }
+
+  /// Mutates the complete NIP-02 list while preserving the original order,
+  /// relay hint, and petname of every untouched contact.
+  static func followList(
+    preserving existingTags: [EventTag],
+    targetPublicKey: String,
+    shouldFollow: Bool
+  ) -> NostrWriteEventDraft {
+    guard let target = normalizedPublicKey(targetPublicKey) else {
+      return followList(tags: normalizedFollowTags(existingTags))
+    }
+
+    var tags = normalizedFollowTags(existingTags).filter {
+      normalizedPublicKey($0.otherInformation.first ?? "") != target
+    }
+    if shouldFollow {
+      tags.append(EventTag(id: "p", otherInformation: target, "", ""))
+    }
+
+    return followList(tags: tags)
+  }
+
+  static func normalizedFollowTags(_ tags: [EventTag]) -> [EventTag] {
+    var seen = Set<String>()
+    return tags.filter { tag in
+      guard tag.id.lowercased() == "p",
+        let value = tag.otherInformation.first,
+        let publicKey = normalizedPublicKey(value)
+      else {
+        return false
+      }
+      return seen.insert(publicKey).inserted
+    }
+  }
+
+  static func publicKeys(from tags: [EventTag]) -> [String] {
+    normalizedFollowTags(tags).compactMap {
+      normalizedPublicKey($0.otherInformation.first ?? "")
+    }
+  }
+
+  private static func followList(tags: [EventTag]) -> NostrWriteEventDraft {
+
     return NostrWriteEventDraft(
       kind: .custom(3),
-      tags: tags,
+      tags: normalizedFollowTags(tags),
       content: "",
       nips: [.nip02]
     )
+  }
+
+  private static func normalizedPublicKey(_ publicKey: String) -> String? {
+    let key = publicKey.lowercased()
+    guard key.count == 64,
+      key.allSatisfy(\.isHexDigit),
+      hex_decode(key)?.count == 32
+    else {
+      return nil
+    }
+    return key
   }
 
   private static func uniquePublicKeys(_ publicKeys: [String]) -> [String] {

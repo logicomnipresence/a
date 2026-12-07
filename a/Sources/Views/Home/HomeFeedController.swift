@@ -93,11 +93,13 @@ final class HomeFeedController: ObservableObject {
     _ = nostrData.activateHomeLiveCollection()
   }
 
-  func setScope(_ scope: FeedScope, bootstrapImmediately: Bool = true) {
-    guard self.scope != scope else { return }
+  @discardableResult
+  func setScope(_ scope: FeedScope, bootstrapImmediately: Bool = true) -> Bool {
+    guard self.scope != scope else { return false }
 
     self.scope = scope
     reset(bootstrapImmediately: bootstrapImmediately)
+    return true
   }
 
   func bootstrap() {

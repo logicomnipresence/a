@@ -314,6 +314,15 @@ enum TextNoteFeedScope: Equatable {
     return Array(authors).sorted()
   }
 
+  func relayAuthorChunks(maximumCount: Int) -> [[String]] {
+    guard case .authors(let authors) = self else { return [] }
+    let ordered = authors.sorted()
+    let chunkSize = max(1, maximumCount)
+    return stride(from: 0, to: ordered.count, by: chunkSize).map { start in
+      Array(ordered[start..<min(start + chunkSize, ordered.count)])
+    }
+  }
+
   var normalizedTerms: [String] {
     switch self {
     case .terms(let terms):

@@ -381,7 +381,7 @@ struct SearchView: View {
     guard let activePublicKey else { return [] }
     return Set(
       contactLists.first { $0.publicKey == activePublicKey }?
-        .following.map(\.publicKey) ?? []
+        .effectiveFollowingPublicKeys ?? []
     )
   }
 
@@ -668,7 +668,7 @@ struct SearchView: View {
       return []
     }
 
-    return Set(contactList.following.map(\.publicKey))
+    return Set(contactList.effectiveFollowingPublicKeys)
   }
 
   private func profile(for publicKey: String) -> ProfileSearchProfile? {

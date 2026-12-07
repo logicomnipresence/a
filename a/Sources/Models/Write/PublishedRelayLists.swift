@@ -1311,7 +1311,6 @@ struct AuthorOutboxRelayGroup: Equatable, Sendable {
 /// short-lived one-shot reads from the advertised write relays of their
 /// authors. These relays never enter NostrData's shared live connection pool.
 enum AuthorOutboxFeed {
-  static let maximumAuthors = 160
   static let maximumRelayConnections = 8
   static let maximumWriteRelaysPerAuthor = 4
   static let maximumDiscoveryRelays = 4
@@ -1331,7 +1330,7 @@ enum AuthorOutboxFeed {
       return []
     }
 
-    return Array(authors.map { $0.lowercased() }.sorted().prefix(maximumAuthors))
+    return authors.map { $0.lowercased() }.sorted()
   }
 
   static func relayGroups(
@@ -1343,7 +1342,7 @@ enum AuthorOutboxFeed {
     var authorsByRelay: [String: Set<String>] = [:]
     var urlByKey: [String: URL] = [:]
 
-    for author in authors.prefix(maximumAuthors) {
+    for author in authors {
       let key = author.lowercased()
       for relayURL in (writeRelayURLsByAuthor[key] ?? []).prefix(maximumWriteRelaysPerAuthor) {
         let relayKey = relayURL.absoluteString.lowercased()

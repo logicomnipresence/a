@@ -83,17 +83,13 @@ struct ProfileDetailView: View {
       return followStateOverride
     }
 
-    return currentUserContactList?.following.contains {
-      $0.publicKey == publicKey
-    } ?? false
+    return currentUserContactList?.isFollowing(publicKey) ?? false
   }
 
   var isFollowedByViewedProfile: Bool {
     guard let currentUserPublicKey, currentUserPublicKey != publicKey else { return false }
 
-    return contactList?.following.contains {
-      $0.publicKey == currentUserPublicKey
-    } ?? false
+    return contactList?.isFollowing(currentUserPublicKey) ?? false
   }
 
   // EVENTS OF USER
@@ -826,135 +822,33 @@ struct ProfileDetailView: View {
     guard currentUserSigningPublicKey != publicKey else { return }
 
     let shouldFollow = !isFollowing
-    let relayUrls = selectedRelayURLs()
+    let relayUrls = activeRelayURLs
     guard !relayUrls.isEmpty else {
       EfimerousManager.shared.showMessage("Select at least one relay")
       return
     }
 
-    do {
-      let draft = NIP02.followList(followedPublicKeys: updatedFollowPublicKeys(shouldFollow: shouldFollow))
-      let followEvent = try PostEventContent(privateKeyHex: privateKeyHex, draft: draft)
-
-      isPublishingFollow = true
-      publishFollow(
-        followEvent,
-        to: relayUrls,
-        shouldFollow: shouldFollow,
-        currentUserPublicKey: currentUserSigningPublicKey
-      )
-    } catch {
-      EfimerousManager.shared.showMessage("Couldn’t update follow")
-    }
-  }
-
-  private func updatedFollowPublicKeys(shouldFollow: Bool) -> [String] {
-    var publicKeys = currentUserContactList?.following.map { $0.publicKey } ?? []
-    publicKeys.removeAll { $0 == publicKey }
-
-    if shouldFollow {
-      publicKeys.append(publicKey)
-    }
-
-    return publicKeys
-  }
-
-  private func selectedRelayURLs() -> [URL] {
-    return NostrData.shared.storedRelays.activeRelayAddresses.compactMap { URL(string: $0) }
-  }
-
-  private func publishFollow(
-    _ followEvent: PostEventContent,
-    to relayUrls: [URL],
-    shouldFollow: Bool,
-    currentUserPublicKey: String
-  ) {
-    var completedCount = 0
-    var failedCount = 0
-
-    for relayUrl in relayUrls {
-      followEvent.sendToNostr(relayUrl: relayUrl, contentSafety: contentSafety) { result in
-        completedCount += 1
-
-        if case .failure = result {
-          failedCount += 1
-        }
-
-        guard completedCount == relayUrls.count else { return }
-        finishFollowPublishing(
-          relayCount: relayUrls.count,
-          failedCount: failedCount,
+    isPublishingFollow = true
+    Task { @MainActor in
+      defer { isPublishingFollow = false }
+      do {
+        let result = try await NIP02FollowListCoordinator.shared.mutate(
+          ownerPublicKey: currentUserSigningPublicKey,
+          targetPublicKey: publicKey,
           shouldFollow: shouldFollow,
-          currentUserPublicKey: currentUserPublicKey
+          privateKeyHex: privateKeyHex,
+          relayURLs: relayUrls,
+          modelContainer: nostrData.modelContainer,
+          contentSafety: contentSafety
         )
+        followStateOverride = result.isFollowing
+        EfimerousManager.shared.showMessage(result.isFollowing ? "Following" : "Unfollowed")
+      } catch {
+        EfimerousManager.shared.showMessage(error.localizedDescription)
       }
     }
   }
 
-  private func finishFollowPublishing(
-    relayCount: Int,
-    failedCount: Int,
-    shouldFollow: Bool,
-    currentUserPublicKey: String
-  ) {
-    isPublishingFollow = false
-
-    guard failedCount < relayCount else {
-      EfimerousManager.shared.showMessage("Couldn’t update follow")
-      return
-    }
-
-    updateLocalFollowState(shouldFollow: shouldFollow, currentUserPublicKey: currentUserPublicKey)
-    followStateOverride = shouldFollow
-    EfimerousManager.shared.showMessage(shouldFollow ? "Following" : "Unfollowed")
-    nostrData.fetchContactList(forPublicKey: currentUserPublicKey, force: true)
-  }
-
-  private func updateLocalFollowState(shouldFollow: Bool, currentUserPublicKey: String) {
-    let list: RContactList
-    if let currentUserContactList {
-      list = currentUserContactList
-    } else {
-      let newList = RContactList.createEmpty(withPublicKey: currentUserPublicKey)
-      modelContext.insert(newList)
-      list = newList
-    }
-
-    list.following.removeAll { $0.publicKey == publicKey }
-
-    if shouldFollow {
-      list.following.append(storedProfileForViewedUser())
-    }
-
-    list.followingCount = max(list.following.count, list.followingCount + (shouldFollow ? 1 : -1))
-
-    try? modelContext.save()
-  }
-
-  private func storedProfileForViewedUser() -> RUserProfile {
-    let targetPublicKey = publicKey
-    let descriptor = FetchDescriptor<RUserProfile>(
-      predicate: #Predicate { $0.publicKey == targetPublicKey }
-    )
-
-    if let profile = try? modelContext.fetch(descriptor).first {
-      return profile
-    }
-
-    let profile = RUserProfile(
-      publicKey: publicKey,
-      name: userProfile.name,
-      about: userProfile.about,
-      picture: userProfile.picture,
-      createdAt: userProfile.createdAt,
-      nip05: userProfile.nip05,
-      nip05VerificationStatusRaw: userProfile.nip05VerificationStatusRaw,
-      nip05LastCheckedAt: userProfile.nip05LastCheckedAt,
-      nip05VerificationURLString: userProfile.nip05VerificationURLString
-    )
-    modelContext.insert(profile)
-    return profile
-  }
 }
 
 /// Everything the profile header shows. The header lives in a collection view

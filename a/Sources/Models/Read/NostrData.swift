@@ -629,6 +629,18 @@ class NostrData: ObservableObject {
 
     contactListFetchDates[publicKey] = now
 
+    let relayURLs = relays.compactMap { URL(string: $0.urlString) }
+    Task { @MainActor [modelContainer] in
+      _ = await NIP02FollowListCoordinator.shared.refresh(
+        publicKey: publicKey,
+        relayURLs: relayURLs,
+        modelContainer: modelContainer
+      )
+      for relay in self.nostrRelays {
+        relay.refreshProfileSubscription()
+      }
+    }
+
     let followers = startFollowerRefreshIfNeeded(
       for: publicKey,
       relays: relays,
@@ -637,7 +649,11 @@ class NostrData: ObservableObject {
       rescan: rescanFollowers
     )
     for relay in relays {
-      relay.subscribeContactList(forPublicKey: publicKey, followers: followers)
+      relay.subscribeContactList(
+        forPublicKey: publicKey,
+        followers: followers,
+        includeFollowing: false
+      )
     }
   }
 

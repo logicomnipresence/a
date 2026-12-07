@@ -1638,137 +1638,32 @@ struct FeedEventView: View, Equatable {
     guard currentUserPublicKey != event.pubkey else { return }
 
     let shouldFollow = !isFollowingAuthor
-    let relayUrls = NostrData.shared.storedRelays.activeRelayAddresses.compactMap { URL(string: $0) }
+    let relayUrls = nostrData.storedRelays.activeRelayAddresses.compactMap { URL(string: $0) }
     guard !relayUrls.isEmpty else {
       EfimerousManager.shared.showMessage("Select at least one relay")
       return
     }
 
-    do {
-      let draft = NIP02.followList(
-        followedPublicKeys: updatedFollowPublicKeys(
+    isPublishingFollow = true
+    didOfferFollow = true
+    Task { @MainActor in
+      defer { isPublishingFollow = false }
+      do {
+        let result = try await NIP02FollowListCoordinator.shared.mutate(
+          ownerPublicKey: currentUserPublicKey,
+          targetPublicKey: event.pubkey,
           shouldFollow: shouldFollow,
-          ownerPublicKey: currentUserPublicKey
+          privateKeyHex: privateKeyHex,
+          relayURLs: relayUrls,
+          modelContainer: nostrData.modelContainer,
+          contentSafety: contentSafety
         )
-      )
-      let followEvent = try PostEventContent(privateKeyHex: privateKeyHex, draft: draft)
-      isPublishingFollow = true
-      didOfferFollow = true
-      publishFollow(
-        followEvent,
-        to: relayUrls,
-        shouldFollow: shouldFollow,
-        currentUserPublicKey: currentUserPublicKey
-      )
-    } catch {
-      EfimerousManager.shared.showMessage("Couldn’t update follow")
-    }
-  }
-
-  private func updatedFollowPublicKeys(shouldFollow: Bool, ownerPublicKey: String) -> [String] {
-    var publicKeys = contactList(for: ownerPublicKey)?.following.map(\.publicKey) ?? []
-    publicKeys.removeAll { $0 == event.pubkey }
-    if shouldFollow {
-      publicKeys.append(event.pubkey)
-    }
-    return publicKeys
-  }
-
-  private func publishFollow(
-    _ followEvent: PostEventContent,
-    to relayUrls: [URL],
-    shouldFollow: Bool,
-    currentUserPublicKey: String
-  ) {
-    var completedCount = 0
-    var failedCount = 0
-
-    for relayUrl in relayUrls {
-      followEvent.sendToNostr(relayUrl: relayUrl, contentSafety: contentSafety) { result in
-        completedCount += 1
-        if case .failure = result {
-          failedCount += 1
-        }
-
-        guard completedCount == relayUrls.count else { return }
-        let relayCount = relayUrls.count
-        let failures = failedCount
-        Task { @MainActor in
-          finishFollowPublishing(
-            relayCount: relayCount,
-            failedCount: failures,
-            shouldFollow: shouldFollow,
-            currentUserPublicKey: currentUserPublicKey
-          )
-        }
+        followStateOverride = result.isFollowing
+        EfimerousManager.shared.showMessage(result.isFollowing ? "Following" : "Unfollowed")
+      } catch {
+        EfimerousManager.shared.showMessage(error.localizedDescription)
       }
     }
-  }
-
-  private func finishFollowPublishing(
-    relayCount: Int,
-    failedCount: Int,
-    shouldFollow: Bool,
-    currentUserPublicKey: String
-  ) {
-    isPublishingFollow = false
-
-    guard failedCount < relayCount else {
-      EfimerousManager.shared.showMessage("Couldn’t update follow")
-      return
-    }
-
-    updateLocalFollowState(shouldFollow: shouldFollow, currentUserPublicKey: currentUserPublicKey)
-    followStateOverride = shouldFollow
-    EfimerousManager.shared.showMessage(shouldFollow ? "Following" : "Unfollowed")
-    nostrData.fetchContactList(forPublicKey: currentUserPublicKey, force: true)
-  }
-
-  private func updateLocalFollowState(shouldFollow: Bool, currentUserPublicKey: String) {
-    let list: RContactList
-    if let contactList = contactList(for: currentUserPublicKey) {
-      list = contactList
-    } else {
-      let newList = RContactList.createEmpty(withPublicKey: currentUserPublicKey)
-      modelContext.insert(newList)
-      list = newList
-    }
-
-    let authorPublicKey = event.pubkey
-    list.following.removeAll { $0.publicKey == authorPublicKey }
-    if shouldFollow {
-      list.following.append(authorProfileForFollowList())
-    }
-
-    list.followingCount = max(list.following.count, list.followingCount + (shouldFollow ? 1 : -1))
-    try? modelContext.save()
-  }
-
-  private func contactList(for publicKey: String) -> RContactList? {
-    var descriptor = FetchDescriptor<RContactList>(
-      predicate: #Predicate { $0.publicKey == publicKey }
-    )
-    descriptor.fetchLimit = 1
-    return try? modelContext.fetch(descriptor).first
-  }
-
-  private func authorProfileForFollowList() -> RUserProfile {
-    let targetPublicKey = event.pubkey
-    var descriptor = FetchDescriptor<RUserProfile>(
-      predicate: #Predicate { $0.publicKey == targetPublicKey }
-    )
-    descriptor.fetchLimit = 1
-    if let profile = try? modelContext.fetch(descriptor).first {
-      return profile
-    }
-
-    let profile = RUserProfile.createEmpty(withPublicKey: targetPublicKey)
-    let name = supplement?.authorProfile?.name ?? ""
-    if name.isValidName() {
-      profile.name = name
-    }
-    modelContext.insert(profile)
-    return profile
   }
 
 }
@@ -3720,8 +3615,7 @@ private struct EventShareSheet: View {
 
     var seen = Set<String>()
     followingPublicKeys = Array(
-      contactList.following
-        .map(\.publicKey)
+      contactList.effectiveFollowingPublicKeys
         .filter { publicKey in
           publicKey != currentUserPublicKey && seen.insert(publicKey).inserted
         }

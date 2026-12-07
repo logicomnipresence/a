@@ -166,7 +166,7 @@ struct HomeView: View {
   }
 
   private var crewPublicKeys: Set<String> {
-    Set(currentUserContactList?.following.map { $0.publicKey } ?? [])
+    Set(currentUserContactList?.effectiveFollowingPublicKeys ?? [])
   }
 
   private var currentVerseWatchers: [VerseWatcher] {
@@ -1136,9 +1136,16 @@ struct HomeView: View {
   private func applyFeedScope() {
     let scope = currentFeedScope
     nostrData.updateTextNoteFeedScope(scope.textNoteFeedScope)
-    feedController.setScope(scope)
+    let didChangeScope = feedController.setScope(scope)
     refreshVisibleSupplements()
     prefetchWarmMedia()
+    if didChangeScope, viewIsVisible, navigation.isAtRoot, scenePhase == .active {
+      Task {
+        _ = await feedController.bootstrapLatestPage()
+        refreshVisibleSupplements()
+        prefetchWarmMedia()
+      }
+    }
   }
 
   @discardableResult
@@ -1181,6 +1188,7 @@ struct HomeView: View {
     syncWelcomeFlow()
     syncPreviewRelay()
     restorePersistedFeedFilter()
+    let needsInitialLatestPage = feedController.visibleItems.isEmpty
     feedController.configure(modelContainer: nostrData.modelContainer, nostrData: nostrData)
     supplementStore.configure(modelContainer: nostrData.modelContainer, nostrData: nostrData)
     let needsLatestRebase = scenePhase == .active ? feedController.setActive(true) : false
@@ -1198,7 +1206,16 @@ struct HomeView: View {
     refreshVisibleSupplements()
     prefetchWarmMedia()
     if needsLatestRebase {
-      logLifecycle("latest rebase available after appear; waiting for explicit refresh")
+      logLifecycle("latest rebase available after appear; refreshing automatically")
+      Task {
+        await returnToLatest()
+      }
+    } else if needsInitialLatestPage {
+      Task {
+        _ = await feedController.bootstrapLatestPage()
+        refreshVisibleSupplements()
+        prefetchWarmMedia()
+      }
     }
   }
 

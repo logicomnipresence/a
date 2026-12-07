@@ -861,8 +861,7 @@ struct NewEventView: View {
         return Set(
             contactLists
                 .first(where: { $0.publicKey == selectedPublicKeyHex })?
-                .following
-                .map(\.publicKey) ?? []
+                .effectiveFollowingPublicKeys ?? []
         )
     }
 
