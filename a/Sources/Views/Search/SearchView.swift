@@ -8,6 +8,7 @@ struct SearchView: View {
   @EnvironmentObject private var nostrData: NostrData
   @EnvironmentObject var keyManager: KeyManager
   @EnvironmentObject private var contentSafety: ContentSafetyStore
+  @EnvironmentObject private var navigation: AppNavigation
   @Query private var contactLists: [RContactList]
 
   @State private var searchText = ""
@@ -23,10 +24,15 @@ struct SearchView: View {
   @State private var nip05MetadataRequest: ProfileSearchRequest?
   @State private var searchGeneration = UUID()
 
+  init(initialSearchText: String = "") {
+    _searchText = State(initialValue: initialSearchText)
+  }
+
   var body: some View {
     List {
       searchInputSection
       directProfileSection
+      directEventSection
 
       if trimmedSearchText.isEmpty {
         suggestionsSection
@@ -40,6 +46,9 @@ struct SearchView: View {
     .onAppear {
       refreshSuggestions()
       refreshRecommendedAccounts()
+      if !trimmedSearchText.isEmpty {
+        scheduleProfileSearch()
+      }
       if let activePublicKey {
         nostrData.fetchContactList(forPublicKey: activePublicKey)
       }
@@ -88,7 +97,8 @@ struct SearchView: View {
     let normalized = normalizedSearchText
     guard !normalized.isEmpty else { return nil }
 
-    if case .pub(let publicKeyHex) = decode_bech32_key(normalized) {
+    // npub or nprofile, with or without `nostr:`.
+    if let publicKeyHex = NIP27.profilePublicKey(fromToken: normalized) {
       return publicKeyHex
     }
 
@@ -102,9 +112,28 @@ struct SearchView: View {
     return nil
   }
 
+  /// A pasted note1 or nevent1 (any kind the app can show).
+  private var pastedEventReference: NostrEventReference? {
+    let normalized = normalizedSearchText
+    guard !normalized.isEmpty, !normalized.contains(where: \.isWhitespace) else { return nil }
+    return NostrEventReference(rawValue: normalized)
+  }
+
+  /// A pasted naddr1 of a long-form article.
+  private var pastedArticleReference: NostrAddressReference? {
+    let normalized = normalizedSearchText
+    guard !normalized.isEmpty, !normalized.contains(where: \.isWhitespace) else { return nil }
+    return NostrAddressReference(rawValue: normalized)
+  }
+
+  /// A pasted identifier opens directly instead of searching profiles.
+  private var hasPastedEntity: Bool {
+    pastedPublicKey != nil || pastedEventReference != nil || pastedArticleReference != nil
+  }
+
   private var searchInputSection: some View {
     Section("Search") {
-      TextField("npub, name, keyword", text: $searchText, axis: .vertical)
+      TextField("Name, keyword, npub, note or nevent", text: $searchText, axis: .vertical)
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
         .lineLimit(1...3)
@@ -131,6 +160,34 @@ struct SearchView: View {
   }
 
   @ViewBuilder
+  private var directEventSection: some View {
+    if let reference = pastedEventReference {
+      Section("Open") {
+        EventReferencePreview(
+          reference: reference,
+          sourceEventID: "",
+          missingTitle: "Note not found on your relays.",
+          unavailableTitle: "Note unavailable.",
+          loadingTitle: "Loading note",
+          accessibilityNoun: "note"
+        )
+        .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+
+        Button {
+          navigation.push(.event(reference: reference))
+        } label: {
+          Label("Open Thread", systemImage: "bubble.left.and.bubble.right")
+        }
+      }
+    } else if let article = pastedArticleReference {
+      Section("Open") {
+        AddressReferencePreview(reference: article)
+          .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+      }
+    }
+  }
+
+  @ViewBuilder
   private var suggestionsSection: some View {
     let recommendedAccounts = visibleRecommendedAccounts
 
@@ -139,7 +196,7 @@ struct SearchView: View {
         SearchEmptyState(
           systemImage: "safari",
           title: "Explore",
-          message: "Search by npub, profile name, or keyword."
+          message: "Search by profile name or keyword, or paste an npub, nprofile, note or nevent."
         )
       }
       .listRowBackground(Color.clear)
@@ -178,7 +235,7 @@ struct SearchView: View {
       $0.publicKey != pastedPublicKey && !contentSafety.isBlocked($0.publicKey)
     }
 
-    if pastedPublicKey != nil {
+    if hasPastedEntity {
       EmptyView()
     } else if !filteredResults.isEmpty || isSearchingRelays {
       Section("Profiles") {
@@ -202,7 +259,7 @@ struct SearchView: View {
           SearchEmptyState(
             systemImage: "text.cursor",
             title: "Keep Typing",
-            message: "Enter at least two characters or paste a full npub."
+            message: "Enter at least two characters, or paste an npub, nprofile, note or nevent."
           )
         } else if !nostrData.isNetworkEnabled {
           SearchEmptyState(
@@ -266,7 +323,7 @@ struct SearchView: View {
       return
     }
 
-    guard query.count >= 2 else {
+    guard pastedEventReference == nil, pastedArticleReference == nil, query.count >= 2 else {
       profileResults = []
       return
     }
@@ -823,6 +880,8 @@ struct SearchView_Previews: PreviewProvider {
       SearchView()
         .environmentObject(KeyManager())
         .environmentObject(ContentSafetyStore())
+        .environmentObject(AppNavigation())
+        .environmentObject(Coordinator())
         .environmentObject(NostrData.shared.initPreview())
         .modelContainer(NostrData.shared.modelContainer)
     }

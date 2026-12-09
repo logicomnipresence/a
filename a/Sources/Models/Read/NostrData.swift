@@ -606,24 +606,47 @@ class NostrData: ObservableObject {
     return [previewRelayURL]
   }
 
+  @MainActor
+  func refreshFollowingList(for publicKey: String) async -> NIP02FollowListFetchResult {
+    let urls = isNetworkEnabled ? effectiveRelayURLs().compactMap(URL.init(string:)) : []
+    return await NIP02FollowListCoordinator.shared.refresh(
+      publicKey: publicKey, relayURLs: urls, modelContainer: modelContainer
+    )
+  }
+
   /// `rescanFollowers` asks every relay for all followers again, for a person
   /// who explicitly refreshes a profile instead of waiting for the weekly scan.
+  /// - Parameters:
+  ///   - bypassCooldown: Fetches the follow list even inside the cooldown,
+  ///     without the followers refresh `force` also triggers (an account
+  ///     switch, or the relays changing under it).
+  ///   - completion: Called once the follow list is stored, or right away
+  ///     when nothing was fetched (no relays yet, or inside the cooldown).
   func fetchContactList(
     forPublicKey publicKey: String,
     force: Bool = false,
-    rescanFollowers: Bool = false
+    bypassCooldown: Bool = false,
+    rescanFollowers: Bool = false,
+    completion: (@MainActor () -> Void)? = nil
   ) {
-    guard isNetworkEnabled else { return }
+    guard isNetworkEnabled else {
+      completion?()
+      return
+    }
 
     bootstrapConfiguredRelays()
     let relays = nostrRelays.filter { $0.connected || $0.isConnecting }
-    guard !relays.isEmpty else { return }
+    guard !relays.isEmpty else {
+      completion?()
+      return
+    }
 
     let now = Date()
-    if !force,
+    if !force, !bypassCooldown,
       let lastFetchDate = contactListFetchDates[publicKey],
       now.timeIntervalSince(lastFetchDate) < contactListFetchCooldown
     {
+      completion?()
       return
     }
 
@@ -639,6 +662,7 @@ class NostrData: ObservableObject {
       for relay in self.nostrRelays {
         relay.refreshProfileSubscription()
       }
+      completion?()
     }
 
     let followers = startFollowerRefreshIfNeeded(
@@ -831,40 +855,75 @@ class NostrData: ObservableObject {
 
     guard isNetworkEnabled else { return nil }
 
+    if let recent = Self.recentlyFetchedNotes.object(forKey: reference.id as NSString) {
+      return recent.item
+    }
+
     bootstrapConfiguredRelays()
 
     let relays = nostrRelays.filter { $0.connected || $0.isConnecting }
-    guard !relays.isEmpty else { return nil }
+    // The link's relay hints and the author's write relays (NIP-65) are asked
+    // at the same time as this device's relays: one unreachable relay would
+    // otherwise hold the answer until its timeout.
+    let canUseOutbox = reference.publicKey != nil || !reference.relayHints.isEmpty
+    guard !relays.isEmpty || canUseOutbox else { return nil }
 
-    return await withCheckedContinuation { continuation in
-      let lock = NSLock()
-      var completedCount = 0
-      var itemByID: [String: FeedItem] = [:]
+    let discoveryRelayURLs = nostrRelays.compactMap { URL(string: $0.urlString) }
+    let connectedRelayURLs = relays.compactMap { URL(string: $0.urlString) }
+    let modelContainer = modelContainer
 
-      func relayDidComplete(with items: [FeedItem]) {
-        lock.lock()
-        for item in items where item.id == reference.id {
-          itemByID[item.id] = item
-        }
-        completedCount += 1
-        let shouldComplete = completedCount == relays.count
-        let item = itemByID[reference.id]
-        lock.unlock()
+    let item: FeedItem? = await withCheckedContinuation { continuation in
+      let race = FirstResultRace<FeedItem>(continuation: continuation)
 
-        guard shouldComplete else { return }
-
-        DispatchQueue.main.async {
-          continuation.resume(returning: item)
+      if !relays.isEmpty {
+        race.begin()
+        let lock = NSLock()
+        var completedCount = 0
+        var didOffer = false
+        for relay in relays {
+          relay.subscribeTextNoteEvent(eventID: reference.id) { items in
+            lock.lock()
+            completedCount += 1
+            let found = items.first { $0.id == reference.id }
+            let shouldOffer = !didOffer && (found != nil || completedCount == relays.count)
+            if shouldOffer { didOffer = true }
+            lock.unlock()
+            if shouldOffer {
+              race.offer(found)
+            }
+          }
         }
       }
 
-      for relay in relays {
-        relay.subscribeTextNoteEvent(eventID: reference.id) { items in
-          relayDidComplete(with: items)
+      if canUseOutbox {
+        race.begin()
+        Task { @MainActor in
+          let event = await AuthorOutboxLookup.fetchEvent(
+            id: reference.id,
+            authorPublicKey: reference.publicKey,
+            hintRelayURLs: reference.relayHints.compactMap(URL.init(string:)),
+            discoveryRelayURLs: discoveryRelayURLs,
+            excludingRelayURLs: connectedRelayURLs,
+            modelContainer: modelContainer
+          )
+          race.offer(event.flatMap { FeedItem(networkEvent: $0, includeReplies: true) })
         }
       }
     }
+
+    if let item {
+      Self.recentlyFetchedNotes.setObject(FetchedNoteBox(item), forKey: reference.id as NSString)
+    }
+    return item
   }
+
+  /// Notes looked up from relays this session. List rows can be rebuilt while
+  /// they settle, and each rebuild would otherwise fetch the note again.
+  private static let recentlyFetchedNotes: NSCache<NSString, FetchedNoteBox> = {
+    let cache = NSCache<NSString, FetchedNoteBox>()
+    cache.countLimit = 300
+    return cache
+  }()
 
   func fetchMuteListEvents(ownerPublicKey: String) async -> MuteListFetchPage {
     guard isNetworkEnabled else {
@@ -1322,19 +1381,20 @@ class NostrData: ObservableObject {
       var itemsByID: [String: FeedItem] = [:]
       var relayCursors: [FeedCursor] = []
       var allRelaysExhausted = true
+      var didResume = false
+      var didScheduleSettle = false
       let expectedPageCount = relays.count + (usesAuthorOutbox ? 1 : 0)
 
-      func relayDidComplete(with relayPage: FeedPage<FeedItem>) {
+      // Resumes exactly once, with whatever has been merged so far.
+      func finish() {
         lock.lock()
-        for item in relayPage.items where scope.accepts(item) {
-          itemsByID[item.id] = item
+        guard !didResume else {
+          lock.unlock()
+          return
         }
-        if let cursor = relayPage.cursor {
-          relayCursors.append(cursor)
-        }
-        allRelaysExhausted = allRelaysExhausted && relayPage.exhausted
-        completedCount += 1
-        let shouldComplete = completedCount == expectedPageCount
+        didResume = true
+        // Relays that haven't answered yet may still have older posts.
+        let exhausted = allRelaysExhausted && completedCount == expectedPageCount
         let mergedItems = itemsByID.values.sorted {
           if $0.createdAtTimestamp == $1.createdAtTimestamp {
             return $0.id < $1.id
@@ -1342,9 +1402,8 @@ class NostrData: ObservableObject {
 
           return $0.createdAtTimestamp > $1.createdAtTimestamp
         }
+        let cursors = relayCursors
         lock.unlock()
-
-        guard shouldComplete else { return }
 
         let pageItems = Array(mergedItems.prefix(limit))
         let nextCursor: FeedCursor?
@@ -1353,16 +1412,49 @@ class NostrData: ObservableObject {
             FeedCursor(until: max(0, $0.createdAtTimestamp - 1))
           }
         } else {
-          nextCursor = relayCursors.max { $0.until < $1.until }
+          nextCursor = cursors.max { $0.until < $1.until }
         }
         let page = FeedPage(
           items: pageItems,
           cursor: nextCursor,
-          exhausted: allRelaysExhausted
+          exhausted: exhausted
         )
 
         DispatchQueue.main.async {
           continuation.resume(returning: page)
+        }
+      }
+
+      func relayDidComplete(with relayPage: FeedPage<FeedItem>) {
+        lock.lock()
+        guard !didResume else {
+          lock.unlock()
+          return
+        }
+        for item in relayPage.items where scope.accepts(item) {
+          itemsByID[item.id] = item
+        }
+        if let cursor = relayPage.cursor {
+          relayCursors.append(cursor)
+        }
+        allRelaysExhausted = allRelaysExhausted && relayPage.exhausted
+        completedCount += 1
+        let isComplete = completedCount == expectedPageCount
+        let shouldScheduleSettle = !isComplete && !didScheduleSettle && !itemsByID.isEmpty
+        if shouldScheduleSettle {
+          didScheduleSettle = true
+        }
+        lock.unlock()
+
+        if isComplete {
+          finish()
+        } else if shouldScheduleSettle {
+          // A slow or unreachable relay shouldn't hold the page for its full timeout.
+          DispatchQueue.main.asyncAfter(
+            deadline: .now() + Self.feedPageSettleInterval
+          ) {
+            finish()
+          }
         }
       }
 
@@ -1393,6 +1485,10 @@ class NostrData: ObservableObject {
     }
   }
 
+  /// Once one relay has returned posts, how long to wait for slower relays
+  /// before returning what has arrived (instead of the full relay timeout).
+  nonisolated static let feedPageSettleInterval: TimeInterval = 1.5
+
   func fetchLatestFeedPage(
     scope: FeedScope,
     limit: Int
@@ -1419,28 +1515,28 @@ class NostrData: ObservableObject {
       var itemsByID: [String: FeedItem] = [:]
       var relayCursors: [FeedCursor] = []
       var allRelaysExhausted = true
+      var didResume = false
+      var didScheduleSettle = false
       let expectedPageCount = relays.count + (usesAuthorOutbox ? 1 : 0)
 
-      func relayDidComplete(with relayPage: FeedPage<FeedItem>) {
+      // Resumes exactly once, with whatever has been merged so far.
+      func finish() {
         lock.lock()
-        for item in relayPage.items where scope.accepts(item) {
-          itemsByID[item.id] = item
+        guard !didResume else {
+          lock.unlock()
+          return
         }
-        if let cursor = relayPage.cursor {
-          relayCursors.append(cursor)
-        }
-        allRelaysExhausted = allRelaysExhausted && relayPage.exhausted
-        completedCount += 1
-        let shouldComplete = completedCount == expectedPageCount
+        didResume = true
+        // Relays that haven't answered yet may still have more pages.
+        let exhausted = allRelaysExhausted && completedCount == expectedPageCount
         let mergedItems = itemsByID.values.sorted {
           if $0.createdAtTimestamp == $1.createdAtTimestamp {
             return $0.id < $1.id
           }
           return $0.createdAtTimestamp > $1.createdAtTimestamp
         }
+        let cursors = relayCursors
         lock.unlock()
-
-        guard shouldComplete else { return }
 
         let pageItems = Array(mergedItems.prefix(limit))
         let nextCursor: FeedCursor?
@@ -1449,16 +1545,49 @@ class NostrData: ObservableObject {
             FeedCursor(until: max(0, $0.createdAtTimestamp - 1))
           }
         } else {
-          nextCursor = relayCursors.max { $0.until < $1.until }
+          nextCursor = cursors.max { $0.until < $1.until }
         }
         let page = FeedPage(
           items: pageItems,
           cursor: nextCursor,
-          exhausted: allRelaysExhausted
+          exhausted: exhausted
         )
 
         DispatchQueue.main.async {
           continuation.resume(returning: page)
+        }
+      }
+
+      func relayDidComplete(with relayPage: FeedPage<FeedItem>) {
+        lock.lock()
+        guard !didResume else {
+          lock.unlock()
+          return
+        }
+        for item in relayPage.items where scope.accepts(item) {
+          itemsByID[item.id] = item
+        }
+        if let cursor = relayPage.cursor {
+          relayCursors.append(cursor)
+        }
+        allRelaysExhausted = allRelaysExhausted && relayPage.exhausted
+        completedCount += 1
+        let isComplete = completedCount == expectedPageCount
+        let shouldScheduleSettle = !isComplete && !didScheduleSettle && !itemsByID.isEmpty
+        if shouldScheduleSettle {
+          didScheduleSettle = true
+        }
+        lock.unlock()
+
+        if isComplete {
+          finish()
+        } else if shouldScheduleSettle {
+          // A slow or unreachable relay shouldn't hold the page for its full timeout.
+          DispatchQueue.main.asyncAfter(
+            deadline: .now() + Self.feedPageSettleInterval
+          ) {
+            finish()
+          }
         }
       }
 
@@ -1792,6 +1921,8 @@ class NostrData: ObservableObject {
         existingProfile.name = publishedProfile.name
         existingProfile.about = publishedProfile.about
         existingProfile.picture = publishedProfile.picture
+        existingProfile.banner = publishedProfile.banner
+        existingProfile.bannerAlt = publishedProfile.bannerAlt
         existingProfile.lud06 = publishedProfile.lud06
         existingProfile.lud16 = publishedProfile.lud16
         if existingProfile.nip05 != publishedProfile.nip05 {
@@ -1911,4 +2042,9 @@ class NostrData: ObservableObject {
       }
     }
   }
+}
+
+private final class FetchedNoteBox {
+  let item: FeedItem
+  init(_ item: FeedItem) { self.item = item }
 }

@@ -9,6 +9,7 @@ struct NostrProfileMetadata: Codable, Sendable {
   let displayName: String?
   let about: String?
   let picture: String?
+  let banner: String?
   let nip05: String?
   let lud06: String?
   let lud16: String?
@@ -18,6 +19,7 @@ struct NostrProfileMetadata: Codable, Sendable {
     case displayName = "display_name"
     case about
     case picture
+    case banner
     case nip05
     case lud06
     case lud16
@@ -27,6 +29,10 @@ struct NostrProfileMetadata: Codable, Sendable {
     let trimmedDisplayName = displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     if !trimmedDisplayName.isEmpty { return trimmedDisplayName }
     return name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+  }
+
+  var normalizedBanner: String {
+    banner?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
   }
 
   var normalizedNIP05: String {
@@ -55,12 +61,18 @@ class RUserProfile {
   var nip05VerificationURLString: String
   var lud06: String
   var lud16: String
-  
+  // Defaults keep the SwiftData migration lightweight for existing stores.
+  var banner: String = ""
+  /// NIP-92 `alt` text from the kind-0 `imeta` tag describing `banner`, if any.
+  var bannerAlt: String = ""
+
   init(
     publicKey: String,
     name: String = "",
     about: String = "",
     picture: String = "",
+    banner: String = "",
+    bannerAlt: String = "",
     createdAt: Date = Date(),
     nip05: String = "",
     nip05VerificationStatusRaw: String = NIP05VerificationStatus.unchecked.rawValue,
@@ -73,6 +85,8 @@ class RUserProfile {
     self.name = name
     self.about = about
     self.picture = picture
+    self.banner = banner
+    self.bannerAlt = bannerAlt
     self.createdAt = createdAt
     self.nip05 = nip05
     self.nip05VerificationStatusRaw = nip05VerificationStatusRaw
@@ -99,6 +113,19 @@ class RUserProfile {
       return nil
     }
 
+    return url
+  }
+
+  /// Wide image (~1024x768) shown behind the profile header (NIP-01 / NIP-24).
+  var bannerURL: URL? {
+    let trimmedBanner = banner.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let url = URL(string: trimmedBanner),
+      let scheme = url.scheme?.lowercased(),
+      scheme == "https" || scheme == "http",
+      url.host?.isEmpty == false
+    else {
+      return nil
+    }
     return url
   }
 
@@ -151,11 +178,14 @@ extension RUserProfile {
       let decoder = JSONDecoder()
       let eventData = try decoder.decode(
         NostrProfileMetadata.self, from: Data(event.content.utf8))
+      let banner = eventData.normalizedBanner
       return RUserProfile(
         publicKey: event.publicKey,
         name: eventData.preferredName,
         about: eventData.about ?? "",
         picture: eventData.picture ?? "",
+        banner: banner,
+        bannerAlt: ProfileImageMetadata.alt(for: banner, in: event.tags),
         createdAt: Date(timeIntervalSince1970: Double(event.createdAt.timestamp)),
         nip05: eventData.normalizedNIP05,
         lud06: eventData.normalizedLUD06,
@@ -178,6 +208,31 @@ extension RUserProfile {
     picture: "",
     createdAt: Date()
   )
+}
+
+/// Reads NIP-92 `imeta` tags on a kind-0 event, which may describe the
+/// profile's `picture` or `banner` URL.
+enum ProfileImageMetadata {
+  static func alt(for imageURL: String, in tags: [EventTag]) -> String {
+    guard !imageURL.isEmpty else { return "" }
+
+    for tag in tags where tag.id.lowercased() == "imeta" {
+      guard value(named: "url", in: tag.otherInformation) == imageURL else { continue }
+      return value(named: "alt", in: tag.otherInformation) ?? ""
+    }
+    return ""
+  }
+
+  private static func value(named name: String, in values: [String]) -> String? {
+    let prefix = "\(name) "
+    for value in values {
+      let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard trimmed.lowercased().hasPrefix(prefix) else { continue }
+      let result = trimmed.dropFirst(prefix.count).trimmingCharacters(in: .whitespacesAndNewlines)
+      if !result.isEmpty { return String(result.prefix(1_024)) }
+    }
+    return nil
+  }
 }
 
 struct UserProfileSnapshot: Hashable, Sendable {
@@ -513,3 +568,138 @@ actor ProfileCacheMaintenance {
     return profiles.count
   }
 }
+
+/// Keeps the profile metadata (kind 0) of the keys stored on this device
+/// current. Their rows only read the cache, and nothing else asks for a
+/// stored key that isn't active, so this asks each key's own relays, its
+/// published write relays and the active relays at clear moments: launch
+/// and foreground, opening Keys, adding a key, switching to it.
+@MainActor
+final class AuthorProfileRefresher {
+  static let shared = AuthorProfileRefresher()
+
+  static let cooldown: TimeInterval = 15 * 60
+  private static let maximumRelays = 10
+  private static let requestTimeout: TimeInterval = 6
+
+  private var lastRefreshAt: [String: Date] = [:]
+  private var inFlight = Set<String>()
+
+  /// Fetches the newest kind 0 of `publicKeys` from where each author
+  /// publishes it (their saved relays on this device, their NIP-65 write
+  /// relays, `hintRelayURLs`) and from every relay this device is connected
+  /// to, then stores it. Used for stored keys and for authors of embedded
+  /// events, whose profile is often only on their own relays.
+  func refresh(
+    publicKeys: Set<String>,
+    nostrData: NostrData,
+    hintRelayURLs: [URL] = [],
+    force: Bool = false,
+    onUpdate: (@MainActor () -> Void)? = nil
+  ) async {
+    let now = Date()
+    let keys = publicKeys
+      .compactMap(PublicKeyIdentity.publicKeyHex(from:))
+      .filter { !inFlight.contains($0) }
+      .filter { Self.isDue($0, lastRefreshAt: lastRefreshAt, now: now, force: force) }
+    guard !keys.isEmpty, nostrData.isNetworkEnabled else { return }
+
+    inFlight.formUnion(keys)
+    defer { inFlight.subtract(keys) }
+    for key in keys {
+      lastRefreshAt[key] = now
+    }
+
+    let connectedRelayURLs = nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:))
+      + nostrData.nostrRelays.filter { $0.connected || $0.isConnecting }.compactMap { URL(string: $0.urlString) }
+    var knownRelayURLs = hintRelayURLs + connectedRelayURLs
+    for key in keys {
+      knownRelayURLs += nostrData.storedRelays.relayAddresses(forOwner: key).compactMap(URL.init(string:))
+      knownRelayURLs += PublishedRelayListStore.currentWriteURLs(
+        ownerPublicKey: key,
+        modelContainer: nostrData.modelContainer
+      )
+    }
+
+    let filter = EventFilter(authors: keys, eventKinds: [.setMetadata], limit: keys.count * 2)
+    let authors = Set(keys)
+    let asked = Self.relays(from: knownRelayURLs, excluding: [], limit: Self.maximumRelays)
+
+    // Relays already known are asked at once, while the authors' NIP-65 write
+    // relays are looked up; every relay's answer is stored as it arrives,
+    // so one unreachable relay never holds the name back until its timeout.
+    await withTaskGroup(of: [Event].self) { group in
+      for relay in asked {
+        group.addTask {
+          await NostrOneShotQuery.events(matching: filter, from: relay, timeout: Self.requestTimeout).events
+        }
+      }
+      group.addTask { @MainActor in
+        var outboxURLs: [URL] = []
+        for key in keys {
+          outboxURLs += await AuthorOutboxLookup.writeRelayURLs(
+            for: key,
+            discoveryRelayURLs: connectedRelayURLs,
+            modelContainer: nostrData.modelContainer
+          )
+        }
+        let extra = Self.relays(
+          from: outboxURLs,
+          excluding: asked,
+          limit: max(Self.maximumRelays - asked.count, AuthorOutboxLookup.maximumWriteRelays)
+        )
+        return await withTaskGroup(of: [Event].self) { outbox in
+          for relay in extra {
+            outbox.addTask {
+              await NostrOneShotQuery.events(matching: filter, from: relay, timeout: Self.requestTimeout).events
+            }
+          }
+          var events: [Event] = []
+          for await relayEvents in outbox {
+            events += relayEvents
+            let latest = Self.latestMetadata(in: relayEvents, authors: authors)
+            latest.forEach { _ = nostrData.persistPublishedProfileMetadata($0) }
+            if !latest.isEmpty { onUpdate?() }
+          }
+          return events
+        }
+      }
+      for await relayEvents in group {
+        let latest = Self.latestMetadata(in: relayEvents, authors: authors)
+        latest.forEach { _ = nostrData.persistPublishedProfileMetadata($0) }
+        if !latest.isEmpty { onUpdate?() }
+      }
+    }
+  }
+
+  private nonisolated static func relays(from urls: [URL], excluding: [URL], limit: Int) -> [URL] {
+    let excluded = Set(excluding)
+    return Array(
+      PublishedRelayListPolicy.uniqueURLs(
+        urls.compactMap { PublishedRelayListPolicy.normalizedRelayURL($0.absoluteString) }
+      )
+      .filter { !excluded.contains($0) }
+      .prefix(limit)
+    )
+  }
+
+  /// The newest kind 0 per author among `authors`.
+  nonisolated static func latestMetadata(in events: [Event], authors: Set<String>) -> [Event] {
+    var latest: [String: Event] = [:]
+    for event in events where event.kind.integerValue == 0 {
+      let author = event.publicKey.lowercased()
+      guard authors.contains(author) else { continue }
+      if let current = latest[author], current.createdAt.timestamp >= event.createdAt.timestamp {
+        continue
+      }
+      latest[author] = event
+    }
+    return Array(latest.values)
+  }
+
+  nonisolated static func isDue(_ key: String, lastRefreshAt: [String: Date], now: Date, force: Bool) -> Bool {
+    guard !force, let last = lastRefreshAt[key] else { return true }
+    return now.timeIntervalSince(last) >= cooldown
+  }
+}
+

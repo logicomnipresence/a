@@ -188,9 +188,11 @@ final class HomeFeedBackpressureTests: XCTestCase {
     XCTAssertTrue(ProfileFeedFilter.reposts.matches(repost))
     XCTAssertTrue(ProfileFeedFilter.mentions.matches(mention))
 
-    for filter in ProfileFeedFilter.allCases {
+    // The specific tabs split activity; All shows every item.
+    for filter in ProfileFeedFilter.allCases where filter != .all {
       XCTAssertEqual([post, reply, repost, mention].filter(filter.matches).count, 1)
     }
+    XCTAssertEqual([post, reply, repost, mention].filter(ProfileFeedFilter.all.matches).count, 4)
   }
 
   func testEventMentionAndQuoteRemainEligibleForFeed() throws {
@@ -261,6 +263,37 @@ final class HomeFeedBackpressureTests: XCTestCase {
 
     XCTAssertEqual(items.map(\.id), ["root"])
     XCTAssertEqual(try context.fetchCount(FetchDescriptor<RTextNote>()), 2)
+  }
+
+  @MainActor
+  func testIdentityChangeResetsStraightOntoTheNewAccountsCrew() throws {
+    let schema = Schema([RTextNote.self, RRepost.self, RUserProfile.self])
+    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+    let container = try ModelContainer(for: schema, configurations: [configuration])
+    let context = ModelContext(container)
+    let followedByA = String(repeating: "a", count: 64)
+    let followedByB = String(repeating: "b", count: 64)
+    let now = Date()
+    for index in 0..<3 {
+      context.insert(RTextNote(
+        eventId: "a-\(index)", publicKey: followedByA, content: "From A's crew",
+        createdAt: now.addingTimeInterval(TimeInterval(-index))))
+      context.insert(RTextNote(
+        eventId: "b-\(index)", publicKey: followedByB, content: "From B's crew",
+        createdAt: now.addingTimeInterval(TimeInterval(-index) - 0.5)))
+    }
+    try context.save()
+
+    let controller = HomeFeedController()
+    controller.configure(modelContainer: container, nostrData: NostrData.shared)
+    XCTAssertTrue(controller.setScope(.crew(pubkeys: [followedByA])))
+    XCTAssertEqual(Set(controller.visibleItems.map(\.pubkey)), [followedByA])
+
+    controller.resetForIdentityChange(scope: .crew(pubkeys: [followedByB]))
+    XCTAssertEqual(Set(controller.visibleItems.map(\.pubkey)), [followedByB])
+    XCTAssertEqual(controller.visibleItems.count, 3)
+    // Already on the new scope: applying it again changes nothing.
+    XCTAssertFalse(controller.setScope(.crew(pubkeys: [followedByB])))
   }
 
   @MainActor
@@ -1139,6 +1172,37 @@ final class HomeFeedBackpressureTests: XCTestCase {
         candidate.createdAtTimestamp == tail.createdAtTimestamp
           && candidate.id > tail.id
       )
+  }
+
+  func testNewPostsRevealInStepsOfTenFromTheOldest() {
+    // 50 new posts, newest first (createdAt 50…1), above the current top.
+    var newer = (1...50).reversed().map { item("new-\($0)", at: Int64($0)) }
+    var taps = 0
+    var shown: [String] = []
+    while !newer.isEmpty {
+      let step = HomeFeedController.newPostsStep(newer)
+      XCTAssertEqual(step.batch.count, 10)
+      // Each batch sits right above what's shown: its oldest is the next one.
+      XCTAssertEqual(step.batch.last?.id, "new-\(taps * 10 + 1)")
+      shown = step.batch.map(\.id) + shown
+      newer = step.remaining
+      taps += 1
+    }
+    XCTAssertEqual(taps, 5)
+    XCTAssertEqual(shown.first, "new-50")
+    XCTAssertEqual(HomeFeedController.newPostsStep(Array(newer)).batch.count, 0)
+  }
+
+  func testNewPostsCounterCountsOnlyPostsATapCanShow() {
+    // Admission may have counted events that were then dropped; the pill
+    // follows the posts actually collected for display.
+    XCTAssertEqual(HomeFeedController.newPostsCount(collected: 0, liveState: .collecting, maximum: 100), 0)
+    XCTAssertEqual(HomeFeedController.newPostsCount(collected: 3, liveState: .collecting, maximum: 100), 3)
+    // Saturated: live events stop being saved, so show the cap; a tap reloads.
+    XCTAssertEqual(
+      HomeFeedController.newPostsCount(collected: 2, liveState: .saturated(displayCount: 100), maximum: 100),
+      100
+    )
   }
 }
 

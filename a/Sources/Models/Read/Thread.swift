@@ -303,11 +303,25 @@ struct ThreadItem: Identifiable, Hashable, Sendable {
 }
 
 struct ThreadRelayQuery: Hashable, Sendable {
-  let eventKind: Int
+  let eventKinds: [Int]
   let indexedTag: String
   let indexedValue: String
   let until: Int64?
   let limit: Int
+
+  /// The query as one NIP-01 filter object, for relays outside the pool.
+  var filterJSON: String? {
+    var filter: [String: Any] = [
+      "kinds": eventKinds,
+      "#\(indexedTag)": [indexedValue],
+      "limit": limit,
+    ]
+    if let until { filter["until"] = until }
+    guard let data = try? JSONSerialization.data(withJSONObject: filter, options: [.sortedKeys]) else {
+      return nil
+    }
+    return String(data: data, encoding: .utf8)
+  }
 }
 
 enum ThreadProtocolValidationError: LocalizedError {
@@ -358,7 +372,7 @@ enum ThreadProtocolStrategies {
     switch event.kind.integerValue {
     case 1:
       return nip10.parse(event: event)
-    case 1111:
+    case 1111, VoiceMessageKind.reply:
       return nip22.parse(event: event)
     default:
       return rootItem(event: event)
@@ -466,8 +480,10 @@ struct NIP10ThreadStrategy: ThreadProtocolStrategy {
       throw ThreadProtocolValidationError.malformedNIP10
     }
 
+    // Notes are answered both by kind 1 replies (NIP-10) and by kind 1111
+    // comments (NIP-22) that some clients use; both tag the note with `e`.
     return ThreadRelayQuery(
-      eventKind: 1,
+      eventKinds: [1, 1111],
       indexedTag: "e",
       indexedValue: id,
       until: cursor?.until,
@@ -475,9 +491,11 @@ struct NIP10ThreadStrategy: ThreadProtocolStrategy {
     )
   }
 
+  /// A NIP-10 reply or a NIP-22 comment whose parent is the note. Comments
+  /// name the thread's root with `E`, which may differ from the NIP-10 root,
+  /// so only the parent is compared.
   func isDirectChild(_ item: ThreadItem, of target: ThreadTarget) -> Bool {
-    item.commentProtocol == .nip10
-      && item.parent?.canonicalKey == target.focused.canonicalKey
+    item.parent?.canonicalKey == target.focused.canonicalKey
   }
 
   func makeReplyDraft(
@@ -531,11 +549,14 @@ struct NIP22ThreadStrategy: ThreadProtocolStrategy {
   let publishedEventKind = 1111
 
   func parse(event: Event) -> ThreadItem? {
-    guard event.kind.integerValue == 1111 else { return nil }
+    // NIP-A0 voice replies use NIP-22 comment tags.
+    guard event.kind.integerValue == 1111 || event.kind.integerValue == VoiceMessageKind.reply
+    else { return nil }
 
     let tags = event.tags.map(NostrTag.init(eventTag:))
-    guard let rootKind = tags.first(where: { $0.id == "K" })?.values.first,
-      let parentKind = tags.first(where: { $0.id == "k" })?.values.first,
+    let kinds = Self.scopeKinds(in: tags)
+    guard let rootKind = kinds.root,
+      let parentKind = kinds.parent,
       let root = rootReference(in: tags, kind: rootKind),
       let parent = parentReference(in: tags, kind: parentKind)
     else {
@@ -576,7 +597,7 @@ struct NIP22ThreadStrategy: ThreadProtocolStrategy {
     }
 
     return ThreadRelayQuery(
-      eventKind: 1111,
+      eventKinds: [1111],
       indexedTag: target.focused.parentQueryTag,
       indexedValue: target.focused.parentQueryValue,
       until: cursor?.until,
@@ -606,6 +627,37 @@ struct NIP22ThreadStrategy: ThreadProtocolStrategy {
       participantPublicKeys: target.participantPublicKeys,
       parseProfileMentions: parseProfileMentions
     )
+  }
+
+  /// The root (`K`) and parent (`k`) kinds. Some clients omit one or both,
+  /// so a missing kind is inferred rather than dropping the comment:
+  /// an address coordinate names its own kind; a root that is also the
+  /// parent shares the one tag given; otherwise the root is taken to be a
+  /// note (kind 1) and a distinct parent a comment (kind 1111).
+  static func scopeKinds(in tags: [NostrTag]) -> (root: String?, parent: String?) {
+    func value(_ name: String) -> String? {
+      tags.first { $0.id == name }?.values.first.flatMap { $0.isEmpty ? nil : $0 }
+    }
+    func coordinateKind(_ name: String) -> String? {
+      value(name)?.split(separator: ":", maxSplits: 1).first.map(String.init)
+        .flatMap { Int($0) == nil ? nil : $0 }
+    }
+    let explicitRoot = value("K") ?? coordinateKind("A")
+    let explicitParent = value("k") ?? coordinateKind("a")
+    let rootKey = value("A") ?? value("E") ?? value("I")
+    let parentKey = value("a") ?? value("e") ?? value("i")
+    let parentIsRoot = rootKey != nil && rootKey == parentKey
+
+    // External (`I`) scopes have no Nostr kind to fall back on.
+    let rootIsEvent = value("A") != nil || value("E") != nil
+    let parentIsEvent = value("a") != nil || value("e") != nil
+    let root = explicitRoot
+      ?? (parentIsRoot ? explicitParent : nil)
+      ?? (rootIsEvent ? "1" : nil)
+    let parent = explicitParent
+      ?? (parentIsRoot ? root : nil)
+      ?? (parentIsEvent ? "1111" : nil)
+    return (root, parent)
   }
 
   private func rootReference(in tags: [NostrTag], kind: String) -> ThreadReference? {
@@ -802,6 +854,111 @@ protocol ThreadRepositoryProtocol: AnyObject {
     limit: Int,
     completion: @escaping (Result<ThreadPage<ThreadItem>, Error>) -> Void
   ) -> ThreadRequest
+
+  /// Every stored event of the conversation under `root`.
+  func cachedThreadEvents(root: ThreadReference) -> [ThreadItem]
+
+  /// Every event of the conversation under `root` the relays return, at
+  /// any depth, for showing replies as a tree.
+  @discardableResult
+  func fetchThreadEvents(
+    root: ThreadReference,
+    completion: @escaping ([ThreadItem]) -> Void
+  ) -> ThreadRequest
+}
+
+extension ThreadRepositoryProtocol {
+  func cachedThreadEvents(root: ThreadReference) -> [ThreadItem] { [] }
+
+  @discardableResult
+  func fetchThreadEvents(
+    root: ThreadReference,
+    completion: @escaping ([ThreadItem]) -> Void
+  ) -> ThreadRequest {
+    completion([])
+    return ThreadRequest()
+  }
+}
+
+/// Replies under one note as a tree: the loaded direct replies in order,
+/// each followed depth-first by its own replies, oldest first.
+enum ThreadReplyTree {
+  struct Node: Equatable {
+    let item: ThreadItem
+    let depth: Int
+    /// For each ancestor below the top level (depth 1 up to this node's
+    /// parent), whether a later sibling of it follows, so its branch line
+    /// passes by this row.
+    let ancestorsContinue: [Bool]
+    /// No later sibling follows; this row's branch line ends at it.
+    let isLastSibling: Bool
+    let hasReplies: Bool
+  }
+
+  static func flatten(
+    topLevel: [ThreadItem],
+    events: [ThreadItem],
+    include: (ThreadItem) -> Bool
+  ) -> [Node] {
+    var childrenByParent: [String: [ThreadItem]] = [:]
+    for event in events.uniqued(by: \.id) {
+      guard let parentKey = event.parent?.canonicalKey else { continue }
+      childrenByParent[parentKey, default: []].append(event)
+    }
+    for key in childrenByParent.keys {
+      childrenByParent[key]?.sort {
+        $0.createdAt == $1.createdAt ? $0.id < $1.id : $0.createdAt < $1.createdAt
+      }
+    }
+
+    var nodes: [Node] = []
+    // Guards against reference cycles and replies listed twice.
+    var placed = Set<String>()
+    // A hidden or blocked reply hides the conversation under it too.
+    func children(of item: ThreadItem) -> [ThreadItem] {
+      (childrenByParent[item.reference.canonicalKey] ?? [])
+        .filter { include($0) && !placed.contains($0.id) && $0.id != item.id }
+    }
+    func visit(_ item: ThreadItem, depth: Int, isLast: Bool, ancestorsContinue: [Bool]) {
+      guard placed.insert(item.id).inserted else { return }
+      let replies = children(of: item)
+      nodes.append(Node(
+        item: item,
+        depth: depth,
+        ancestorsContinue: ancestorsContinue,
+        isLastSibling: isLast,
+        hasReplies: !replies.isEmpty
+      ))
+      let childContinuations = depth == 0 ? [] : ancestorsContinue + [!isLast]
+      for (index, child) in replies.enumerated() {
+        visit(child, depth: depth + 1, isLast: index == replies.count - 1, ancestorsContinue: childContinuations)
+      }
+    }
+    let roots = topLevel.filter(include)
+    for (index, item) in roots.enumerated() {
+      visit(item, depth: 0, isLast: index == roots.count - 1, ancestorsContinue: [])
+    }
+    return nodes
+  }
+
+  /// Every event of a conversation names its root: NIP-10 replies with `e`
+  /// (kind 1 roots only), NIP-22 comments with `E`, `A` or `I`.
+  static func queries(for root: ThreadReference, limit: Int) -> [ThreadRelayQuery] {
+    let commentKinds = [1111, VoiceMessageKind.reply]
+    switch root {
+    case .event(let id, let kind, _, _):
+      var queries: [ThreadRelayQuery] = []
+      if kind == 1 {
+        queries.append(ThreadRelayQuery(eventKinds: [1], indexedTag: "e", indexedValue: id, until: nil, limit: limit))
+      }
+      queries.append(ThreadRelayQuery(eventKinds: commentKinds, indexedTag: "E", indexedValue: id, until: nil, limit: limit))
+      return queries
+    case .address(let coordinate, _, _, _, _):
+      return [ThreadRelayQuery(eventKinds: commentKinds, indexedTag: "A", indexedValue: coordinate, until: nil, limit: limit)]
+    case .external(let identifier, _, _):
+      return [ThreadRelayQuery(eventKinds: commentKinds, indexedTag: "I", indexedValue: identifier, until: nil, limit: limit)]
+    }
+  }
 }
 
 struct ThreadProcessedRelayPage {
@@ -886,12 +1043,15 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
       return ThreadRequest()
     }
 
-    let kind = target.focused.nostrKind
+    // No kind filter: the id already names one event, and links without a
+    // kind (note1, nevent without one) default to kind 1, which would hide
+    // voice messages and other kinds from the lookup.
     return aggregateRelayEvents(
+      isFound: { $0.id == eventID },
       subscribe: { relay, relayCompletion in
         relay.subscribeThreadEvent(
           eventID: eventID,
-          eventKind: kind,
+          eventKind: nil,
           completion: relayCompletion
         )
       }
@@ -1001,6 +1161,142 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
     return request
   }
 
+  func cachedThreadEvents(root: ThreadReference) -> [ThreadItem] {
+    let context = ModelContext(nostrData.modelContainer)
+    let rootKey = root.canonicalKey
+    var descriptor = FetchDescriptor<RThreadEvent>(
+      predicate: #Predicate { $0.rootKey == rootKey }
+    )
+    descriptor.fetchLimit = Self.threadEventLimit
+    return ((try? context.fetch(descriptor)) ?? []).compactMap { $0.threadItem() }
+  }
+
+  /// One page per query. Larger conversations show their newest replies;
+  /// older branches still open from their direct reply.
+  private static let threadEventLimit = 500
+
+  /// Calls `completion` twice: once this device's relays answer, and again
+  /// with what the root author's relays and the link's relay hints add.
+  /// Replies are sent to the root author's read relays (NIP-65), which this
+  /// device's relays often don't include.
+  @discardableResult
+  func fetchThreadEvents(
+    root: ThreadReference,
+    completion: @escaping ([ThreadItem]) -> Void
+  ) -> ThreadRequest {
+    let queries = ThreadReplyTree.queries(for: root, limit: Self.threadEventLimit)
+    let request = ThreadRequest()
+    let lock = NSLock()
+    var cancelled = false
+    var pending = queries.count
+    var collected: [Event] = []
+    var activeRequests: [ThreadRequest] = []
+
+    let deliver: () -> Void = { [weak self] in
+      lock.lock()
+      let all = collected
+      let isCancelled = cancelled
+      lock.unlock()
+      guard !isCancelled, let self else { return }
+      let items = all.uniqued(by: \.id).compactMap(ThreadItem.init(event:))
+        .filter { $0.root.canonicalKey == root.canonicalKey }
+      self.persist(items)
+      completion(items)
+    }
+
+    for query in queries {
+      let relayRequest = aggregateRelayEvents(
+        subscribe: { relay, relayCompletion in
+          relay.subscribeThreadPage(query: query, completion: relayCompletion)
+        }
+      ) { events, _ in
+        lock.lock()
+        collected += events
+        pending -= 1
+        let isDone = pending == 0
+        lock.unlock()
+        if isDone { deliver() }
+      }
+      lock.lock()
+      activeRequests.append(relayRequest)
+      lock.unlock()
+    }
+
+    let outbox = Task { @MainActor [weak self] in
+      guard let self else { return }
+      let events = await self.outboxThreadEvents(queries: queries, root: root)
+      guard !Task.isCancelled, !events.isEmpty else { return }
+      lock.lock()
+      collected += events
+      lock.unlock()
+      deliver()
+    }
+
+    request.replaceCancellation {
+      lock.lock()
+      cancelled = true
+      let requests = activeRequests
+      lock.unlock()
+      requests.forEach { $0.cancel() }
+      outbox.cancel()
+    }
+    return request
+  }
+
+  private static let maximumOutboxRelays = 6
+  private static let outboxTimeout: TimeInterval = 6
+
+  /// `queries` sent to the root author's NIP-65 relays and the root's relay
+  /// hints that this device isn't connected to.
+  @MainActor
+  private func outboxThreadEvents(queries: [ThreadRelayQuery], root: ThreadReference) async -> [Event] {
+    let connected = nostrData.nostrRelays
+      .filter { $0.connected || $0.isConnecting }
+      .compactMap { PublishedRelayListPolicy.normalizedRelayURL($0.urlString) }
+    var candidates = root.relayHints.compactMap { PublishedRelayListPolicy.normalizedRelayURL($0) }
+    if let author = root.publicKey {
+      // Loads the author's relay list (kind 10002) when it isn't stored yet.
+      let discovery = nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:)) + connected
+      let writeURLs = await AuthorOutboxLookup.writeRelayURLs(
+        for: author,
+        discoveryRelayURLs: discovery,
+        modelContainer: nostrData.modelContainer
+      )
+      candidates += PublishedRelayListStore.currentReadURLs(
+        ownerPublicKey: author,
+        modelContainer: nostrData.modelContainer
+      )
+      candidates += writeURLs
+    }
+    let excluded = Set(connected)
+    let relays = Array(
+      PublishedRelayListPolicy.uniqueURLs(candidates)
+        .filter { !excluded.contains($0) }
+        .prefix(Self.maximumOutboxRelays)
+    )
+    let filters = queries.compactMap(\.filterJSON)
+    guard !relays.isEmpty, !filters.isEmpty else { return [] }
+
+    return await withTaskGroup(of: [Event].self) { group in
+      for relay in relays {
+        for filter in filters {
+          group.addTask {
+            await NostrOneShotQuery.events(
+              matchingFilterJSON: filter,
+              from: relay,
+              timeout: Self.outboxTimeout
+            ).events
+          }
+        }
+      }
+      var events: [Event] = []
+      for await relayEvents in group {
+        events += relayEvents
+      }
+      return events
+    }
+  }
+
   private func cachedThreadEvent(eventID: String) -> ThreadItem? {
     let context = ModelContext(nostrData.modelContainer)
     var descriptor = FetchDescriptor<RThreadEvent>(
@@ -1084,7 +1380,11 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
     nostrData.nostrRelays.forEach { $0.subscribeProfiles() }
   }
 
+  /// - Parameter isFound: For lookups of one known event: once any relay
+  ///   returns a matching event, complete at once and close the other
+  ///   subscriptions instead of waiting for the slowest relay.
   private func aggregateRelayEvents(
+    isFound: ((Event) -> Bool)? = nil,
     subscribe: @escaping (NostrRelay, @escaping ([Event]) -> Void) -> String,
     completion: @escaping ([Event], [Int]) -> Void
   ) -> ThreadRequest {
@@ -1111,13 +1411,22 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
         state.events.append(contentsOf: events)
         state.relayCounts.append(events.count)
         state.completedCount += 1
-        let isComplete = state.completedCount == state.expectedCount
+        let isFoundEarly = isFound.map { events.contains(where: $0) } ?? false
+        let isComplete = isFoundEarly || state.completedCount == state.expectedCount
         let mergedEvents = state.events
         let relayCounts = state.relayCounts
+        var pendingRequests: [(NostrRelay, String)] = []
+        if isFoundEarly {
+          state.cancelled = true
+          pendingRequests = state.requests
+        }
         state.lock.unlock()
 
         if isComplete {
           completion(mergedEvents, relayCounts)
+        }
+        for request in pendingRequests {
+          request.0.cancelThreadRequest(subscriptionID: request.1)
         }
       }
       state.requests.append((relay, subscriptionID))
@@ -1197,8 +1506,18 @@ final class ThreadController: ObservableObject {
   @Published private(set) var isLoadingOlderReplies = false
   @Published private(set) var hasReachedReplyEnd = false
   @Published private(set) var errorMessage: String?
+  /// The conversation above the focused note, oldest first (root … parent).
+  @Published private(set) var ancestors: [ThreadItem] = []
+  @Published private(set) var isLoadingAncestors = false
+  /// Every known event of the conversation, for nesting replies under the
+  /// direct replies they answer.
+  @Published private(set) var threadEvents: [ThreadItem] = []
+  /// The whole-conversation lookup hasn't answered yet.
+  @Published private(set) var isLoadingThreadEvents = false
 
   let pageSize = 10
+  /// Deeper chains stop here; the top row then offers the earlier notes.
+  static let maximumAncestors = 8
   private var cursor: ThreadCursor?
   private var visibleIDs = Set<String>()
   private var olderReplyBuffer: [ThreadItem] = []
@@ -1207,11 +1526,23 @@ final class ThreadController: ObservableObject {
   private var isFetchingInitialReplies = false
   private var focusedRequest: ThreadRequest?
   private var replyRequest: ThreadRequest?
+  private var ancestorRequest: ThreadRequest?
+  private var ancestorChainID: String?
+  private var threadEventsRequest: ThreadRequest?
+  private var threadEventsRootKey: String?
   private var repository: ThreadRepositoryProtocol?
   private var didStart = false
 
   init(target: ThreadTarget) {
     self.target = target
+  }
+
+  /// The note above the topmost loaded row, when the chain was cut short
+  /// (depth limit, or a note no relay returned).
+  var earlierAncestorReference: ThreadReference? {
+    guard let top = ancestors.first ?? focusedItem else { return nil }
+    guard let parent = top.parent, parent.eventID != nil, !isLoadingAncestors else { return nil }
+    return parent
   }
 
   var canLoadOlderReplies: Bool {
@@ -1228,6 +1559,7 @@ final class ThreadController: ObservableObject {
       if directReplies.isEmpty {
         loadInitialReplies(force: true)
       }
+      loadThreadEventsIfNeeded()
       return
     }
 
@@ -1236,11 +1568,58 @@ final class ThreadController: ObservableObject {
     focusedItem = repository.cachedFocusedItem(for: target)
     if let focusedItem {
       _ = refineTarget(using: focusedItem)
+      loadAncestorsIfNeeded(for: focusedItem)
     }
 
     appendInitial(repository.cachedReplies(for: target, limit: pageSize))
     loadFocusedItemIfNeeded()
     loadInitialReplies()
+    loadThreadEventsIfNeeded()
+  }
+
+  /// Direct replies, each followed by the replies under it at any depth.
+  func replyTree(include: (ThreadItem) -> Bool) -> [ThreadReplyTree.Node] {
+    ThreadReplyTree.flatten(topLevel: directReplies, events: threadEvents, include: include)
+  }
+
+  /// Loads the whole conversation once per root; the root can change when
+  /// the focused note arrives and names its thread.
+  private func loadThreadEventsIfNeeded() {
+    guard let repository else { return }
+    let root = target.root
+    guard threadEventsRootKey != root.canonicalKey else { return }
+    threadEventsRootKey = root.canonicalKey
+    threadEventsRequest?.cancel()
+    threadEvents = repository.cachedThreadEvents(root: root)
+    mergeDirectChildren(from: threadEvents)
+    isLoadingThreadEvents = true
+    var deliveries = 0
+    threadEventsRequest = repository.fetchThreadEvents(root: root) { [weak self] items in
+      DispatchQueue.main.async {
+        guard let self, self.threadEventsRootKey == root.canonicalKey else { return }
+        deliveries += 1
+        // The first answer (this device's relays) ends the loading state; the
+        // author's relays may add more replies afterwards.
+        self.isLoadingThreadEvents = false
+        if deliveries >= 2 { self.threadEventsRequest = nil }
+        self.threadEvents = (items + self.threadEvents).uniqued(by: \.id)
+        self.mergeDirectChildren(from: self.threadEvents)
+      }
+    }
+  }
+
+  /// Direct replies found by the whole-conversation lookup, which also asks
+  /// the root author's relays, join the reply list: the reply page only asks
+  /// this device's relays.
+  private func mergeDirectChildren(from items: [ThreadItem]) {
+    let strategy = ThreadProtocolStrategies.strategy(for: target)
+    let children = items
+      .filter { !visibleIDs.contains($0.id) && strategy.isDirectChild($0, of: target) }
+      .uniqued(by: \.id)
+    guard !children.isEmpty else { return }
+    visibleIDs.formUnion(children.map(\.id))
+    directReplies = (directReplies + children).sorted(by: Self.newestReplyFirst)
+    updateReplyEndState()
   }
 
   func loadOlderReplies() {
@@ -1303,12 +1682,106 @@ final class ThreadController: ObservableObject {
   func cancel() {
     focusedRequest?.cancel()
     replyRequest?.cancel()
+    ancestorRequest?.cancel()
+    if threadEventsRequest != nil {
+      // Fetch again on the next appearance.
+      threadEventsRequest?.cancel()
+      threadEventsRequest = nil
+      threadEventsRootKey = nil
+      isLoadingThreadEvents = false
+    }
     focusedRequest = nil
     replyRequest = nil
+    ancestorRequest = nil
+    if isLoadingAncestors {
+      // Restart the walk on the next appearance.
+      isLoadingAncestors = false
+      ancestorChainID = nil
+    }
     isLoadingFocusedItem = false
     isLoadingInitialReplies = false
     isLoadingOlderReplies = false
     isFetchingInitialReplies = false
+  }
+
+  /// Walks parent links up from the focused note. Cached notes resolve at
+  /// once; the rest come from relays one hop at a time. The chain is
+  /// published once, so the header grows in a single step instead of jumping
+  /// with every hop.
+  private func loadAncestorsIfNeeded(for item: ThreadItem) {
+    guard ancestorChainID != item.id, let repository else { return }
+    ancestorChainID = item.id
+    ancestorRequest?.cancel()
+    ancestorRequest = nil
+
+    var chain: [ThreadItem] = []
+    var seen: Set<String> = [item.id]
+    var next = item.parent
+    while let parent = next,
+      chain.count < Self.maximumAncestors,
+      let parentID = parent.eventID,
+      !seen.contains(parentID),
+      let cached = repository.cachedFocusedItem(for: ThreadTarget(focused: parent, root: item.root))
+    {
+      seen.insert(cached.id)
+      chain.insert(cached, at: 0)
+      next = cached.parent
+    }
+
+    guard let parent = next,
+      chain.count < Self.maximumAncestors,
+      let parentID = parent.eventID,
+      !seen.contains(parentID)
+    else {
+      ancestors = chain
+      isLoadingAncestors = false
+      return
+    }
+
+    ancestors = chain
+    isLoadingAncestors = true
+    fetchAncestor(parent, root: item.root, chain: chain, seen: seen, chainID: item.id)
+  }
+
+  private func fetchAncestor(
+    _ reference: ThreadReference,
+    root: ThreadReference,
+    chain: [ThreadItem],
+    seen: Set<String>,
+    chainID: String
+  ) {
+    guard let repository else { return }
+    ancestorRequest = repository.fetchFocusedItem(
+      for: ThreadTarget(focused: reference, root: root)
+    ) { [weak self] result in
+      DispatchQueue.main.async {
+        guard let self, self.ancestorChainID == chainID else { return }
+        guard case .success(let fetched?) = result, !seen.contains(fetched.id) else {
+          self.finishAncestors(chain)
+          return
+        }
+
+        var chain = chain
+        var seen = seen
+        chain.insert(fetched, at: 0)
+        seen.insert(fetched.id)
+        guard let parent = fetched.parent,
+          chain.count < Self.maximumAncestors,
+          let parentID = parent.eventID,
+          !seen.contains(parentID)
+        else {
+          self.finishAncestors(chain)
+          return
+        }
+        self.fetchAncestor(parent, root: root, chain: chain, seen: seen, chainID: chainID)
+      }
+    }
+  }
+
+  private func finishAncestors(_ chain: [ThreadItem]) {
+    ancestorRequest = nil
+    ancestors = chain
+    isLoadingAncestors = false
   }
 
   private func loadFocusedItemIfNeeded(force: Bool = false) {
@@ -1327,6 +1800,7 @@ final class ThreadController: ObservableObject {
         case .success(let item):
           if let item {
             self.focusedItem = item
+            self.loadAncestorsIfNeeded(for: item)
             if self.refineTarget(using: item) {
               self.replyRequest?.cancel()
               self.replyRequest = nil
@@ -1335,6 +1809,7 @@ final class ThreadController: ObservableObject {
                 self.appendInitial(repository.cachedReplies(for: self.target, limit: self.pageSize))
               }
               self.loadInitialReplies(force: true)
+              self.loadThreadEventsIfNeeded()
             }
           }
         case .failure(let error):
@@ -1405,6 +1880,7 @@ final class ThreadController: ObservableObject {
 
     visibleIDs.formUnion(additions.map(\.id))
     directReplies.append(contentsOf: additions)
+    mergeDirectChildren(from: threadEvents)
   }
 
   private func prepareOlderReplies(_ items: [ThreadItem]) {

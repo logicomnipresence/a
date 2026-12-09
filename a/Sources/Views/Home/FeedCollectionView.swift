@@ -26,6 +26,11 @@ struct FeedCollectionView<
   let footer: Footer
   /// Each new value scrolls the feed back to its first row.
   let scrollToTopRequest: Int
+  /// Each new token places `rowID` that far below the top of the viewport.
+  let anchorRequest: FeedRowAnchorRequest?
+  /// Kept at the top of the viewport while content above it (the header)
+  /// loads, until the user scrolls; the list adds room below it if needed.
+  let pinnedRowID: String?
   let rowSpacing: CGFloat
   let contentInsets: NSDirectionalEdgeInsets
   let headerContent: ((Header) -> HeaderContent)?
@@ -42,6 +47,8 @@ struct FeedCollectionView<
     rows: [Row],
     footer: Footer,
     scrollToTopRequest: Int = 0,
+    anchorRequest: FeedRowAnchorRequest? = nil,
+    pinnedRowID: String? = nil,
     rowSpacing: CGFloat,
     contentInsets: NSDirectionalEdgeInsets,
     @ViewBuilder headerContent: @escaping (Header) -> HeaderContent,
@@ -56,6 +63,8 @@ struct FeedCollectionView<
     self.rows = rows
     self.footer = footer
     self.scrollToTopRequest = scrollToTopRequest
+    self.anchorRequest = anchorRequest
+    self.pinnedRowID = pinnedRowID
     self.rowSpacing = rowSpacing
     self.contentInsets = contentInsets
     self.headerContent = headerContent
@@ -94,7 +103,9 @@ struct FeedCollectionView<
       header: header,
       rows: rows,
       footer: footer,
-      scrollToTopRequest: scrollToTopRequest
+      scrollToTopRequest: scrollToTopRequest,
+      anchorRequest: anchorRequest,
+      pinnedRowID: pinnedRowID
     )
   }
 
@@ -118,12 +129,21 @@ struct FeedCollectionView<
     private var footer: Footer?
     private var hasApplied = false
     private var scrollToTopRequest: Int?
+    private var anchorRequestToken: Int?
+    /// Where an animated anchor request is headed; checked again when the
+    /// animation ends, since rows it passes may size themselves.
+    private var animatingAnchor: Anchor?
     private var isScrollingToTop = false
     private var reportedScrollOffset: CGFloat?
     private var nearEndReportedRowCount: Int?
     private var reportedPull: (distance: CGFloat, isTracking: Bool)?
     private var isApplyingUpdate = false
     private var hasDeferredReport = false
+    private var pinnedRowID: String?
+    /// The user scrolled; the pinned row stays wherever they leave it.
+    private var isPinReleased = false
+    /// Room added below the content so the pinned row can reach the top.
+    private var pinBottomInset: CGFloat = 0
 
     init(parent: FeedCollectionView) {
       self.parent = parent
@@ -192,10 +212,21 @@ struct FeedCollectionView<
       }
     }
 
-    func apply(header: Header?, rows: [Row], footer: Footer, scrollToTopRequest: Int) {
+    func apply(
+      header: Header?,
+      rows: [Row],
+      footer: Footer,
+      scrollToTopRequest: Int,
+      anchorRequest: FeedRowAnchorRequest? = nil,
+      pinnedRowID: String? = nil
+    ) {
       guard collectionView != nil, let dataSource else { return }
       isApplyingUpdate = true
       defer { isApplyingUpdate = false }
+      if pinnedRowID != self.pinnedRowID {
+        self.pinnedRowID = pinnedRowID
+        isPinReleased = false
+      }
 
       let newIDs = rows.map(\.id)
       let newRowsByID = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
@@ -210,8 +241,10 @@ struct FeedCollectionView<
 
       if structureChanged || !reconfiguredIDs.isEmpty || headerChanged || footerChanged {
         // Rows inserted above the reading position (a refresh while scrolled
-        // down) leave the rows being read where they are.
-        let anchor = structureChanged && !isAtTop ? visibleAnchor() : nil
+        // down) leave the rows being read where they are. An animated anchor
+        // request keeps them in place even at the top, then scrolls.
+        let hasNewAnimatedAnchor = anchorRequest.map { $0.animated && $0.token != anchorRequestToken } ?? false
+        let anchor = structureChanged && (!isAtTop || hasNewAnimatedAnchor) ? visibleAnchor() : nil
         hasApplied = true
         self.header = header
         rowsByID = newRowsByID
@@ -241,6 +274,7 @@ struct FeedCollectionView<
         if let anchor {
           restore(anchor)
         }
+        keepPinnedRowAtTop()
       }
 
       if let previousRequest = self.scrollToTopRequest, previousRequest != scrollToTopRequest {
@@ -249,10 +283,55 @@ struct FeedCollectionView<
       }
       self.scrollToTopRequest = scrollToTopRequest
 
+      if let anchorRequest, anchorRequest.token != anchorRequestToken {
+        anchorRequestToken = anchorRequest.token
+        isScrollingToTop = false
+        let anchor = Anchor(item: .row(anchorRequest.rowID), offsetFromViewportTop: anchorRequest.offsetFromTop)
+        if anchorRequest.animated, let collectionView, let targetY = targetOffset(for: anchor) {
+          animatingAnchor = anchor
+          collectionView.setContentOffset(
+            CGPoint(x: collectionView.contentOffset.x, y: targetY),
+            animated: true
+          )
+        } else {
+          settle(anchor)
+        }
+      }
+
       reportScrollState()
     }
 
     // MARK: Anchoring
+
+    /// Holds the pinned row at the top of the viewport as rows above it come
+    /// and go, adding just enough room below for short content to get there.
+    /// Once the user scrolls, the room only shrinks, never moving the content.
+    private func keepPinnedRowAtTop() {
+      guard let collectionView, let dataSource else { return }
+      guard let pinnedRowID,
+        let indexPath = dataSource.indexPath(for: .row(pinnedRowID))
+      else {
+        setPinBottomInset(0)
+        return
+      }
+      collectionView.layoutIfNeeded()
+      guard let attributes = collectionView.layoutAttributesForItem(at: indexPath) else { return }
+      let contentBelowRowTop = collectionView.contentSize.height - attributes.frame.minY
+      let visibleHeight = collectionView.bounds.height - collectionView.adjustedContentInset.top
+        - (collectionView.adjustedContentInset.bottom - pinBottomInset)
+      // The same gap above it as the first row has at the top of the list.
+      let gap = parent.contentInsets.top
+      let needed = max(0, visibleHeight - gap - contentBelowRowTop)
+      setPinBottomInset(isPinReleased ? min(pinBottomInset, needed) : needed)
+      guard !isPinReleased else { return }
+      settle(Anchor(item: .row(pinnedRowID), offsetFromViewportTop: gap))
+    }
+
+    private func setPinBottomInset(_ inset: CGFloat) {
+      guard let collectionView, abs(inset - pinBottomInset) > 0.5 else { return }
+      collectionView.contentInset.bottom += inset - pinBottomInset
+      pinBottomInset = inset
+    }
 
     private struct Anchor {
       let item: Item
@@ -280,14 +359,20 @@ struct FeedCollectionView<
       return nil
     }
 
-    private func restore(_ anchor: Anchor) {
+    /// Rows coming on screen size themselves on the next layout pass and
+    /// move the target; a few passes settle it (usually two).
+    private func settle(_ anchor: Anchor) {
+      for _ in 0..<4 where !restore(anchor) {}
+    }
+
+    private func targetOffset(for anchor: Anchor) -> CGFloat? {
       guard let collectionView, let dataSource,
         let indexPath = dataSource.indexPath(for: anchor.item)
       else {
-        return
+        return nil
       }
       collectionView.layoutIfNeeded()
-      guard let attributes = collectionView.layoutAttributesForItem(at: indexPath) else { return }
+      guard let attributes = collectionView.layoutAttributesForItem(at: indexPath) else { return nil }
       let minimumY = -collectionView.adjustedContentInset.top
       let maximumY = max(
         collectionView.contentSize.height + collectionView.adjustedContentInset.bottom
@@ -296,7 +381,16 @@ struct FeedCollectionView<
       )
       let targetY = attributes.frame.minY - anchor.offsetFromViewportTop
         - collectionView.adjustedContentInset.top
-      collectionView.contentOffset.y = min(max(targetY, minimumY), maximumY)
+      return min(max(targetY, minimumY), maximumY)
+    }
+
+    /// Moves `anchor` back to its place; true when it was already there.
+    @discardableResult
+    private func restore(_ anchor: Anchor) -> Bool {
+      guard let collectionView, let targetY = targetOffset(for: anchor) else { return true }
+      guard abs(collectionView.contentOffset.y - targetY) > 0.5 else { return true }
+      collectionView.contentOffset.y = targetY
+      return false
     }
 
     /// Rows above the viewport size themselves as the animation reveals them,
@@ -317,6 +411,10 @@ struct FeedCollectionView<
     // MARK: UIScrollViewDelegate
 
     func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
+      if let animatingAnchor {
+        self.animatingAnchor = nil
+        settle(animatingAnchor)
+      }
       if isScrollingToTop {
         scrollTowardTop()
       }
@@ -324,6 +422,30 @@ struct FeedCollectionView<
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
       isScrollingToTop = false
+      animatingAnchor = nil
+      isPinReleased = true
+    }
+
+    /// The footer coming on screen also asks for the next page, which covers
+    /// an empty list (no rows to measure against). Shares the once-per-row-count
+    /// guard with the scroll check so a page is requested only once.
+    func collectionView(
+      _ collectionView: UICollectionView,
+      willDisplay cell: UICollectionViewCell,
+      forItemAt indexPath: IndexPath
+    ) {
+      guard dataSource?.itemIdentifier(for: indexPath) == .footer else { return }
+      // Cells can be displayed while SwiftUI is applying an update; the
+      // parent's state may only change after it.
+      Task { @MainActor [weak self] in
+        self?.reportNearEndIfNeeded()
+      }
+    }
+
+    private func reportNearEndIfNeeded() {
+      guard hasApplied, nearEndReportedRowCount != orderedIDs.count else { return }
+      nearEndReportedRowCount = orderedIDs.count
+      parent.onNearEnd()
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
@@ -368,12 +490,8 @@ struct FeedCollectionView<
 
       let remaining = collectionView.contentSize.height + collectionView.adjustedContentInset.bottom
         - (collectionView.contentOffset.y + collectionView.bounds.height)
-      if !orderedIDs.isEmpty,
-        remaining < collectionView.bounds.height * Self.nearEndScreens,
-        nearEndReportedRowCount != orderedIDs.count
-      {
-        nearEndReportedRowCount = orderedIDs.count
-        parent.onNearEnd()
+      if !orderedIDs.isEmpty, remaining < collectionView.bounds.height * Self.nearEndScreens {
+        reportNearEndIfNeeded()
       }
     }
   }
@@ -384,6 +502,7 @@ extension FeedCollectionView where Header == Never, HeaderContent == EmptyView {
     rows: [Row],
     footer: Footer,
     scrollToTopRequest: Int = 0,
+    anchorRequest: FeedRowAnchorRequest? = nil,
     rowSpacing: CGFloat,
     contentInsets: NSDirectionalEdgeInsets,
     @ViewBuilder rowContent: @escaping (Row) -> RowContent,
@@ -397,6 +516,8 @@ extension FeedCollectionView where Header == Never, HeaderContent == EmptyView {
     self.rows = rows
     self.footer = footer
     self.scrollToTopRequest = scrollToTopRequest
+    self.anchorRequest = anchorRequest
+    self.pinnedRowID = nil
     self.rowSpacing = rowSpacing
     self.contentInsets = contentInsets
     self.headerContent = nil
@@ -667,4 +788,15 @@ extension View {
   func feedCellEnvironment(_ environment: FeedCellEnvironment) -> some View {
     modifier(FeedCellEnvironmentModifier(environment: environment, coordinator: environment.coordinator))
   }
+}
+
+/// Places a row a given distance below the top of the feed's viewport; a new
+/// token repeats the request.
+struct FeedRowAnchorRequest: Equatable {
+  let rowID: String
+  let offsetFromTop: CGFloat
+  let token: Int
+  /// Scrolls there with an animation, after the rows inserted above leave
+  /// what's on screen in place.
+  var animated = false
 }

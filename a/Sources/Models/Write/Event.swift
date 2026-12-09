@@ -175,6 +175,7 @@ struct NostrWriteEventDraft {
     case nip18 = "NIP-18"
     case nip51 = "NIP-51"
     case nip56 = "NIP-56"
+    case nip88 = "NIP-88"
   }
 }
 
@@ -1401,6 +1402,7 @@ enum NIP01 {
     let name: String
     let about: String
     let picture: String?
+    let banner: String?
     let nip05: String?
     let lud06: String?
     let lud16: String?
@@ -1459,11 +1461,15 @@ enum NIP01 {
     name: String,
     about: String,
     picture: String?,
+    banner: String? = nil,
+    bannerAlt: String? = nil,
     nip05: String? = nil,
     lud06: String? = nil,
     lud16: String? = nil
   ) -> NostrWriteEventDraft {
     let trimmedPicture = picture?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let trimmedBanner = banner?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let trimmedBannerAlt = bannerAlt?.trimmingCharacters(in: .whitespacesAndNewlines)
     let trimmedNIP05 = nip05?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     let trimmedLUD06 = lud06?.trimmingCharacters(in: .whitespacesAndNewlines)
     let trimmedLUD16 = lud16?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1471,6 +1477,7 @@ enum NIP01 {
       name: name,
       about: about,
       picture: trimmedPicture?.isEmpty == false ? trimmedPicture : nil,
+      banner: trimmedBanner?.isEmpty == false ? trimmedBanner : nil,
       nip05: trimmedNIP05?.isEmpty == false ? trimmedNIP05 : nil,
       lud06: trimmedLUD06?.isEmpty == false ? trimmedLUD06 : nil,
       lud16: trimmedLUD16?.isEmpty == false ? trimmedLUD16 : nil
@@ -1478,11 +1485,20 @@ enum NIP01 {
     let contentData = try? JSONEncoder().encode(metadata)
     let content = contentData.flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
 
+    // Keep the NIP-92 description of the banner so its alt text survives edits.
+    var tags: [EventTag] = []
+    var nips: Set<NostrWriteEventDraft.NIP> = [.nip01]
+    if let trimmedBanner, !trimmedBanner.isEmpty,
+      let trimmedBannerAlt, !trimmedBannerAlt.isEmpty {
+      tags.append(NIP92.imetaTag(from: [["url", trimmedBanner], ["alt", trimmedBannerAlt]]))
+      nips.insert(.nip92)
+    }
+
     return NostrWriteEventDraft(
       kind: .setMetadata,
-      tags: [],
+      tags: tags,
       content: content,
-      nips: [.nip01]
+      nips: nips
     )
   }
 }
@@ -1550,9 +1566,9 @@ enum NIP24 {
     }
 
     let source = content as NSString
-    return regex.matches(
-      in: content,
-      range: NSRange(location: 0, length: source.length)
+    return WebURLRanges.excludingURLs(
+      regex.matches(in: content, range: NSRange(location: 0, length: source.length)),
+      in: content
     )
   }
 }
@@ -1920,10 +1936,20 @@ enum NIP27 {
     }
 
     let source = content as NSString
-    return regex.matches(
-      in: content,
-      range: NSRange(location: 0, length: source.length)
+    return WebURLRanges.excludingURLs(
+      regex.matches(in: content, range: NSRange(location: 0, length: source.length)),
+      in: content
     )
+  }
+
+  /// The public key in a pasted `npub1…` or `nprofile1…`, with or without
+  /// a `nostr:` prefix.
+  static func profilePublicKey(fromToken rawToken: String) -> String? {
+    var token = rawToken.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if token.hasPrefix("nostr:") {
+      token.removeFirst("nostr:".count)
+    }
+    return profileReference(from: token)?.publicKey
   }
 
   private static func profileReference(from token: String) -> ProfileReference? {
@@ -2042,6 +2068,24 @@ enum NostrInlineText {
     return host
   }
 
+  /// Where tapping an inline nostr link (mention, note/nevent, naddr) should go.
+  static func route(for url: URL) -> AppNavigation.Route? {
+    if let publicKey = profilePublicKey(from: url) {
+      return .profile(publicKey: publicKey)
+    }
+    if let reference = NostrEventReference(url: url) {
+      return .event(reference: reference)
+    }
+    // Addressable events (articles, listings…) aren't rendered in-app yet;
+    // open their author instead.
+    if let address = NostrAddressReference(url: url) {
+      return .profile(publicKey: address.publicKey)
+    }
+    return nil
+  }
+
+  /// Replaces profile-mention links with `@name` and `naddr` links with a
+  /// readable label, keeping each link so it stays tappable.
   static func resolvingProfileMentions(
     in content: AttributedString,
     displayNamesByPublicKey: [String: String]
@@ -2049,6 +2093,14 @@ enum NostrInlineText {
     var resolved = AttributedString()
 
     for run in content.runs {
+      if let link = run.link, let address = NostrAddressReference(url: link) {
+        var label = AttributedString(address.displayLabel)
+        label.link = link
+        label.font = .body.weight(.semibold)
+        resolved.append(label)
+        continue
+      }
+
       guard let link = run.link,
         let publicKey = profilePublicKey(from: link)
       else {
@@ -2158,6 +2210,25 @@ enum NIP25 {
       tags: tags,
       content: content,
       nips: [.nip25]
+    )
+  }
+}
+
+enum NIP88 {
+  /// A vote (kind 1018) for `optionIDs` in `poll`.
+  static func response(to poll: NostrPoll, optionIDs: [String], relayHint: String?) -> NostrWriteEventDraft {
+    let hint = relayHint ?? ""
+    var tags = [
+      EventTag(id: "e", otherInformation: poll.id, hint, poll.publicKey),
+      EventTag(id: "p", otherInformation: poll.publicKey, hint),
+    ]
+    let choices = poll.isMultipleChoice ? optionIDs : Array(optionIDs.prefix(1))
+    tags += choices.map { EventTag(id: "response", otherInformation: $0) }
+    return NostrWriteEventDraft(
+      kind: .custom(NostrPoll.responseKind),
+      tags: tags,
+      content: "",
+      nips: [.nip88]
     )
   }
 }
@@ -2604,7 +2675,7 @@ private final class NostrEventPublishOperation: NSObject, URLSessionWebSocketDel
       delegate: self,
       delegateQueue: nil
     )
-    let webSocketTask = session.webSocketTask(with: relayURL)
+    let webSocketTask = session.webSocketTask(with: .nostrRelayWebSocket(relayURL))
     self.session = session
     self.webSocketTask = webSocketTask
 

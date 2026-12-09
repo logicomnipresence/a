@@ -74,8 +74,8 @@ struct RootView: View {
 
   @State private var regularSelection: SelectedView? = .home
   @StateObject var navigation = AppNavigation()
-  @StateObject var coordinator: Coordinator = Coordinator()
-  @StateObject var keyManager: KeyManager = KeyManager()
+  @StateObject var coordinator: Coordinator
+  @StateObject var keyManager: KeyManager
   @StateObject private var contentSafety: ContentSafetyStore
   @StateObject private var moderation = ModerationStore()
   @StateObject private var mediaPresenter = EventMediaPresenter()
@@ -101,6 +101,10 @@ struct RootView: View {
   @State private var contentSafetySyncTask: Task<Void, Never>?
 
   init() {
+    // Settings belong to the selected key; start with its own.
+    let keyManager = KeyManager()
+    _keyManager = StateObject(wrappedValue: keyManager)
+    _coordinator = StateObject(wrappedValue: Coordinator(publicKeyHex: keyManager.selectedPublicKeyHex))
     let safety = ContentSafetyStore()
     _contentSafety = StateObject(wrappedValue: safety)
     _directMessageOutbox = StateObject(wrappedValue: DirectMessageOutbox(
@@ -233,7 +237,14 @@ struct RootView: View {
     .onChange(of: isLaunchCurtainPresented) { _, isPresented in
       if !isPresented { openPendingExternalRoute() }
     }
+    .onChange(of: keyManager.storedKeys) { oldKeys, newKeys in
+      // A key just added or imported: show its name and picture right away.
+      let added = Set(newKeys).subtracting(oldKeys)
+      refreshStoredKeyProfiles(Set(added.compactMap { keyManager.publicKeyHex(for: $0) }), force: true)
+    }
     .onChange(of: keyManager.selectedKey) { _, _ in
+      refreshStoredKeyProfiles(Set([keyManager.selectedPublicKeyHex].compactMap { $0 }), force: true)
+      coordinator.activateSettings(for: keyManager.selectedPublicKeyHex)
       activateSelectedIdentityRelays()
       moderation.activate(publicKey: keyManager.selectedPublicKeyHex)
       activateContentSafety()
@@ -265,6 +276,7 @@ struct RootView: View {
     .onChange(of: scenePhase) { _, phase in
       switch phase {
       case .active:
+        refreshStoredKeyProfiles()
         synchronizeContentSafety()
         activateForegroundActivityNotifications()
         activateMessagingInbox()
@@ -738,6 +750,18 @@ extension RootView {
     foregroundActivityNotifications.activate(
       publicKey: keyManager.publicKeyHex(for: keyManager.selectedKey)
     )
+  }
+
+  /// Fetches the profile metadata of the keys stored on this device (all
+  /// of them by default); rows and the account switcher read the result
+  /// from the profile cache.
+  func refreshStoredKeyProfiles(_ publicKeys: Set<String>? = nil, force: Bool = false) {
+    let keys = publicKeys
+      ?? Set(keyManager.storedKeys.compactMap { keyManager.publicKeyHex(for: $0) })
+    guard !keys.isEmpty else { return }
+    Task {
+      await AuthorProfileRefresher.shared.refresh(publicKeys: keys, nostrData: nostrData, force: force)
+    }
   }
 
   func activateSelectedIdentityRelays() {

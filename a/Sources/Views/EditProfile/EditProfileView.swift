@@ -238,7 +238,7 @@ struct EditProfileView: View {
   }
 
   private var usernameIsValid: Bool {
-    normalizedUsername.isEmpty || normalizedUsername.isValidName()
+    normalizedUsername.isEmpty || normalizedUsername.isValidUsername()
   }
 
   private var nip05IsValid: Bool {
@@ -443,6 +443,8 @@ struct EditProfileView: View {
         name: name,
         about: about,
         picture: picture,
+        banner: userProfile.banner,
+        bannerAlt: userProfile.bannerAlt,
         nip05: nip05,
         lud06: userProfile.lud06,
         lud16: userProfile.lud16

@@ -7,11 +7,20 @@ import UniformTypeIdentifiers
 extension String {
 
   //CORROBORATE IS A VALID NAME
+  /// Whether a profile name can be shown. Names are free text (NIP-01 and
+  /// `display_name` such as "Leo Wandersleb" or "Jack 🌱"); only empty names
+  /// or ones made of nothing but blanks or invisible characters fall back to
+  /// the npub.
   func isValidName() -> Bool {
-    if self.isEmpty {
-      return false
-    }
-    return self.range(of: #"^[\w+\-]*$"#, options: [.regularExpression]) != nil
+    let invisible = CharacterSet.whitespacesAndNewlines
+      .union(.controlCharacters)
+      .union(CharacterSet(charactersIn: "\u{200B}\u{200C}\u{200D}\u{2060}\u{FEFF}"))
+    return unicodeScalars.contains { !invisible.contains($0) }
+  }
+
+  /// A handle typed for the profile's `name`: letters, digits, `_`, `+`, `-`.
+  func isValidUsername() -> Bool {
+    !isEmpty && range(of: #"^[\w+\-]*$"#, options: [.regularExpression]) != nil
   }
 
   func removingUrls() -> String {
@@ -78,6 +87,28 @@ extension URL {
       return true
     }
     return UTType(filenameExtension: normalizedExtension)?.conforms(to: .movie) == true
+  }
+
+  /// Audio files such as voice messages (`.m4a`, `.mp3`, `.ogg`); never video.
+  public func isAudioType(mimeType: String? = nil) -> Bool {
+    guard !isVideoType(mimeType: mimeType) else { return false }
+    if let normalizedMIMEType = mimeType?
+      .split(separator: ";", maxSplits: 1)
+      .first?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .lowercased(),
+      normalizedMIMEType.hasPrefix("audio/")
+    {
+      return true
+    }
+    if let contentType = Self.contentType(forMIMEType: mimeType),
+      contentType.conforms(to: .audio)
+    {
+      return true
+    }
+    let normalizedExtension = pathExtension.lowercased()
+    guard !normalizedExtension.isEmpty else { return false }
+    return UTType(filenameExtension: normalizedExtension)?.conforms(to: .audio) == true
   }
 
   private static func contentType(forMIMEType mimeType: String?) -> UTType? {

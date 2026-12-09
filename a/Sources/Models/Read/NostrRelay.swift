@@ -61,6 +61,13 @@ private final class NostrEventIngestionGate {
     return true
   }
 
+  /// Whether `eventID` was already ingested, without claiming it.
+  func hasClaimed(_ eventID: String) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return eventIDs.contains(eventID)
+  }
+
   func reset() {
     lock.lock()
     defer { lock.unlock() }
@@ -343,6 +350,8 @@ actor RelayPersistenceActor {
     let nextName = metadata.preferredName
     let nextAbout = metadata.about ?? ""
     let nextPicture = metadata.picture ?? ""
+    let nextBanner = metadata.normalizedBanner
+    let nextBannerAlt = ProfileImageMetadata.alt(for: nextBanner, in: event.tags)
     let nextNIP05 = metadata.normalizedNIP05
     let nextLUD06 = metadata.normalizedLUD06
     let nextLUD16 = metadata.normalizedLUD16
@@ -351,6 +360,8 @@ actor RelayPersistenceActor {
       || profile.name != nextName
       || profile.about != nextAbout
       || profile.picture != nextPicture
+      || profile.banner != nextBanner
+      || profile.bannerAlt != nextBannerAlt
       || profile.nip05 != nextNIP05
       || profile.lud06 != nextLUD06
       || profile.lud16 != nextLUD16
@@ -362,6 +373,8 @@ actor RelayPersistenceActor {
     profile.name = nextName
     profile.about = nextAbout
     profile.picture = nextPicture
+    profile.banner = nextBanner
+    profile.bannerAlt = nextBannerAlt
     profile.nip05 = nextNIP05
     profile.lud06 = nextLUD06
     profile.lud16 = nextLUD16
@@ -395,7 +408,9 @@ actor RelayPersistenceActor {
       hashtags: textNote.taggedHashtags,
       isSensitiveContent: textNote.isSensitiveContent,
       sensitiveContentReason: textNote.sensitiveContentReason,
-      origin: origin
+      origin: origin,
+      kind: textNote.kind,
+      tags: textNote.feedTags
     )
   }
 
@@ -439,7 +454,9 @@ actor RelayPersistenceActor {
       isSensitiveContent: targetTextNote.isSensitiveContent,
       sensitiveContentReason: targetTextNote.sensitiveContentReason,
       origin: origin,
-      repost: FeedRepost(repost: repost)
+      repost: FeedRepost(repost: repost),
+      kind: targetTextNote.kind,
+      tags: targetTextNote.feedTags
     )
   }
 
@@ -690,8 +707,8 @@ actor RelayPersistenceActor {
 final class NostrRelay: NSObject, @unchecked Sendable {
 
   private static let textNoteSubscriptionLimit = 80
-  private static let feedEventKinds: [EventKind] = [.textNote, .custom(6)]
-  private static let rawFeedEventKinds = [1, 6]
+  private static let feedEventKinds: [EventKind] = FeedEventKind.requested.map { $0 == 1 ? .textNote : .custom($0) }
+  private static let rawFeedEventKinds = FeedEventKind.requested
   private static let reactionHistoryWindow: TimeInterval = -6 * 60 * 60
   private static let reactionSubscriptionLimit = 500
   private static let maxBufferedTextNotes = 120
@@ -869,7 +886,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     let activeConnectionID = connectionID
     logRelay("CONNECT")
 
-    let request = URLRequest(url: url)
+    let request = URLRequest.nostrRelayWebSocket(url)
     let session = URLSession(configuration: .default, delegate: self, delegateQueue: .main)
     let task = session.webSocketTask(with: request)
     webSocketSession = session
@@ -1178,7 +1195,9 @@ final class NostrRelay: NSObject, @unchecked Sendable {
           hashtags: $0.hashtags,
           isSensitiveContent: $0.isSensitiveContent,
           sensitiveContentReason: $0.sensitiveContentReason,
-          repost: $0.repost
+          repost: $0.repost,
+          kind: $0.kind,
+          tags: $0.tags
         )
       }
 
@@ -1460,7 +1479,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   }
 
   private struct RawThreadFilter: Encodable {
-    let kind: Int
+    let kinds: [Int]
     let indexedTag: String
     let indexedValue: String
     let until: Int64?
@@ -1485,7 +1504,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
 
     func encode(to encoder: Encoder) throws {
       var container = encoder.container(keyedBy: DynamicCodingKey.self)
-      try container.encode([kind], forKey: DynamicCodingKey("kinds"))
+      try container.encode(kinds, forKey: DynamicCodingKey("kinds"))
       try container.encode(
         [indexedValue],
         forKey: DynamicCodingKey("#\(indexedTag)")
@@ -1680,7 +1699,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     sendThreadPageSubscribe(sub)
     let untilDescription = query.until.map(String.init) ?? "latest"
     logRelay(
-      "REQ purpose=thread-replies sub=\(subscriptionID) kind=\(query.eventKind) #\(query.indexedTag)=\(query.indexedValue) until=\(untilDescription) limit=\(query.limit)"
+      "REQ purpose=thread-replies sub=\(subscriptionID) kinds=\(query.eventKinds) #\(query.indexedTag)=\(query.indexedValue) until=\(untilDescription) limit=\(query.limit)"
     )
     scheduleThreadPageTimeout(subscriptionID: subscriptionID)
     return subscriptionID
@@ -1840,7 +1859,8 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       filters: [
         .init(
           ids: [eventID],
-          eventKinds: [.textNote],
+          // Voice messages (NIP-A0) are quoted like notes.
+          eventKinds: [.textNote] + LookupOnlyEventKind.all.map { .custom($0) },
           limit: 1
         )
       ],
@@ -1877,7 +1897,8 @@ final class NostrRelay: NSObject, @unchecked Sendable {
 
     let items = sub.receivedEvents
       .filter { $0.id == sub.eventID && !$0.content.isEmpty }
-      .compactMap { FeedItem(networkEvent: $0) }
+      // A looked-up note is often itself a reply (a parent in a chain).
+      .compactMap { FeedItem(networkEvent: $0, includeReplies: true) }
 
     sub.completion(items)
   }
@@ -1940,7 +1961,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       filters: [
         .init(
           ids: [targetEventID],
-          eventKinds: [.textNote],
+          eventKinds: FeedEventKind.content.sorted().map { $0 == 1 ? .textNote : .custom($0) },
           limit: 1
         )
       ],
@@ -2011,7 +2032,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     let subscription = Subscription(filters: [
       .init(
         authors: [publicKey],
-        eventKinds: [.textNote],
+        eventKinds: Self.feedEventKinds,
         limit: Self.profileTextNoteSubscriptionLimit
       )
     ])
@@ -2095,7 +2116,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
 
   private func sendThreadPageSubscribe(_ sub: ThreadPageSub) {
     let filter = RawThreadFilter(
-      kind: sub.query.eventKind,
+      kinds: sub.query.eventKinds,
       indexedTag: sub.query.indexedTag,
       indexedValue: sub.query.indexedValue,
       until: sub.query.until,
@@ -3109,6 +3130,8 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       advanceHomeLiveCursor(to: Int64(event.createdAt.timestamp))
     }
 
+    guard !NostrEventIngestionGate.shared.hasClaimed(event.id) else { return }
+
     if isFeedLiveEvent && bootstrapedTextNotes {
       let admission = homeLiveAdmission(
         event.id,
@@ -3178,7 +3201,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       }
 
       if let pageIndex = threadPageSubs.firstIndex(where: {
-        $0.subscriptionID == id && $0.query.eventKind == event.kind.integerValue
+        $0.subscriptionID == id && $0.query.eventKinds.contains(event.kind.integerValue)
       }) {
         threadPageSubs[pageIndex].receivedEvents.append(event)
       }
@@ -3197,11 +3220,18 @@ final class NostrRelay: NSObject, @unchecked Sendable {
         guard NostrEventIngestionGate.shared.claim(event.id) else { return }
         enqueueProfileEvent(event)
 
-      case .textNote:
-        if let targetPublicKey = activityTargetPublicKey(for: id, event: event) {
+      // Notes, polls, voice messages and comments share one path: feeds,
+      // lookups and the cache treat every kind the event view renders alike.
+      case _ where FeedEventKind.content.contains(event.kind.integerValue):
+        let isThreadActivityKind = [FeedEventKind.textNote, FeedEventKind.comment]
+          .contains(event.kind.integerValue)
+        if isThreadActivityKind,
+          let targetPublicKey = activityTargetPublicKey(for: id, event: event)
+        {
           enqueueThreadActivityEvent(event, targetPublicKey: targetPublicKey)
         }
-        if let targetPublicKey = activityPageTargetPublicKey(for: id, event: event),
+        if isThreadActivityKind,
+          let targetPublicKey = activityPageTargetPublicKey(for: id, event: event),
           let pageIndex = activityPageSubs.firstIndex(where: { $0.subscription.id == id }),
           activityPageSubs[pageIndex].scope.includesThreadActivity,
           let item = ActivityItem(event: event, targetPublicKey: targetPublicKey),
@@ -3264,6 +3294,10 @@ final class NostrRelay: NSObject, @unchecked Sendable {
           advanceHomeLiveCursor(to: Int64(event.createdAt.timestamp))
         }
 
+        // Another relay already delivered it: it's saved (or shown), so it
+        // must not count as new again.
+        guard !NostrEventIngestionGate.shared.hasClaimed(event.id) else { return }
+
         if isFeedLiveEvent && bootstrapedTextNotes,
           let feedItem = FeedItem(networkEvent: event)
         {
@@ -3285,10 +3319,12 @@ final class NostrRelay: NSObject, @unchecked Sendable {
         let origin: PersistedTextNoteSummary.Origin =
           isFeedLiveEvent && bootstrapedTextNotes ? .liveRelay : .historicalRelay
         enqueueTextNoteEvent(event, origin: origin)
+      case .textNote:
+        ()  // Unreachable: kind 1 is a content kind, handled above.
       case .recommentServer:
         ()
       case .custom(let kind):
-        if kind == 6 {
+        if FeedEventKind.reposts.contains(kind) {
           handleRepostEvent(subscriptionID: id, event: event)
         } else if kind == 3 {  // Contact list
           if let contactSub = self.contactListSubs.first(where: { $0.subscription.id == id }) {
@@ -3362,19 +3398,6 @@ final class NostrRelay: NSObject, @unchecked Sendable {
             }
           }
           validateZapReceiptEvent(event)
-        } else if kind == 1111 {
-          if let targetPublicKey = activityTargetPublicKey(for: id, event: event) {
-            enqueueThreadActivityEvent(event, targetPublicKey: targetPublicKey)
-          }
-          if let targetPublicKey = activityPageTargetPublicKey(for: id, event: event),
-            let pageIndex = activityPageSubs.firstIndex(where: { $0.subscription.id == id }),
-            activityPageSubs[pageIndex].scope.includesThreadActivity,
-            let item = ActivityItem(event: event, targetPublicKey: targetPublicKey),
-            activityPageSubs[pageIndex].scope.includes(item.kind)
-          {
-            activityPageSubs[pageIndex].receivedEvents.append(event)
-            enqueueThreadActivityEvent(event, targetPublicKey: targetPublicKey)
-          }
         }
       }
     case .notice(let notice):

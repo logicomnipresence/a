@@ -23,6 +23,10 @@ struct PersistedTextNoteSummary: Hashable, Sendable {
   let sensitiveContentReason: String
   let origin: Origin
   let repost: FeedRepost?
+  /// The (reposted) event's kind and tags, so live rows render polls,
+  /// voice notes and reply context like rows loaded from relays.
+  let kind: Int
+  let tags: [NostrTag]
 
   var actorPublicKey: String {
     repost?.publicKey ?? publicKey
@@ -40,8 +44,12 @@ struct PersistedTextNoteSummary: Hashable, Sendable {
     isSensitiveContent: Bool = false,
     sensitiveContentReason: String = "",
     origin: Origin = .historicalRelay,
-    repost: FeedRepost? = nil
+    repost: FeedRepost? = nil,
+    kind: Int = 1,
+    tags: [NostrTag] = []
   ) {
+    self.kind = kind
+    self.tags = tags
     self.id = id ?? eventId
     self.eventId = eventId
     self.publicKey = publicKey
@@ -176,7 +184,9 @@ enum TextNoteFeedPolicy {
   }
 
   private static let transportTokenPattern: NSRegularExpression = {
-    let pattern = #"(?i)(?:https?://|wss?://|www\.|nostr:)[^\s]+|\b(?:npub|nsec|note|nevent|nprofile|naddr)1[0-9a-z]{20,}\b"#
+    // Any `scheme://` URI is a link, not a payload: `htree://`, `ipfs://`,
+    // `magnet:` style links carry long hashes on purpose.
+    let pattern = #"(?i)(?:\b[a-z][a-z0-9+.\-]{1,31}://|www\.|nostr:|magnet:\?)[^\s]+|\b(?:npub|nsec|note|nevent|nprofile|naddr)1[0-9a-z]{20,}\b"#
     return try! NSRegularExpression(pattern: pattern)
   }()
 }
@@ -590,8 +600,12 @@ struct NostrEventReference: Hashable, Sendable, Identifiable {
   }
 
   var canonicalLink: String {
+    "nostr:\(encodedIdentifier ?? id)"
+  }
+
+  var encodedIdentifier: String? {
     guard let bytes = hex_decode(id), bytes.count == 32 else {
-      return "nostr:\(id)"
+      return nil
     }
 
     if kind != nil || publicKey != nil || !relayHints.isEmpty {
@@ -613,16 +627,10 @@ struct NostrEventReference: Hashable, Sendable, Identifiable {
           UInt8(value & 0xff),
         ])
       }
-      guard let encoded = try? NIP19Codec.encode(.event, bytes: tlv) else {
-        return "nostr:\(id)"
-      }
-      return "nostr:\(encoded)"
+      return try? NIP19Codec.encode(.event, bytes: tlv)
     }
 
-    guard let encoded = try? NIP19Codec.encode(.note, bytes: bytes) else {
-      return "nostr:\(id)"
-    }
-    return "nostr:\(encoded)"
+    return try? NIP19Codec.encode(.note, bytes: bytes)
   }
 
   var url: URL? {
@@ -679,6 +687,32 @@ struct NostrEventLinkMatch {
   let url: URL?
 }
 
+/// Web links in note text. Hashtags, `npub`, `nevent` and `naddr` tokens
+/// inside a URL (`…/#space=x&app=naddr1…`) belong to that URL: matching them
+/// on their own split the link and dropped part of it.
+enum WebURLRanges {
+  private static let regex = try? NSRegularExpression(
+    pattern: #"(?i)(?<![A-Za-z0-9_@.])(?:https?://|www\.)[^\s<>"]+"#
+  )
+
+  static func ranges(in content: String) -> [NSRange] {
+    guard let regex else { return [] }
+    let source = content as NSString
+    return regex
+      .matches(in: content, range: NSRange(location: 0, length: source.length))
+      .map(\.range)
+  }
+
+  /// `matches` without those that start inside a web link.
+  static func excludingURLs(_ matches: [NSTextCheckingResult], in content: String) -> [NSTextCheckingResult] {
+    let urls = ranges(in: content)
+    guard !urls.isEmpty else { return matches }
+    return matches.filter { match in
+      !urls.contains { NSLocationInRange(match.range.location, $0) }
+    }
+  }
+}
+
 enum NostrEventLinks {
   private static let bech32Characters = "023456789acdefghjklmnpqrstuvwxyz"
   private static let regex = try? NSRegularExpression(
@@ -690,8 +724,10 @@ enum NostrEventLinks {
     guard let regex else { return [] }
 
     let source = content as NSString
-    return regex
-      .matches(in: content, range: NSRange(location: 0, length: source.length))
+    return WebURLRanges.excludingURLs(
+      regex.matches(in: content, range: NSRange(location: 0, length: source.length)),
+      in: content
+    )
       .compactMap { result in
         guard let range = Range(result.range, in: content) else { return nil }
 
@@ -715,6 +751,29 @@ enum NostrEventLinks {
     matches(in: content).first?.reference
   }
 
+  /// Distinct referenced events, in order of appearance, up to `limit`.
+  static func references(in content: String, limit: Int) -> [NostrEventReference] {
+    var seen = Set<String>()
+    var references: [NostrEventReference] = []
+    for match in matches(in: content) where references.count < limit {
+      guard seen.insert(match.reference.id).inserted else { continue }
+      references.append(match.reference)
+    }
+    return references
+  }
+
+  /// Removes every link to one of `references` (including repeats of the same event).
+  static func removing(_ references: [NostrEventReference], from content: String) -> String {
+    let ids = Set(references.map(\.id))
+    guard !ids.isEmpty else { return content }
+
+    var result = content
+    for match in matches(in: content).reversed() where ids.contains(match.reference.id) {
+      result.removeSubrange(match.range)
+    }
+    return result.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
   static func isOnlyEventLink(_ content: String) -> Bool {
     let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
     guard let match = matches(in: trimmed).first else { return false }
@@ -731,6 +790,554 @@ enum NostrEventLinks {
   }
 }
 
+/// A NIP-19 `naddr`: a replaceable/addressable event (e.g. a NIP-23 article)
+/// identified by kind, author and `d` identifier rather than by event id.
+struct NostrAddressReference: Hashable, Sendable, Identifiable {
+  let kind: Int
+  let publicKey: String
+  let identifier: String
+  let relayHints: [String]
+  /// The `naddr1…` string, lowercased.
+  let encoded: String
+
+  var id: String { coordinate }
+
+  /// `kind:pubkey:d`, as used in `a` tags.
+  var coordinate: String { "\(kind):\(publicKey):\(identifier)" }
+
+  /// Long-form content (NIP-23) shown as an article card.
+  var isArticle: Bool { kind == 30023 || kind == 30024 }
+
+  /// A public web page for the event, for reading outside the app.
+  var webURL: URL? { URL(string: "https://njump.me/\(encoded)") }
+
+  /// One relay filter object selecting this event.
+  var filterJSON: String? {
+    let filter: [String: Any] = [
+      "kinds": [kind],
+      "authors": [publicKey],
+      "#d": [identifier],
+      "limit": 1,
+    ]
+    guard let data = try? JSONSerialization.data(withJSONObject: filter) else { return nil }
+    return String(data: data, encoding: .utf8)
+  }
+
+  func matches(_ event: Event) -> Bool {
+    event.kind.integerValue == kind
+      && event.publicKey.lowercased() == publicKey
+      && (event.tags.first { $0.id == "d" }?.otherInformation.first ?? "") == identifier
+  }
+
+  init?(rawValue: String) {
+    let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    let token = trimmed.range(of: "nostr:", options: [.anchored, .caseInsensitive]) != nil
+      ? String(trimmed.dropFirst("nostr:".count))
+      : trimmed
+
+    guard let decoded = try? NIP19Codec.decode(token), decoded.entity == .address else {
+      return nil
+    }
+
+    var identifier: String?
+    var relayHints: [String] = []
+    var publicKey: String?
+    var kind: Int?
+    let data = decoded.data
+    var index = 0
+
+    while index + 2 <= data.count {
+      let type = data[index]
+      let length = Int(data[index + 1])
+      index += 2
+      guard index + length <= data.count else { return nil }
+
+      let value = Data(data[index..<index + length])
+      index += length
+
+      switch type {
+      case 0 where identifier == nil:
+        identifier = String(data: value, encoding: .utf8)
+      case 1:
+        if let relay = String(data: value, encoding: .utf8), !relay.isEmpty {
+          relayHints.append(relay)
+        }
+      case 2 where length == 32:
+        publicKey = hex_encode(value)
+      case 3 where length == 4:
+        kind = value.reduce(0) { ($0 << 8) | Int($1) }
+      default:
+        break
+      }
+    }
+
+    guard let identifier, let publicKey, let kind else { return nil }
+    self.kind = kind
+    self.publicKey = publicKey
+    self.identifier = identifier
+    self.relayHints = relayHints
+    self.encoded = token.lowercased()
+  }
+
+  init?(url: URL) {
+    guard url.scheme?.lowercased() == "nostr" else { return nil }
+    self.init(rawValue: url.absoluteString)
+  }
+
+  /// Short, human-readable label shown in place of the raw `naddr1…` string.
+  var displayLabel: String {
+    let title = identifier
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .prefix(48)
+    let noun: String
+    switch kind {
+    case 30023: noun = "Article"
+    case 30024: noun = "Draft"
+    case 30311: noun = "Live event"
+    case 30402, 30403: noun = "Listing"
+    case 31922, 31923: noun = "Calendar event"
+    default: noun = "Addressable event"
+    }
+    return title.isEmpty ? noun : "\(noun) “\(title)”"
+  }
+}
+
+struct NostrAddressLinkMatch {
+  let range: Range<String.Index>
+  let reference: NostrAddressReference
+  let url: URL
+}
+
+/// A NIP-23 long-form article: what its card needs.
+/// Any addressable event (`naddr`) as a compact card: title, summary,
+/// picture and kind, read from the tags most kinds share (`title`/`name`,
+/// `summary`/`description`, `image`/`thumb`/`picture`/`icon`, NIP-31 `alt`).
+struct NostrAddressableSummary: Hashable, Sendable {
+  let kind: Int
+  let kindLabel: String
+  let systemImage: String
+  let title: String
+  let summary: String
+  let imageURL: URL?
+  let publicKey: String
+  let updatedAt: Date
+
+  init(event: Event) {
+    func tag(_ name: String) -> String? {
+      event.tags.first { $0.id == name }?.otherInformation.first?
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+        .nonEmpty
+    }
+    func webURL(_ text: String?) -> URL? {
+      text.flatMap(URL.init(string:)).flatMap {
+        ["http", "https"].contains($0.scheme?.lowercased() ?? "") ? $0 : nil
+      }
+    }
+    // Some kinds (e.g. 31990 app handlers) keep kind-0-style JSON metadata.
+    let metadata = (try? JSONSerialization.jsonObject(with: Data(event.content.utf8))) as? [String: Any]
+    func metadataText(_ key: String) -> String? {
+      (metadata?[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+    }
+
+    kind = event.kind.integerValue
+    let alt = tag("alt")
+    let label = Self.label(kind: kind, alt: alt)
+    kindLabel = label.title
+    systemImage = label.systemImage
+    publicKey = event.publicKey.lowercased()
+    updatedAt = Date(timeIntervalSince1970: TimeInterval(event.createdAt.timestamp))
+
+    title = tag("title") ?? tag("name") ?? metadataText("display_name") ?? metadataText("name")
+      ?? alt ?? tag("d") ?? "Untitled"
+
+    let plainContent = metadata == nil
+      ? event.content.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+      : nil
+    summary = String(
+      (tag("summary") ?? tag("description") ?? metadataText("about") ?? plainContent ?? "").prefix(280)
+    )
+
+    // `icon` may be a Blossom hash, served by the event's `server` tags.
+    let icon = tag("icon").flatMap { value -> URL? in
+      if let url = webURL(value) { return url }
+      guard value.count == 64, value.allSatisfy(\.isHexDigit),
+        let server = tag("server").flatMap(webURL)
+      else { return nil }
+      return server.appendingPathComponent(value)
+    }
+    imageURL = webURL(tag("image")) ?? webURL(tag("thumb")) ?? webURL(tag("picture"))
+      ?? webURL(metadataText("picture")) ?? icon ?? webURL(tag("banner"))
+  }
+
+  /// A name and symbol for well-known kinds; otherwise the event's own NIP-31
+  /// `alt` description, or a generic one.
+  static func label(kind: Int, alt: String?) -> (title: String, systemImage: String) {
+    switch kind {
+    case 30023: return ("Article", "doc.text")
+    case 30024: return ("Draft", "doc.text")
+    case 30311: return ("Live event", "dot.radiowaves.left.and.right")
+    case 30402, 30403: return ("Listing", "tag")
+    case 31922, 31923: return ("Calendar event", "calendar")
+    case 31924: return ("Calendar", "calendar")
+    case 34235: return ("Video", "play.rectangle")
+    case 34236: return ("Short video", "play.rectangle")
+    case 30617: return ("Repository", "chevron.left.forwardslash.chevron.right")
+    case 31990, 35129, 35130: return ("App", "app.badge")
+    case 30000: return ("Follow set", "person.2")
+    case 30003: return ("Bookmarks", "bookmark")
+    case 30030: return ("Emoji set", "face.smiling")
+    case 30009: return ("Badge", "rosette")
+    case 30040, 30041: return ("Publication", "books.vertical")
+    case 30818: return ("Wiki", "book")
+    case 34550: return ("Community", "person.3")
+    case 39000: return ("Group", "person.3")
+    default:
+      return (alt.map { String($0.prefix(40)) } ?? "Event", "square.stack")
+    }
+  }
+}
+
+private extension String {
+  var nonEmpty: String? { isEmpty ? nil : self }
+}
+
+struct NostrArticle: Hashable, Sendable {
+  let title: String
+  let summary: String
+  let imageURL: URL?
+  let publishedAt: Date
+  let publicKey: String
+  let wordCount: Int
+
+  /// Minutes at ~238 words per minute, at least one.
+  var readingMinutes: Int { max(1, Int((Double(wordCount) / 238).rounded(.up))) }
+
+  init?(event: Event) {
+    let kind = event.kind.integerValue
+    guard kind == 30023 || kind == 30024 else { return nil }
+    func tag(_ name: String) -> String? {
+      event.tags.first { $0.id == name }?.otherInformation.first?
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    let content = event.content
+    title = tag("title").flatMap { $0.isEmpty ? nil : $0 } ?? "Untitled article"
+    summary = tag("summary") ?? ""
+    imageURL = tag("image").flatMap(URL.init(string:)).flatMap {
+      ["http", "https"].contains($0.scheme?.lowercased() ?? "") ? $0 : nil
+    }
+    let published = tag("published_at").flatMap(TimeInterval.init)
+    publishedAt = Date(timeIntervalSince1970: published ?? TimeInterval(event.createdAt.timestamp))
+    publicKey = event.publicKey.lowercased()
+    wordCount = content.split { $0.isWhitespace || $0.isNewline }.count
+  }
+}
+
+enum NostrAddressLinks {
+  /// Distinct linked addressable events of any kind, in order, up to `limit`.
+  static func addressReferences(in content: String, limit: Int) -> [NostrAddressReference] {
+    var seen = Set<String>()
+    var references: [NostrAddressReference] = []
+    for match in matches(in: content) where references.count < limit {
+      guard seen.insert(match.reference.coordinate).inserted else { continue }
+      references.append(match.reference)
+    }
+    return references
+  }
+
+  /// Distinct linked articles, in order of appearance, up to `limit`.
+  static func articleReferences(in content: String, limit: Int) -> [NostrAddressReference] {
+    var seen = Set<String>()
+    var references: [NostrAddressReference] = []
+    for match in matches(in: content) where references.count < limit && match.reference.isArticle {
+      guard seen.insert(match.reference.coordinate).inserted else { continue }
+      references.append(match.reference)
+    }
+    return references
+  }
+
+  /// Removes every link to one of `references`; their cards stand in for them.
+  static func removing(_ references: [NostrAddressReference], from content: String) -> String {
+    let coordinates = Set(references.map(\.coordinate))
+    guard !coordinates.isEmpty else { return content }
+
+    var result = content
+    for match in matches(in: content).reversed() where coordinates.contains(match.reference.coordinate) {
+      result.removeSubrange(match.range)
+    }
+    return result.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  private static let regex = try? NSRegularExpression(
+    pattern: "(?<![A-Za-z0-9_/:])(?:nostr:)?(naddr1[023456789acdefghjklmnpqrstuvwxyz]+)",
+    options: [.caseInsensitive]
+  )
+
+  static func matches(in content: String) -> [NostrAddressLinkMatch] {
+    guard let regex else { return [] }
+
+    let source = content as NSString
+    return WebURLRanges.excludingURLs(
+      regex.matches(in: content, range: NSRange(location: 0, length: source.length)),
+      in: content
+    )
+      .compactMap { result in
+        guard result.numberOfRanges > 1,
+          let range = Range(result.range, in: content),
+          let tokenRange = Range(result.range(at: 1), in: content)
+        else { return nil }
+
+        let token = content[tokenRange].lowercased()
+        guard let reference = NostrAddressReference(rawValue: token),
+          let url = URL(string: "nostr:\(token)")
+        else { return nil }
+
+        return NostrAddressLinkMatch(range: range, reference: reference, url: url)
+      }
+  }
+}
+
+/// NIP-A0 voice messages: a root message (1222) and a reply (1244). The content
+/// is the audio file's URL; an `imeta` tag may carry duration and waveform.
+enum VoiceMessageKind {
+  static let root = 1222
+  static let reply = 1244
+  static let all = [root, reply]
+}
+
+/// The event kinds the event view renders as a post. Feeds request all of
+/// them (plus reposts), so a profile or timeline shows real activity: notes,
+/// polls, voice messages and comments, not only kind 1.
+enum FeedEventKind {
+  static let textNote = 1
+  static let repost = 6
+  static let genericRepost = 16
+  static let comment = 1111
+
+  /// Kinds rendered by the event view.
+  static let content: Set<Int> = Set([textNote, comment, NostrPoll.kind] + VoiceMessageKind.all)
+  /// Content kinds that always answer something (NIP-22 comments, voice replies).
+  static let replies: Set<Int> = [comment, VoiceMessageKind.reply]
+  static let reposts: Set<Int> = [repost, genericRepost]
+  /// Every kind a feed asks relays for.
+  static let requested: [Int] = content.sorted() + reposts.sorted()
+}
+
+/// Kinds a quote (single-event lookup) accepts besides kind 1.
+enum LookupOnlyEventKind {
+  static let all = FeedEventKind.content.subtracting([FeedEventKind.textNote]).sorted()
+}
+
+/// A NIP-88 poll (kind 1068): the content is the question; `option` tags are
+/// the choices; `polltype` is single- or multiple-choice; `endsAt` closes it;
+/// `relay` tags say where responses (kind 1018) belong.
+struct NostrPoll: Hashable, Sendable {
+  static let kind = 1068
+  static let responseKind = 1018
+
+  struct Option: Hashable, Sendable, Identifiable {
+    let id: String
+    let label: String
+  }
+
+  let id: String
+  let publicKey: String
+  let question: String
+  let options: [Option]
+  let isMultipleChoice: Bool
+  let endsAt: Date?
+  let relayHints: [String]
+
+  init?(id: String, publicKey: String, kind: Int, content: String, tags: [NostrTag]) {
+    guard kind == Self.kind else { return nil }
+    var seen = Set<String>()
+    let options = tags.compactMap { tag -> Option? in
+      guard tag.id == "option", tag.values.count >= 2 else { return nil }
+      let optionID = tag.values[0]
+      let label = tag.values[1].trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !optionID.isEmpty, !label.isEmpty, seen.insert(optionID).inserted else { return nil }
+      return Option(id: optionID, label: label)
+    }
+    guard options.count >= 2 else { return nil }
+
+    self.id = id
+    self.publicKey = publicKey
+    self.question = content.trimmingCharacters(in: .whitespacesAndNewlines)
+    self.options = Array(options.prefix(20))
+    self.isMultipleChoice = tags.first { $0.id == "polltype" }?.values.first == "multiplechoice"
+    self.endsAt = tags.first { $0.id == "endsAt" }?.values.first
+      .flatMap(TimeInterval.init)
+      .map(Date.init(timeIntervalSince1970:))
+    self.relayHints = tags.filter { $0.id == "relay" }.compactMap(\.values.first)
+  }
+
+  func isEnded(at now: Date = Date()) -> Bool {
+    endsAt.map { $0 <= now } ?? false
+  }
+}
+
+/// Votes counted the NIP-88 way: one response per person (their latest before
+/// the poll ends); single-choice polls count only the first option named.
+struct NostrPollTally: Hashable, Sendable {
+  struct Response: Hashable, Sendable {
+    let publicKey: String
+    let createdAt: Date
+    let optionIDs: [String]
+  }
+
+  let votesByOption: [String: Int]
+  let voterCount: Int
+  let viewerChoices: Set<String>
+
+  init(votesByOption: [String: Int], voterCount: Int, viewerChoices: Set<String>) {
+    self.votesByOption = votesByOption
+    self.voterCount = voterCount
+    self.viewerChoices = viewerChoices
+  }
+
+  init(poll: NostrPoll, responses: [Response], viewerPublicKey: String?) {
+    let validOptions = Set(poll.options.map(\.id))
+    var latest: [String: Response] = [:]
+    for response in responses {
+      if let endsAt = poll.endsAt, response.createdAt > endsAt { continue }
+      if let current = latest[response.publicKey], current.createdAt >= response.createdAt { continue }
+      latest[response.publicKey] = response
+    }
+
+    var votes: [String: Int] = [:]
+    var viewerChoices = Set<String>()
+    var voters = 0
+    for (publicKey, response) in latest {
+      var choices = response.optionIDs.filter(validOptions.contains)
+      choices = poll.isMultipleChoice ? Array(Set(choices)) : Array(choices.prefix(1))
+      guard !choices.isEmpty else { continue }
+      voters += 1
+      for choice in choices { votes[choice, default: 0] += 1 }
+      if publicKey == viewerPublicKey?.lowercased() { viewerChoices = Set(choices) }
+    }
+    self.votesByOption = votes
+    self.voterCount = voters
+    self.viewerChoices = viewerChoices
+  }
+
+  init(poll: NostrPoll, events: [Event], viewerPublicKey: String?) {
+    let responses = events
+      .filter { event in
+        event.kind.integerValue == NostrPoll.responseKind
+          && event.tags.contains { $0.id == "e" && $0.otherInformation.first == poll.id }
+      }
+      .map { event in
+        Response(
+          publicKey: event.publicKey.lowercased(),
+          createdAt: Date(timeIntervalSince1970: TimeInterval(event.createdAt.timestamp)),
+          optionIDs: event.tags.filter { $0.id == "response" }.compactMap(\.otherInformation.first)
+        )
+      }
+    self.init(poll: poll, responses: responses, viewerPublicKey: viewerPublicKey)
+  }
+
+  /// Share of voters who picked `optionID`, 0…1.
+  func share(of optionID: String) -> Double {
+    guard voterCount > 0 else { return 0 }
+    return Double(votesByOption[optionID] ?? 0) / Double(voterCount)
+  }
+}
+
+/// The `imeta` waveform and duration of a NIP-A0 voice message.
+struct VoiceMessageMetadata: Hashable, Sendable {
+  /// Amplitudes scaled to 0.15…1, at most `maximumBars` values.
+  let samples: [Double]
+  let duration: TimeInterval
+
+  static let maximumBars = 44
+
+  init?(url: URL, tags: [NostrTag]) {
+    let target = url.absoluteString
+    var fields: [String: String] = [:]
+    for tag in tags where tag.id == "imeta" {
+      var tagFields: [String: String] = [:]
+      for value in tag.values {
+        let parts = value.split(separator: " ", maxSplits: 1).map(String.init)
+        if parts.count == 2 { tagFields[parts[0]] = parts[1] }
+      }
+      if tagFields["url"] == target {
+        fields = tagFields
+        break
+      }
+    }
+
+    let amplitudes = (fields["waveform"] ?? "")
+      .split(separator: " ")
+      .compactMap { Double($0) }
+      .filter(\.isFinite)
+    let duration = fields["duration"].flatMap(TimeInterval.init) ?? 0
+    guard !amplitudes.isEmpty || duration > 0 else { return nil }
+
+    self.samples = Self.bars(from: amplitudes)
+    self.duration = duration.isFinite ? max(0, duration) : 0
+  }
+
+  /// Averages into at most `maximumBars` buckets and stretches the range so
+  /// quiet and loud passages stay distinguishable.
+  private static func bars(from amplitudes: [Double]) -> [Double] {
+    guard !amplitudes.isEmpty else { return [] }
+    let count = min(maximumBars, amplitudes.count)
+    let buckets: [Double] = (0..<count).map { index in
+      let start = index * amplitudes.count / count
+      let end = max(start + 1, (index + 1) * amplitudes.count / count)
+      let slice = amplitudes[start..<end]
+      return slice.reduce(0, +) / Double(slice.count)
+    }
+    guard let low = buckets.min(), let high = buckets.max(), high > low else {
+      return buckets.map { _ in 0.6 }
+    }
+    return buckets.map { 0.15 + 0.85 * ($0 - low) / (high - low) }
+  }
+}
+
+/// NIP-10 thread position of a kind-1 reply, read from its `e` tags: marked
+/// `root`/`reply` tags first, then the deprecated positional form.
+enum NIP10ReplyReferences {
+  /// The note this one directly answers.
+  static func parent(in tags: [NostrTag]) -> NostrEventReference? {
+    let eventTags = threadTags(in: tags)
+    let tag = eventTags.first { marker(in: $0) == "reply" }
+      ?? eventTags.first { marker(in: $0) == "root" }.flatMap { root in
+        eventTags.contains { marker(in: $0) != nil } ? root : nil
+      }
+      ?? eventTags.last
+    return tag.flatMap(reference(from:))
+  }
+
+  /// The note that started the thread.
+  static func root(in tags: [NostrTag]) -> NostrEventReference? {
+    let eventTags = threadTags(in: tags)
+    let tag = eventTags.first { marker(in: $0) == "root" } ?? eventTags.first
+    return tag.flatMap(reference(from:))
+  }
+
+  private static func threadTags(in tags: [NostrTag]) -> [NostrTag] {
+    tags.filter { $0.id.lowercased() == "e" && marker(in: $0) != "mention" }
+  }
+
+  private static func marker(in tag: NostrTag) -> String? {
+    guard tag.values.count > 2 else { return nil }
+    let value = tag.values[2].lowercased()
+    return value.isEmpty ? nil : value
+  }
+
+  private static func reference(from tag: NostrTag) -> NostrEventReference? {
+    guard let id = tag.values.first?.lowercased(), id.count == 64 else { return nil }
+    let relayHint = tag.values.count > 1 ? tag.values[1] : ""
+    let publicKey = tag.values.count > 3 ? tag.values[3].lowercased() : ""
+    return NostrEventReference(
+      id: id,
+      relayHints: relayHint.isEmpty ? [] : [relayHint],
+      kind: 1,
+      publicKey: publicKey.count == 64 ? publicKey : nil
+    )
+  }
+}
+
 struct NostrTag: Hashable, Sendable {
   let id: String
   let values: [String]
@@ -743,6 +1350,23 @@ struct NostrTag: Hashable, Sendable {
   init(eventTag: EventTag) {
     self.id = eventTag.id
     self.values = eventTag.otherInformation
+  }
+
+  /// Tags as JSON arrays (`[["e","…"],…]`) for the cache.
+  static func encoded(_ tags: [NostrTag]) -> String {
+    guard !tags.isEmpty,
+      let data = try? JSONSerialization.data(withJSONObject: tags.map { [$0.id] + $0.values })
+    else { return "" }
+    return String(decoding: data, as: UTF8.self)
+  }
+
+  static func decoded(_ text: String) -> [NostrTag] {
+    guard !text.isEmpty,
+      let arrays = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [[String]]
+    else { return [] }
+    return arrays.compactMap { array in
+      array.first.map { NostrTag(id: $0, values: Array(array.dropFirst())) }
+    }
   }
 }
 
@@ -761,6 +1385,8 @@ struct FeedItem: Identifiable, Hashable, Sendable {
   let isSensitiveContent: Bool
   let sensitiveContentReason: String
   let repost: FeedRepost?
+  /// The event's kind (the reposted event's, for reposts); see `FeedEventKind`.
+  private(set) var kind = 1
 
   var actorPublicKey: String {
     repost?.publicKey ?? pubkey
@@ -773,7 +1399,8 @@ struct FeedItem: Identifiable, Hashable, Sendable {
 
   var isReply: Bool {
     guard repost == nil else { return false }
-    return replyTo?.isEmpty == false || rootEventId?.isEmpty == false
+    return FeedEventKind.replies.contains(kind)
+      || replyTo?.isEmpty == false || rootEventId?.isEmpty == false
   }
 
   init(
@@ -845,11 +1472,12 @@ struct FeedItem: Identifiable, Hashable, Sendable {
 
   init?(networkEvent event: Event, includeReplies: Bool = false) {
     switch event.kind {
-    case .textNote:
+    case _ where FeedEventKind.content.contains(event.kind.integerValue):
       guard TextNoteFeedPolicy.accepts(content: event.content) else { return nil }
       self.init(textNoteEvent: event)
+      self.kind = event.kind.integerValue
       guard includeReplies || isEligibleForFeed else { return nil }
-    case .custom(let kind) where kind == 6:
+    case .custom(let kind) where FeedEventKind.reposts.contains(kind):
       guard let originalEvent = RRepost.embeddedTextNoteEvent(from: event),
         TextNoteFeedPolicy.accepts(content: originalEvent.content)
       else {
@@ -862,7 +1490,8 @@ struct FeedItem: Identifiable, Hashable, Sendable {
   }
 
   init(repostEvent: Event, originalEvent: Event) {
-    let originalItem = FeedItem(textNoteEvent: originalEvent)
+    var originalItem = FeedItem(textNoteEvent: originalEvent)
+    originalItem.kind = originalEvent.kind.integerValue
     let timestamp = Int64(repostEvent.createdAt.timestamp)
     self.init(
       id: repostEvent.id,
@@ -880,6 +1509,7 @@ struct FeedItem: Identifiable, Hashable, Sendable {
       sensitiveContentReason: originalItem.sensitiveContentReason,
       repost: FeedRepost(repostEvent: repostEvent)
     )
+    kind = originalItem.kind
   }
 
   init(textNote: RTextNote) {
@@ -891,13 +1521,14 @@ struct FeedItem: Identifiable, Hashable, Sendable {
       eventCreatedAt: textNote.createdAt,
       createdAtTimestamp: Int64(textNote.createdAt.timeIntervalSince1970),
       content: textNote.content,
-      tags: textNote.taggedHashtags.map { NostrTag(id: "t", values: [$0]) },
+      tags: textNote.feedTags,
       replyTo: textNote.replyEventId.isEmpty ? textNote.reply?.eventId : textNote.replyEventId,
       rootEventId: textNote.rootEventId.isEmpty ? textNote.rootReply?.eventId : textNote.rootEventId,
       hashtags: textNote.taggedHashtags,
       isSensitiveContent: textNote.isSensitiveContent,
       sensitiveContentReason: textNote.sensitiveContentReason
     )
+    kind = textNote.kind
   }
 
   init?(repost: RRepost) {
@@ -914,7 +1545,7 @@ struct FeedItem: Identifiable, Hashable, Sendable {
       eventCreatedAt: textNote.createdAt,
       createdAtTimestamp: Int64(repost.createdAt.timeIntervalSince1970),
       content: textNote.content,
-      tags: textNote.taggedHashtags.map { NostrTag(id: "t", values: [$0]) },
+      tags: textNote.feedTags,
       replyTo: textNote.replyEventId.isEmpty ? textNote.reply?.eventId : textNote.replyEventId,
       rootEventId: textNote.rootEventId.isEmpty ? textNote.rootReply?.eventId : textNote.rootEventId,
       hashtags: textNote.taggedHashtags,
@@ -922,6 +1553,7 @@ struct FeedItem: Identifiable, Hashable, Sendable {
       sensitiveContentReason: textNote.sensitiveContentReason,
       repost: FeedRepost(repost: repost)
     )
+    kind = textNote.kind
   }
 
   init(summary: PersistedTextNoteSummary) {
@@ -933,7 +1565,7 @@ struct FeedItem: Identifiable, Hashable, Sendable {
       eventCreatedAt: summary.eventCreatedAt,
       createdAtTimestamp: Int64(summary.createdAt.timeIntervalSince1970),
       content: summary.content,
-      tags: summary.hashtags.map { NostrTag(id: "t", values: [$0]) },
+      tags: summary.tags.isEmpty ? summary.hashtags.map { NostrTag(id: "t", values: [$0]) } : summary.tags,
       replyTo: summary.replyEventId,
       rootEventId: nil,
       hashtags: summary.hashtags,
@@ -941,6 +1573,7 @@ struct FeedItem: Identifiable, Hashable, Sendable {
       sensitiveContentReason: summary.sensitiveContentReason,
       repost: summary.repost
     )
+    kind = summary.kind
   }
 
   var sensitiveContentLabel: String {
@@ -1042,6 +1675,16 @@ class RTextNote {
   var sensitiveContentReason: String = ""
   var lastProfileFetchDate: Date?
   var taggedHashtagsText: String = ""
+  /// The event kind (see `FeedEventKind`); rows saved before this was kept are notes.
+  var kind: Int = 1
+  /// All tags, as `NostrTag.encoded`; empty for rows saved before tags were kept.
+  var tagsText: String = ""
+
+  /// Stored tags, or the hashtags for rows saved before tags were kept.
+  var feedTags: [NostrTag] {
+    let tags = NostrTag.decoded(tagsText)
+    return tags.isEmpty ? taggedHashtags.map { NostrTag(id: "t", values: [$0]) } : tags
+  }
 
   init(
     eventId: String,
@@ -1056,8 +1699,12 @@ class RTextNote {
     isSensitiveContent: Bool = false,
     sensitiveContentReason: String = "",
     lastProfileFetchDate: Date? = nil,
-    taggedHashtagsText: String = ""
+    taggedHashtagsText: String = "",
+    kind: Int = 1,
+    tagsText: String = ""
   ) {
+    self.kind = kind
+    self.tagsText = tagsText
     self.eventId = eventId
     self.publicKey = publicKey
     self.content = content
@@ -1208,7 +1855,9 @@ extension RTextNote {
       replyEventId: replyTargets.reply,
       isSensitiveContent: sensitiveWarning.isSensitive,
       sensitiveContentReason: sensitiveWarning.reason,
-      taggedHashtagsText: hashtags(from: event).joined(separator: " ")
+      taggedHashtagsText: hashtags(from: event).joined(separator: " "),
+      kind: event.kind.integerValue,
+      tagsText: NostrTag.encoded(event.tags.map(NostrTag.init(eventTag:)))
     )
   }
 
@@ -1280,7 +1929,7 @@ extension RRepost {
   static func embeddedTextNoteEvent(from repostEvent: Event) -> Event? {
     guard let data = repostEvent.content.data(using: .utf8),
       let event = try? JSONDecoder().decode(Event.self, from: data),
-      event.kind == .textNote
+      FeedEventKind.content.contains(event.kind.integerValue)
     else {
       return nil
     }

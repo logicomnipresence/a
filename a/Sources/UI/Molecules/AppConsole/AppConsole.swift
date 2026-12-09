@@ -120,8 +120,18 @@ final class ForegroundActivityNotificationCenter: ObservableObject {
       .filter { $0.createdAtTimestamp >= foregroundStartedAtTimestamp }
       .sorted { $0.createdAt < $1.createdAt }
 
+    var newItems: [ActivityItem] = []
     for item in eligibleItems where rememberDelivery(id: item.id) {
-      queuedItems.append(item)
+      newItems.append(item)
+    }
+    queuedItems += newItems
+    // A new follower or zapper is rarely in the profile cache yet: fetch
+    // their profile now, so the banner can show their name and picture.
+    if let nostrData, !newItems.isEmpty {
+      let actors = Set(newItems.map { $0.actorPublicKey.lowercased() })
+      Task {
+        await AuthorProfileRefresher.shared.refresh(publicKeys: actors, nostrData: nostrData)
+      }
     }
     if queuedItems.count > maximumQueuedItems {
       queuedItems.removeFirst(queuedItems.count - maximumQueuedItems)
@@ -170,6 +180,20 @@ struct ForegroundActivityBanner: View {
   let onOpen: () -> Void
   let onDismiss: () -> Void
 
+  /// The actor's stored profile, read live: it usually arrives after the
+  /// notification itself.
+  @Query private var actorProfiles: [RUserProfile]
+
+  init(item: ActivityItem, onOpen: @escaping () -> Void, onDismiss: @escaping () -> Void) {
+    self.item = item
+    self.onOpen = onOpen
+    self.onDismiss = onDismiss
+    let actor = item.actorPublicKey.lowercased()
+    var descriptor = FetchDescriptor<RUserProfile>(predicate: #Predicate { $0.publicKey == actor })
+    descriptor.fetchLimit = 1
+    _actorProfiles = Query(descriptor)
+  }
+
   var body: some View {
     HStack(spacing: 10) {
       Button(action: onOpen) {
@@ -215,13 +239,17 @@ struct ForegroundActivityBanner: View {
   }
 
   private var title: String {
-    item.actorName.isValidName()
+    if let name = actorProfiles.first?.name, name.isValidName() { return name }
+    return item.actorName.isValidName()
       ? item.actorName
       : (bech32_pubkey(item.actorPublicKey) ?? item.actorPublicKey).accordionString(index: 10)
   }
 
   private var avatarURL: URL? {
-    let picture = item.actorPicture.trimmingCharacters(in: .whitespacesAndNewlines)
+    let stored = actorProfiles.first?.picture.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let picture = stored.isEmpty
+      ? item.actorPicture.trimmingCharacters(in: .whitespacesAndNewlines)
+      : stored
     guard !picture.isEmpty, let url = URL(string: picture), url.scheme != nil else { return nil }
     return url
   }

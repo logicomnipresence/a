@@ -294,6 +294,38 @@ final class MediaUploadProviderTests: XCTestCase {
     XCTAssertEqual(metadata.lud16, "alice@example.com")
   }
 
+  func testProfileMetadataKeepsBannerAndItsNIP92Description() throws {
+    let bannerURL = "https://cdn.example.com/banner.jpg"
+    let draft = NIP01.profileMetadata(
+      name: "alice",
+      about: "hello",
+      picture: nil,
+      banner: bannerURL,
+      bannerAlt: "Mountains at dusk"
+    )
+    let metadata = try JSONDecoder().decode(
+      NostrProfileMetadata.self,
+      from: XCTUnwrap(draft.content.data(using: .utf8))
+    )
+
+    XCTAssertEqual(metadata.banner, bannerURL)
+    XCTAssertTrue(draft.nips.contains(.nip92))
+    XCTAssertEqual(ProfileImageMetadata.alt(for: bannerURL, in: draft.tags), "Mountains at dusk")
+    XCTAssertEqual(ProfileImageMetadata.alt(for: "https://other.example/x.jpg", in: draft.tags), "")
+  }
+
+  func testProfileMetadataWithoutBannerAltAddsNoTags() {
+    let draft = NIP01.profileMetadata(
+      name: "alice",
+      about: "",
+      picture: nil,
+      banner: "https://cdn.example.com/banner.jpg"
+    )
+
+    XCTAssertTrue(draft.tags.isEmpty)
+    XCTAssertFalse(draft.nips.contains(.nip92))
+  }
+
   func testProfileImagePreparationUsesTheSmallerAvatarBudget() async throws {
     let sourceURL = FileManager.default.temporaryDirectory
       .appendingPathComponent(UUID().uuidString)

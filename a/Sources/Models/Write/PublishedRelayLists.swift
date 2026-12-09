@@ -804,6 +804,22 @@ enum PublishedRelayListStore {
     )
   }
 
+  /// The relays an author reads from (NIP-65 `read` or unmarked): where
+  /// replies and mentions addressed to them are sent.
+  static func currentReadURLs(
+    ownerPublicKey: String,
+    modelContainer: ModelContainer
+  ) -> [URL] {
+    let context = ModelContext(modelContainer)
+    let events = events(
+      ownerPublicKey: ownerPublicKey,
+      kind: PublishedRelayListPolicy.outboxKind,
+      in: context
+    )
+    return PublishedRelayListPolicy.currentAd(in: events, kind: PublishedRelayListPolicy.outboxKind)?
+      .urls(for: .read) ?? []
+  }
+
   static func currentWriteURLs(
     ownerPublicKey: String,
     modelContainer: ModelContainer
@@ -1131,6 +1147,18 @@ enum PublishedRelayListHarvester {
   }
 }
 
+extension URLRequest {
+  /// A relay WebSocket request without permessage-deflate. URLSession
+  /// negotiates compression by default but fails with "Protocol error" on the
+  /// second compressed frame from common relays (e.g. strfry), so a query
+  /// would end after its first event. An empty extensions header opts out.
+  static func nostrRelayWebSocket(_ url: URL) -> URLRequest {
+    var request = URLRequest(url: url)
+    request.setValue("", forHTTPHeaderField: "Sec-WebSocket-Extensions")
+    return request
+  }
+}
+
 /// One REQ against one relay, closed at EOSE, CLOSED or timeout. Only events
 /// whose id and signature verify are returned.
 enum NostrOneShotQuery {
@@ -1145,13 +1173,44 @@ enum NostrOneShotQuery {
     else {
       return (false, [])
     }
-    let subscriptionID = subscription.id
+    return await run(
+      requestMessage: requestMessage,
+      closeMessage: closeMessage,
+      subscriptionID: subscription.id,
+      relayURL: relayURL,
+      timeout: timeout
+    )
+  }
 
-    return await withCheckedContinuation { continuation in
+  /// For filters `EventFilter` cannot express, such as `#d` for addressable
+  /// events. `filterJSON` is one filter object.
+  static func events(
+    matchingFilterJSON filterJSON: String,
+    from relayURL: URL,
+    timeout: TimeInterval
+  ) async -> (didComplete: Bool, events: [Event]) {
+    let subscriptionID = UUID().uuidString
+    return await run(
+      requestMessage: "[\"REQ\",\"\(subscriptionID)\",\(filterJSON)]",
+      closeMessage: "[\"CLOSE\",\"\(subscriptionID)\"]",
+      subscriptionID: subscriptionID,
+      relayURL: relayURL,
+      timeout: timeout
+    )
+  }
+
+  private static func run(
+    requestMessage: String,
+    closeMessage: String,
+    subscriptionID: String,
+    relayURL: URL,
+    timeout: TimeInterval
+  ) async -> (didComplete: Bool, events: [Event]) {
+    await withCheckedContinuation { continuation in
       DispatchQueue.global(qos: .utility).async {
 
         let session = URLSession(configuration: .default)
-        let webSocketTask = session.webSocketTask(with: relayURL)
+        let webSocketTask = session.webSocketTask(with: .nostrRelayWebSocket(relayURL))
         let stateQueue = DispatchQueue(label: "nostr.one-shot.\(UUID().uuidString)")
         var didFinish = false
         var eventsByID: [String: Event] = [:]
@@ -1203,6 +1262,11 @@ enum NostrOneShotQuery {
           }
         }
 
+        // The deadline covers connecting too: a relay that never completes the
+        // handshake would otherwise hold the query until URLSession gives up.
+        stateQueue.asyncAfter(deadline: .now() + timeout) {
+          finish(didComplete: false)
+        }
         webSocketTask.resume()
         webSocketTask.send(.string(requestMessage)) { error in
           stateQueue.async {
@@ -1212,9 +1276,6 @@ enum NostrOneShotQuery {
               return
             }
             receiveNext()
-            stateQueue.asyncAfter(deadline: .now() + timeout) {
-              finish(didComplete: false)
-            }
           }
         }
       }
@@ -1266,38 +1327,93 @@ enum AuthorOutboxLookup {
     modelContainer: ModelContainer
   ) async -> Event? {
     let excluded = Set(excludingRelayURLs.map { $0.absoluteString.lowercased() })
-    var candidates = Array(hintRelayURLs.prefix(maximumWriteRelays))
-    if let authorPublicKey {
-      candidates += await writeRelayURLs(
-        for: authorPublicKey,
-        discoveryRelayURLs: discoveryRelayURLs,
-        modelContainer: modelContainer
-      )
-    }
-    let relays = PublishedRelayListPolicy.uniqueURLs(candidates)
+    let hintRelays = PublishedRelayListPolicy.uniqueURLs(Array(hintRelayURLs.prefix(maximumWriteRelays)))
       .filter { !excluded.contains($0.absoluteString.lowercased()) }
-    guard !relays.isEmpty else { return nil }
 
-    return await withTaskGroup(of: Event?.self) { group in
-      for relayURL in relays {
-        group.addTask {
-          await NostrOneShotQuery.events(
+    // Hint relays are asked at once; the author's write relays join as soon as
+    // they are known. The first matching event wins; slow or unreachable
+    // relays no longer hold the answer until their timeout.
+    return await withCheckedContinuation { continuation in
+      let race = FirstResultRace<Event>(continuation: continuation)
+      let asked = RelaySet(hintRelays)
+
+      @Sendable func ask(_ relayURL: URL) {
+        race.begin()
+        Task {
+          let event = await NostrOneShotQuery.events(
             matching: EventFilter(ids: [eventID], limit: 1),
             from: relayURL,
             timeout: requestTimeout
           )
           .events
           .first { $0.id == eventID && (authorPublicKey == nil || $0.publicKey == authorPublicKey) }
+          race.offer(event)
         }
       }
-      for await event in group {
-        if let event {
-          group.cancelAll()
-          return event
+
+      race.begin()  // setup, settled below
+      hintRelays.forEach(ask)
+
+      if let authorPublicKey {
+        race.begin()
+        Task { @MainActor in
+          let writeRelays = await writeRelayURLs(
+            for: authorPublicKey,
+            discoveryRelayURLs: discoveryRelayURLs,
+            modelContainer: modelContainer
+          )
+          for relayURL in writeRelays
+          where !excluded.contains(relayURL.absoluteString.lowercased()) && asked.insert(relayURL) {
+            ask(relayURL)
+          }
+          race.offer(nil)
         }
       }
-      return nil
+      race.offer(nil)
     }
+  }
+}
+
+/// Relay URLs already queried, compared case-insensitively.
+private final class RelaySet: @unchecked Sendable {
+  private let lock = NSLock()
+  private var keys: Set<String>
+
+  init(_ urls: [URL]) {
+    keys = Set(urls.map { $0.absoluteString.lowercased() })
+  }
+
+  func insert(_ url: URL) -> Bool {
+    lock.withLock { keys.insert(url.absoluteString.lowercased()).inserted }
+  }
+}
+
+/// Resumes with the first non-nil result, or nil once every begun source has
+/// answered. Unlike a task group, it returns without waiting for the rest.
+final class FirstResultRace<Value>: @unchecked Sendable {
+  private let lock = NSLock()
+  private var pending = 0
+  private var continuation: CheckedContinuation<Value?, Never>?
+
+  init(continuation: CheckedContinuation<Value?, Never>) {
+    self.continuation = continuation
+  }
+
+  /// Call before starting a source; each source calls `offer` exactly once.
+  func begin() {
+    lock.withLock { pending += 1 }
+  }
+
+  func offer(_ value: Value?) {
+    lock.lock()
+    pending -= 1
+    guard let continuation, value != nil || pending <= 0 else {
+      lock.unlock()
+      return
+    }
+    self.continuation = nil
+    lock.unlock()
+    continuation.resume(returning: value)
   }
 }
 
@@ -1414,7 +1530,7 @@ enum AuthorOutboxFeed {
           let result = await NostrOneShotQuery.events(
             matching: EventFilter(
               authors: relayGroup.authors,
-              eventKinds: [.textNote, .custom(6)],
+              eventKinds: FeedEventKind.requested.map { $0 == 1 ? .textNote : .custom($0) },
               until: timestamp,
               limit: limit
             ),
@@ -1470,15 +1586,47 @@ enum AuthorOutboxFeed {
     )
     guard !discoveryRelays.isEmpty else { return }
 
-    let chunks = stride(from: 0, to: staleAuthors.count, by: discoveryAuthorChunkSize).map {
-      Array(staleAuthors[$0..<min($0 + discoveryAuthorChunkSize, staleAuthors.count)])
+    // Authors with a stored list can be served now; only those without one
+    // are worth waiting for.
+    let authorsWithoutList = Set(staleAuthors.filter {
+      PublishedRelayListStore.currentWriteURLs(ownerPublicKey: $0, modelContainer: modelContainer)
+        .isEmpty
+    })
+    let discovery = Task { @MainActor in
+      await discoverRelayLists(
+        authors: staleAuthors,
+        relays: discoveryRelays,
+        waitingFor: authorsWithoutList,
+        modelContainer: modelContainer
+      )
     }
-    let discovery = await withTaskGroup(
-      of: (didComplete: Bool, events: [PublishedRelayListEvent]).self
-    ) { group in
-      for relayURL in discoveryRelays {
+    guard !authorsWithoutList.isEmpty else { return }
+    await discovery.value
+  }
+
+  /// Queries every discovery relay and stores what each one returns as it
+  /// arrives. Returns once every author in `waitingFor` has a list, or every
+  /// query has finished, rather than waiting for the slowest relay.
+  @MainActor
+  private static func discoverRelayLists(
+    authors: [String],
+    relays: [URL],
+    waitingFor neededAuthors: Set<String>,
+    modelContainer: ModelContainer
+  ) async {
+    let chunks = stride(from: 0, to: authors.count, by: discoveryAuthorChunkSize).map {
+      Array(authors[$0..<min($0 + discoveryAuthorChunkSize, authors.count)])
+    }
+    let progress = DiscoveryProgress(remaining: relays.count * chunks.count, missing: neededAuthors)
+    guard progress.remaining > 0 else { return }
+
+    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+      progress.continuation = continuation
+      progress.resumeIfDone()
+
+      for relayURL in relays {
         for chunk in chunks {
-          group.addTask {
+          Task { @MainActor in
             let result = await NostrOneShotQuery.events(
               matching: EventFilter(
                 authors: chunk,
@@ -1489,33 +1637,160 @@ enum AuthorOutboxFeed {
               timeout: requestTimeout
             )
             let expectedAuthors = Set(chunk)
-            return (
-              result.didComplete,
-              result.events
-                .filter { expectedAuthors.contains($0.publicKey.lowercased()) }
-                .compactMap(PublishedRelayListPolicy.parsedEvent(from:))
-            )
+            let events = result.events
+              .filter { expectedAuthors.contains($0.publicKey.lowercased()) }
+              .compactMap(PublishedRelayListPolicy.parsedEvent(from:))
+
+            if !events.isEmpty {
+              try? PublishedRelayListStore.persist(events, in: ModelContext(modelContainer))
+            }
+            if result.didComplete {
+              let discoveredAt = Date()
+              for author in chunk { lastDiscoveryDates[author] = discoveredAt }
+            }
+            progress.missing.subtract(events.map { $0.publicKey.lowercased() })
+            progress.remaining -= 1
+            progress.resumeIfDone()
           }
         }
       }
+    }
+  }
 
-      var eventsByID: [String: PublishedRelayListEvent] = [:]
-      var didComplete = false
-      for await result in group {
-        didComplete = didComplete || result.didComplete
-        for event in result.events { eventsByID[event.eventID] = event }
+  @MainActor
+  private final class DiscoveryProgress {
+    var remaining: Int
+    var missing: Set<String>
+    var continuation: CheckedContinuation<Void, Never>?
+
+    init(remaining: Int, missing: Set<String>) {
+      self.remaining = remaining
+      self.missing = missing
+    }
+
+    func resumeIfDone() {
+      guard remaining == 0 || missing.isEmpty, let continuation else { return }
+      self.continuation = nil
+      continuation.resume()
+    }
+  }
+}
+
+/// Looks up a NIP-23 article (or any addressable event) by its `naddr`
+/// coordinate: relay hints, the author's write relays, then this device's
+/// relays, keeping the newest version. Results are remembered for the session.
+@MainActor
+enum NostrArticleLookup {
+  static func cachedArticle(for reference: NostrAddressReference) -> NostrArticle? {
+    NostrAddressLookup.cachedEvent(for: reference).flatMap(NostrArticle.init(event:))
+  }
+
+  static func fetch(
+    _ reference: NostrAddressReference,
+    activeRelayURLs: [URL],
+    modelContainer: ModelContainer
+  ) async -> NostrArticle? {
+    await NostrAddressLookup.fetch(reference, activeRelayURLs: activeRelayURLs, modelContainer: modelContainer)
+      .flatMap(NostrArticle.init(event:))
+  }
+}
+
+/// The latest version of an addressable event (`naddr`), from its relay
+/// hints, its author's write relays and this device's relays.
+@MainActor
+enum NostrAddressLookup {
+  private static let requestTimeout: TimeInterval = 6
+  private static var cache: [String: Event] = [:]
+
+  static func cachedEvent(for reference: NostrAddressReference) -> Event? {
+    cache[reference.coordinate]
+  }
+
+  static func cachedSummary(for reference: NostrAddressReference) -> NostrAddressableSummary? {
+    cachedEvent(for: reference).map(NostrAddressableSummary.init(event:))
+  }
+
+  static func fetch(
+    _ reference: NostrAddressReference,
+    activeRelayURLs: [URL],
+    modelContainer: ModelContainer
+  ) async -> Event? {
+    if let cached = cache[reference.coordinate] { return cached }
+
+    var candidates = reference.relayHints.compactMap(PublishedRelayListPolicy.normalizedRelayURL)
+    candidates += await AuthorOutboxLookup.writeRelayURLs(
+      for: reference.publicKey,
+      discoveryRelayURLs: activeRelayURLs,
+      modelContainer: modelContainer
+    )
+    candidates += activeRelayURLs
+    let relays = Array(PublishedRelayListPolicy.uniqueURLs(candidates).prefix(8))
+    guard !relays.isEmpty, let filterJSON = reference.filterJSON else { return nil }
+
+    let events = await withTaskGroup(of: [Event].self) { group in
+      for relayURL in relays {
+        group.addTask {
+          await NostrOneShotQuery.events(
+            matchingFilterJSON: filterJSON,
+            from: relayURL,
+            timeout: requestTimeout
+          ).events
+        }
       }
-      return (didComplete, Array(eventsByID.values))
+      var events: [Event] = []
+      for await relayEvents in group {
+        events += relayEvents
+        // Replaceable: a newer version may exist, but one answer is enough to
+        // show the card without waiting for slow relays.
+        if !events.isEmpty {
+          group.cancelAll()
+          break
+        }
+      }
+      return events
     }
 
-    if !discovery.1.isEmpty {
-      try? PublishedRelayListStore.persist(
-        discovery.1,
-        in: ModelContext(modelContainer)
-      )
+    let event = events
+      .filter { reference.matches($0) }
+      .max { $0.createdAt.timestamp < $1.createdAt.timestamp }
+    if let event {
+      cache[reference.coordinate] = event
     }
-    if discovery.0 {
-      for author in staleAuthors { lastDiscoveryDates[author] = now }
+    return event
+  }
+}
+
+/// Responses (kind 1018) to a NIP-88 poll, from the poll's own relays and
+/// this device's, merged by id.
+enum NostrPollLookup {
+  private static let requestTimeout: TimeInterval = 6
+  private static let maximumRelays = 8
+
+  static func responses(to poll: NostrPoll, activeRelayURLs: [URL]) async -> [Event] {
+    let hinted = poll.relayHints.compactMap(PublishedRelayListPolicy.normalizedRelayURL)
+    let relays = Array(PublishedRelayListPolicy.uniqueURLs(hinted.prefix(4) + activeRelayURLs).prefix(maximumRelays))
+    let filter: [String: Any] = ["kinds": [NostrPoll.responseKind], "#e": [poll.id], "limit": 500]
+    guard !relays.isEmpty,
+      let data = try? JSONSerialization.data(withJSONObject: filter),
+      let filterJSON = String(data: data, encoding: .utf8)
+    else { return [] }
+
+    let batches = await withTaskGroup(of: [Event].self) { group in
+      for relayURL in relays {
+        group.addTask {
+          await NostrOneShotQuery.events(
+            matchingFilterJSON: filterJSON,
+            from: relayURL,
+            timeout: requestTimeout
+          ).events
+        }
+      }
+      var all: [[Event]] = []
+      for await batch in group { all.append(batch) }
+      return all
     }
+    var byID: [String: Event] = [:]
+    for event in batches.joined() { byID[event.id] = event }
+    return Array(byID.values)
   }
 }

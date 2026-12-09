@@ -1678,28 +1678,57 @@ private extension VerticalAlignment {
   static let voiceMessageFooterBaseline = VerticalAlignment(VoiceMessageFooterBaseline.self)
 }
 
-private struct VoiceMessagePlayer: View {
+/// Also plays NIP-A0 voice messages in notes, where the waveform comes from
+/// the event's `imeta` tag instead of the (remote) file.
+struct VoiceMessagePlayer: View {
   let url: URL
+  private let controlColor: Color
+  /// A tap on the waveform (a drag still seeks), e.g. to open the post.
+  private let onWaveformTap: (() -> Void)?
   @StateObject private var playback: VoiceMessagePlaybackController
 
-  init(url: URL) {
+  init(
+    url: URL,
+    knownWaveform: VoiceMessageWaveform? = nil,
+    controlColor: Color = .accentColor,
+    onWaveformTap: (() -> Void)? = nil
+  ) {
     self.url = url
+    self.controlColor = controlColor
+    self.onWaveformTap = onWaveformTap
     _playback = StateObject(
-      wrappedValue: VoiceMessagePlaybackController(url: url)
+      wrappedValue: VoiceMessagePlaybackController(url: url, knownWaveform: knownWaveform)
     )
+  }
+
+  /// A player driven by an existing controller (previews and tests).
+  init(controller: VoiceMessagePlaybackController, url: URL, controlColor: Color = .accentColor) {
+    self.url = url
+    self.controlColor = controlColor
+    self.onWaveformTap = nil
+    _playback = StateObject(wrappedValue: controller)
   }
 
   var body: some View {
     HStack(alignment: .voiceWaveformCenter, spacing: 10) {
       Button(action: playback.togglePlayback) {
-        Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
-          .font(.system(size: 20, weight: .semibold))
-          .frame(width: 38, height: 38)
-          .contentShape(Circle())
+        Group {
+          if playback.isLoading {
+            ProgressView()
+              .tint(controlColor)
+          } else {
+            Image(systemName: playButtonSymbol)
+              .font(.system(size: 20, weight: .semibold))
+          }
+        }
+        .frame(width: 38, height: 38)
+        .contentShape(Circle())
       }
       .buttonStyle(.plain)
-      .foregroundStyle(controlColor)
-      .accessibilityLabel(playback.isPlaying ? "Pause Voice Message" : "Play Voice Message")
+      // Retry keeps the theme color; only an unplayable format is grayed out.
+      .foregroundStyle(playback.failure?.canRetry == false ? Color.secondary : controlColor)
+      .disabled(playback.failure?.canRetry == false)
+      .accessibilityLabel(playButtonAccessibilityLabel)
       .alignmentGuide(.voiceWaveformCenter) { $0[VerticalAlignment.center] }
 
       VStack(alignment: .leading, spacing: 3) {
@@ -1709,14 +1738,14 @@ private struct VoiceMessagePlayer: View {
           color: controlColor,
           currentTime: playback.currentTime,
           duration: playback.duration,
-          onSeek: playback.seek
+          onSeek: playback.seek,
+          onTap: onWaveformTap
         )
         .frame(height: 30)
+        .opacity(playback.failure?.canRetry == false ? 0.4 : 1)
         .alignmentGuide(.voiceWaveformCenter) { $0[VerticalAlignment.center] }
 
-        Text(VoiceMessagePlaybackTime.string(displayedTime))
-          .font(.caption2.monospacedDigit())
-          .foregroundStyle(secondaryControlColor)
+        footer
           .alignmentGuide(.voiceMessageFooterBaseline) { $0[.lastTextBaseline] }
       }
     }
@@ -1729,12 +1758,47 @@ private struct VoiceMessagePlayer: View {
     }
   }
 
-  private var displayedTime: TimeInterval {
-    playback.isPlaying ? playback.currentTime : playback.duration
+  @ViewBuilder
+  private var footer: some View {
+    if let failure = playback.failure {
+      HStack(spacing: 6) {
+        Text(failure.message)
+          .foregroundStyle(secondaryControlColor)
+        // Safari decodes formats AVPlayer can't (WebM/Opus from web clients).
+        if failure == .unsupportedFormat, ["http", "https"].contains(url.scheme?.lowercased()) {
+          Link("Open in Browser", destination: url)
+            .fontWeight(.semibold)
+            .foregroundStyle(controlColor)
+        }
+      }
+      .font(.caption2)
+      .lineLimit(1)
+      .minimumScaleFactor(0.8)
+    } else {
+      Text(VoiceMessagePlaybackTime.string(displayedTime))
+        .font(.caption2.monospacedDigit())
+        .foregroundStyle(secondaryControlColor)
+    }
   }
 
-  private var controlColor: Color {
-    .accentColor
+  private var playButtonSymbol: String {
+    switch playback.failure {
+    case .some(let failure) where failure.canRetry: "arrow.clockwise"
+    case .some: "exclamationmark.triangle.fill"
+    case .none: playback.isPlaying ? "pause.fill" : "play.fill"
+    }
+  }
+
+  private var playButtonAccessibilityLabel: String {
+    switch playback.failure {
+    case .some(let failure) where failure.canRetry: "Retry Voice Message, \(failure.message)"
+    case .some(let failure): "Voice Message, \(failure.message)"
+    case .none: playback.isPlaying ? "Pause Voice Message" : "Play Voice Message"
+    }
+  }
+
+  private var displayedTime: TimeInterval {
+    playback.isPlaying ? playback.currentTime : playback.duration
   }
 
   private var secondaryControlColor: Color {
@@ -1825,6 +1889,7 @@ private struct VoiceMessageWaveformView: View {
   let currentTime: TimeInterval
   let duration: TimeInterval
   let onSeek: (Double) -> Void
+  var onTap: (() -> Void)?
 
   var body: some View {
     GeometryReader { proxy in
@@ -1856,7 +1921,7 @@ private struct VoiceMessageWaveformView: View {
       }
       .contentShape(Rectangle())
       .overlay {
-        VoiceMessageHorizontalSeekGesture(onSeek: onSeek)
+        VoiceMessageHorizontalSeekGesture(onSeek: onSeek, onTap: onTap)
       }
     }
     .accessibilityElement()
@@ -1884,9 +1949,12 @@ private struct VoiceMessageWaveformView: View {
 // gesture before it begins unless horizontal movement clearly dominates.
 private struct VoiceMessageHorizontalSeekGesture: UIViewRepresentable {
   let onSeek: (Double) -> Void
+  /// Taps land on this UIKit view, not on SwiftUI gestures of its ancestors,
+  /// so a tap action has to be recognized here.
+  var onTap: (() -> Void)?
 
   func makeCoordinator() -> Coordinator {
-    Coordinator(onSeek: onSeek)
+    Coordinator(onSeek: onSeek, onTap: onTap)
   }
 
   func makeUIView(context: Context) -> UIView {
@@ -1903,21 +1971,37 @@ private struct VoiceMessageHorizontalSeekGesture: UIViewRepresentable {
     recognizer.cancelsTouchesInView = false
     recognizer.delaysTouchesBegan = false
     view.addGestureRecognizer(recognizer)
+
+    let tap = UITapGestureRecognizer(
+      target: context.coordinator,
+      action: #selector(Coordinator.handleTap(_:))
+    )
+    tap.delegate = context.coordinator
+    view.addGestureRecognizer(tap)
     return view
   }
 
   func updateUIView(_ uiView: UIView, context: Context) {
     context.coordinator.onSeek = onSeek
+    context.coordinator.onTap = onTap
   }
 
   final class Coordinator: NSObject, UIGestureRecognizerDelegate {
     var onSeek: (Double) -> Void
+    var onTap: (() -> Void)?
 
-    init(onSeek: @escaping (Double) -> Void) {
+    init(onSeek: @escaping (Double) -> Void, onTap: (() -> Void)?) {
       self.onSeek = onSeek
+      self.onTap = onTap
+    }
+
+    @objc func handleTap(_ recognizer: UITapGestureRecognizer) {
+      guard recognizer.state == .ended else { return }
+      onTap?()
     }
 
     func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+      if gestureRecognizer is UITapGestureRecognizer { return onTap != nil }
       guard let pan = gestureRecognizer as? UIPanGestureRecognizer,
         let view = pan.view,
         view.bounds.width > 0
@@ -2075,10 +2159,85 @@ enum ChatMediaAudioSession {
 }
 
 @MainActor
-private final class VoiceMessagePlaybackController: ObservableObject,
+/// Why a voice message cannot be played, as shown under its waveform.
+enum VoiceMessagePlaybackFailure: Equatable {
+  /// The file's format or codec can't be decoded on this device (e.g. WebM
+  /// or Opus recorded by a web client). Retrying never helps.
+  case unsupportedFormat
+  case offline
+  /// The file is gone or refused (HTTP 404/403, missing local file).
+  case unavailable
+  case failed
+
+  init(error: Error?) {
+    var errors: [NSError] = []
+    var next = error as NSError?
+    while let current = next, errors.count < 4 {
+      errors.append(current)
+      next = current.userInfo[NSUnderlyingErrorKey] as? NSError
+    }
+    self = .failed
+    for error in errors {
+      if let failure = Self.classify(error) {
+        self = failure
+        return
+      }
+    }
+  }
+
+  private static func classify(_ error: NSError) -> VoiceMessagePlaybackFailure? {
+    switch error.domain {
+    case NSURLErrorDomain:
+      switch error.code {
+      case NSURLErrorNotConnectedToInternet, NSURLErrorNetworkConnectionLost,
+        NSURLErrorDataNotAllowed, NSURLErrorInternationalRoamingOff:
+        return .offline
+      case NSURLErrorFileDoesNotExist, NSURLErrorResourceUnavailable,
+        NSURLErrorBadServerResponse, NSURLErrorCannotFindHost, NSURLErrorBadURL,
+        NSURLErrorUnsupportedURL, NSURLErrorNoPermissionsToReadFile:
+        return .unavailable
+      default:
+        return nil
+      }
+    case AVFoundationErrorDomain:
+      switch AVError.Code(rawValue: error.code) {
+      case .fileFormatNotRecognized, .decoderNotFound, .failedToParse, .decodeFailed:
+        return .unsupportedFormat
+      case .contentIsUnavailable, .noLongerPlayable:
+        return .unavailable
+      default:
+        return nil
+      }
+    case "CoreMediaErrorDomain":
+      // -12938 HTTP 404, -12660 HTTP 403, -12937 authentication required.
+      return [-12938, -12660, -12937].contains(error.code) ? .unavailable : nil
+    case NSCocoaErrorDomain:
+      return [NSFileReadNoSuchFileError, NSFileNoSuchFileError].contains(error.code)
+        ? .unavailable : nil
+    default:
+      return nil
+    }
+  }
+
+  var message: String {
+    switch self {
+    case .unsupportedFormat: "Audio format not supported"
+    case .offline: "You're offline"
+    case .unavailable: "Audio unavailable"
+    case .failed: "Couldn't play audio"
+    }
+  }
+
+  var canRetry: Bool { self != .unsupportedFormat }
+}
+
+final class VoiceMessagePlaybackController: ObservableObject,
   VoiceMessagePlaybackCoordinating
 {
   @Published private(set) var isPlaying = false
+  /// Waiting for audio to arrive after Play.
+  @Published private(set) var isLoading = false
+  @Published private(set) var failure: VoiceMessagePlaybackFailure?
   @Published private(set) var currentTime: TimeInterval = 0
   @Published private(set) var duration: TimeInterval = 0
   @Published private(set) var waveformSamples = VoiceMessageWaveform.placeholderSamples
@@ -2089,19 +2248,29 @@ private final class VoiceMessagePlaybackController: ObservableObject,
   private var playerURL: URL?
   private var periodicTimeObserver: Any?
   private var playbackEndObserver: NSObjectProtocol?
+  private var playbackFailureObserver: NSObjectProtocol?
+  private var itemStatusObservation: NSKeyValueObservation?
+  private var timeControlObservation: NSKeyValueObservation?
   private var waveformTask: Task<Void, Never>?
   private var didReachEnd = false
+  private let knownWaveform: VoiceMessageWaveform?
 
-  convenience init(url: URL) {
+  convenience init(url: URL, knownWaveform: VoiceMessageWaveform? = nil) {
     self.init(
       url: url,
-      playbackCoordinator: VoiceMessagePlaybackCoordinator.shared
+      playbackCoordinator: VoiceMessagePlaybackCoordinator.shared,
+      knownWaveform: knownWaveform
     )
   }
 
-  init(url: URL, playbackCoordinator: VoiceMessagePlaybackCoordinator) {
+  init(
+    url: URL,
+    playbackCoordinator: VoiceMessagePlaybackCoordinator,
+    knownWaveform: VoiceMessageWaveform? = nil
+  ) {
     self.url = url
     self.playbackCoordinator = playbackCoordinator
+    self.knownWaveform = knownWaveform
     loadWaveform()
   }
 
@@ -2111,6 +2280,7 @@ private final class VoiceMessagePlaybackController: ObservableObject,
   func replaceMedia(with newURL: URL) {
     guard newURL != url else { return }
     url = newURL
+    failure = nil
     if !isPlaying {
       discardPlayer()
     }
@@ -2119,6 +2289,16 @@ private final class VoiceMessagePlaybackController: ObservableObject,
 
   private func loadWaveform() {
     waveformTask?.cancel()
+    if let knownWaveform {
+      if !knownWaveform.samples.isEmpty {
+        waveformSamples = knownWaveform.samples
+      }
+      duration = knownWaveform.duration
+      return
+    }
+    // Remote files cannot be analyzed without downloading them; the duration
+    // arrives from the player once playback starts.
+    guard url.isFileURL else { return }
     if let waveform = ChatMediaDerivativeStore.shared.cachedWaveform(for: url) {
       waveformSamples = waveform.samples
       duration = waveform.duration
@@ -2143,6 +2323,9 @@ private final class VoiceMessagePlaybackController: ObservableObject,
     if let playbackEndObserver {
       NotificationCenter.default.removeObserver(playbackEndObserver)
     }
+    if let playbackFailureObserver {
+      NotificationCenter.default.removeObserver(playbackFailureObserver)
+    }
   }
 
   var progress: Double {
@@ -2154,6 +2337,10 @@ private final class VoiceMessagePlaybackController: ObservableObject,
     if isPlaying {
       pause()
       return
+    }
+    if let failure {
+      guard failure.canRetry else { return }
+      self.failure = nil
     }
 
     let player = player ?? makePlayer()
@@ -2184,6 +2371,7 @@ private final class VoiceMessagePlaybackController: ObservableObject,
     guard isPlaying else { return }
     player?.pause()
     isPlaying = false
+    isLoading = false
     playbackCoordinator.deactivate(self)
     ChatMediaAudioSession.deactivate()
     discardStalePlayer()
@@ -2219,8 +2407,24 @@ private final class VoiceMessagePlaybackController: ObservableObject,
     }
   }
 
+  /// The file couldn't be loaded or decoded: stop, say why, and drop the
+  /// player so Retry starts from a fresh request.
+  private func playbackDidFail(_ error: Error?) {
+    let wasActive = isPlaying
+    isPlaying = false
+    isLoading = false
+    failure = url.isFileURL && !FileManager.default.fileExists(atPath: url.path)
+      ? .unavailable
+      : VoiceMessagePlaybackFailure(error: error)
+    discardPlayer()
+    guard wasActive else { return }
+    playbackCoordinator.deactivate(self)
+    ChatMediaAudioSession.deactivate()
+  }
+
   private func playbackDidEnd() {
     isPlaying = false
+    isLoading = false
     currentTime = duration
     didReachEnd = true
     playbackCoordinator.deactivate(self)
@@ -2240,10 +2444,19 @@ private final class VoiceMessagePlaybackController: ObservableObject,
     if let playbackEndObserver {
       NotificationCenter.default.removeObserver(playbackEndObserver)
     }
+    if let playbackFailureObserver {
+      NotificationCenter.default.removeObserver(playbackFailureObserver)
+    }
+    itemStatusObservation?.invalidate()
+    timeControlObservation?.invalidate()
+    player?.pause()
     player = nil
     playerURL = nil
     periodicTimeObserver = nil
     playbackEndObserver = nil
+    playbackFailureObserver = nil
+    itemStatusObservation = nil
+    timeControlObservation = nil
   }
 
   private func makePlayer() -> AVPlayer {
@@ -2274,6 +2487,35 @@ private final class VoiceMessagePlaybackController: ObservableObject,
     ) { [weak self] _ in
       Task { @MainActor in
         self?.playbackDidEnd()
+      }
+    }
+
+    playbackFailureObserver = NotificationCenter.default.addObserver(
+      forName: .AVPlayerItemFailedToPlayToEndTime,
+      object: player.currentItem,
+      queue: .main
+    ) { [weak self] notification in
+      let error = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
+      Task { @MainActor in
+        self?.playbackDidFail(error)
+      }
+    }
+
+    itemStatusObservation = player.currentItem?.observe(\.status, options: [.initial, .new]) {
+      [weak self] item, _ in
+      guard item.status == .failed else { return }
+      let error = item.error
+      Task { @MainActor in
+        self?.playbackDidFail(error)
+      }
+    }
+
+    timeControlObservation = player.observe(\.timeControlStatus, options: [.new]) {
+      [weak self] player, _ in
+      let isWaiting = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+      Task { @MainActor in
+        guard let self, self.player === player else { return }
+        self.isLoading = isWaiting && self.isPlaying
       }
     }
 

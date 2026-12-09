@@ -7,6 +7,8 @@ import SwiftData
 enum FeedOlderPageState: Equatable {
   case available
   case loading
+  /// Several pages in a row found nothing new; waits for the person to ask again.
+  case paused
   case reachedEnd
   case hidden
 }
@@ -18,9 +20,15 @@ final class HomeFeedController: ObservableObject {
 
   @Published private(set) var visibleItems: [FeedItem] = []
   @Published private(set) var pendingNewerCount = 0
+  /// The oldest post of the batch revealed last; the feed draws a "new posts"
+  /// line under it, so the user sees where the posts just added end.
+  @Published private(set) var newPostsBoundaryID: String?
+  /// Posts each tap on the new-posts pill adds to the top.
+  nonisolated static let newPostsRevealStep = 10
   @Published private(set) var isLoadingOlder = false
   @Published private(set) var isLoadingNewer = false
   @Published private(set) var hasReachedOlderEnd = false
+  @Published private(set) var isOlderSearchPaused = false
   @Published private(set) var liveCollectionState: HomeLiveCollectionState =
     .inactive(needsRebase: false)
 
@@ -37,6 +45,10 @@ final class HomeFeedController: ObservableObject {
   private var olderLoadSequence = 0
   private var latestScrollOffsetPoints = 0
   private var isViewportActive = true
+  private var consecutiveEmptyOlderPages = 0
+  /// Automatic follow-up requests allowed after a page that adds nothing,
+  /// before the search pauses instead of walking history unattended.
+  private let maximumEmptyOlderPages = 3
 
   let initialPageSize = 12
   private let memoryWarningVisibleItemLimit = 8
@@ -61,7 +73,8 @@ final class HomeFeedController: ObservableObject {
 
   var olderPageState: FeedOlderPageState {
     if canLoadOlder {
-      return isLoadingOlder ? .loading : .available
+      if isLoadingOlder { return .loading }
+      return isOlderSearchPaused ? .paused : .available
     }
     return hasReachedOlderEnd ? .reachedEnd : .hidden
   }
@@ -171,6 +184,7 @@ final class HomeFeedController: ObservableObject {
 
   func reset(bootstrapImmediately: Bool = true) {
     feedGeneration += 1
+    newPostsBoundaryID = nil
     visibleItems.removeAll()
     visibleIds.removeAll()
     clearPendingNewer()
@@ -179,13 +193,17 @@ final class HomeFeedController: ObservableObject {
     isLoadingOlder = false
     isLoadingNewer = false
     hasReachedOlderEnd = false
+    resumeOlderSearch()
     nostrData?.resetHomeLiveCollection(collecting: true)
     if bootstrapImmediately {
       bootstrap()
     }
   }
 
-  func resetForIdentityChange() {
+  /// Moves to the new account's scope and resets once, so the feed never
+  /// refills from the previous account's scope (its Crew, its My Verse).
+  func resetForIdentityChange(scope: FeedScope) {
+    self.scope = scope
     reset()
   }
 
@@ -256,6 +274,49 @@ final class HomeFeedController: ObservableObject {
     updatePendingNewerCount()
   }
 
+  /// Shows the posts the live subscription has already saved locally, newest
+  /// first above what's visible, with no relay round trip. Returns 0 when the
+  /// backlog isn't complete (saturated, refresh failed, needs a rebase) so the
+  /// caller can fall back to `refreshToLatest()`.
+  /// Shows the next `newPostsRevealStep` collected posts, or all of them.
+  @discardableResult
+  func revealCollectedNewer(all: Bool = false) -> Int {
+    guard let nostrData, isViewportActive, !isLoadingNewer, pendingNewerCount > 0 else { return 0 }
+    guard case .collecting = liveCollectionState else { return 0 }
+
+    let newestVisibleDate = newestVisible ?? .distantPast
+    // Everything collected (newest first), so the step can take the oldest.
+    let newerItems = fetchCachedItems(
+      through: nil,
+      limit: maximumPendingNewerNotes + initialPageSize
+    )
+    .filter { $0.createdAt > newestVisibleDate }
+    guard !newerItems.isEmpty else { return 0 }
+
+    // Commits the backlog: clears the admission count and advances relay cursors.
+    _ = nostrData.completeHomeLatestRefresh(pageItems: newerItems)
+
+    // One step: the oldest posts, right above the current top, so the
+    // timeline stays continuous; the rest wait for the next tap.
+    let (batch, remaining) = Self.newPostsStep(
+      newerItems,
+      step: all ? newerItems.count : Self.newPostsRevealStep
+    )
+
+    visibleItems.insert(contentsOf: batch, at: 0)
+    visibleIds.formUnion(batch.map(\.id))
+    pendingNewerIds = Set(remaining.map(\.id))
+    admissionPendingCount = 0
+    updatePendingNewerCount()
+    newPostsBoundaryID = batch.last?.id
+    if let newest = batch.first?.createdAt {
+      nostrData.updateLastSeenDate(to: newest)
+    }
+
+    logDebug("revealed collected newer count=\(batch.count) remaining=\(remaining.count) visible=\(visibleItems.count)")
+    return batch.count
+  }
+
   @discardableResult
   func refreshToLatest() async -> Int {
     guard !isLoadingNewer else { return 0 }
@@ -291,8 +352,18 @@ final class HomeFeedController: ObservableObject {
     }
 
     feedGeneration += 1
+    // Keep the line where the posts the user had seen begin, if still shown.
+    let previousTopID = visibleItems.first?.id
     visibleItems = latestItems
     visibleIds = Set(latestItems.map(\.id))
+    if let previousTopID,
+      let index = latestItems.firstIndex(where: { $0.id == previousTopID }),
+      index > 0
+    {
+      newPostsBoundaryID = latestItems[index - 1].id
+    } else {
+      newPostsBoundaryID = nil
+    }
     olderCursor = latestItems.last.map {
       FeedCursor(until: max(0, $0.createdAtTimestamp - 1))
     }
@@ -336,7 +407,22 @@ final class HomeFeedController: ObservableObject {
     return newerItems.count
   }
 
-  func loadOlder(trigger: String = "manual") {
+  /// Clears a paused older-page search so automatic loading can continue.
+  func resumeOlderSearch() {
+    isOlderSearchPaused = false
+    consecutiveEmptyOlderPages = 0
+  }
+
+  /// `userInitiated` (an explicit "Load earlier" tap) resumes a paused search;
+  /// automatic triggers such as reaching the end of the list do not.
+  func loadOlder(trigger: String = "manual", userInitiated: Bool = false) {
+    if userInitiated {
+      resumeOlderSearch()
+    } else if isOlderSearchPaused {
+      logDebug("older demand ignored reason=paused trigger=\(trigger)")
+      return
+    }
+
     logDebug(
       "older demand trigger=\(trigger) offset~\(latestScrollOffsetPoints)pt rendered=\(visibleItems.count) buffer=\(olderBuffer.count) loading=\(isLoadingOlder) exhausted=\(hasReachedOlderEnd) cursor=\(Self.debugDate(olderCursor?.date ?? oldestVisible))"
     )
@@ -392,6 +478,7 @@ final class HomeFeedController: ObservableObject {
       await MainActor.run {
         finishOlderLoad(
           page: page,
+          requestedCursor: requestedCursor,
           generation: generation,
           requestID: requestID,
           trigger: trigger
@@ -402,6 +489,7 @@ final class HomeFeedController: ObservableObject {
 
   private func finishOlderLoad(
     page: FeedPage<FeedItem>,
+    requestedCursor: FeedCursor?,
     generation: Int,
     requestID: Int,
     trigger: String
@@ -448,6 +536,7 @@ final class HomeFeedController: ObservableObject {
     )
 
     if appendedCount > 0 {
+      consecutiveEmptyOlderPages = 0
       isLoadingOlder = false
       return
     }
@@ -467,10 +556,25 @@ final class HomeFeedController: ObservableObject {
       return
     }
 
-    logDebug(
-      "older boundary advance request#\(requestID) received=\(page.items.count) unique=\(uniqueItems.count) visible=0 scope=\(scope.debugDescription)"
-    )
     isLoadingOlder = false
+
+    // Only walk further back if the cursor actually moved older; a relay that
+    // ignores `until` would otherwise repeat the same request forever.
+    let cursorMovedOlder = page.cursor.map { next in
+      requestedCursor.map { next.until < $0.until } ?? true
+    } ?? false
+    consecutiveEmptyOlderPages += 1
+    guard cursorMovedOlder, consecutiveEmptyOlderPages <= maximumEmptyOlderPages else {
+      isOlderSearchPaused = true
+      logDebug(
+        "older search paused request#\(requestID) emptyPages=\(consecutiveEmptyOlderPages) cursorMoved=\(cursorMovedOlder) scope=\(scope.debugDescription)"
+      )
+      return
+    }
+
+    logDebug(
+      "older boundary advance request#\(requestID) received=\(page.items.count) unique=\(uniqueItems.count) visible=0 emptyPages=\(consecutiveEmptyOlderPages) scope=\(scope.debugDescription)"
+    )
     loadOlder(trigger: "boundary-advance")
   }
 
@@ -652,11 +756,39 @@ final class HomeFeedController: ObservableObject {
     updateOlderCursor()
   }
 
+  /// Counts only posts a tap can show: saved, not on screen, newer than the
+  /// top row and accepted by this feed. The relay layer's admission count
+  /// also includes events later dropped (a note a slower relay delivers after
+  /// it's already shown, a repost whose note isn't available), and counting
+  /// those made the pill promise posts that never appeared. Once admission
+  /// saturates, live events stop being saved, so the pill shows its cap and
+  /// a tap reloads from relays.
   private func updatePendingNewerCount() {
-    pendingNewerCount = min(
-      max(pendingNewerIds.count, admissionPendingCount),
-      maximumPendingNewerNotes
+    pendingNewerCount = Self.newPostsCount(
+      collected: pendingNewerIds.count,
+      liveState: liveCollectionState,
+      maximum: maximumPendingNewerNotes
     )
+  }
+
+  /// Splits posts newer than the top (newest first) into the batch one tap
+  /// shows (the oldest `newPostsRevealStep`) and those left for later taps.
+  nonisolated static func newPostsStep(
+    _ newerItems: [FeedItem],
+    step: Int = newPostsRevealStep
+  ) -> (batch: [FeedItem], remaining: [FeedItem]) {
+    let batch = Array(newerItems.suffix(step))
+    return (batch, Array(newerItems.dropLast(batch.count)))
+  }
+
+  nonisolated static func newPostsCount(collected: Int, liveState: HomeLiveCollectionState, maximum: Int) -> Int {
+    let count: Int
+    if case .saturated(let displayCount) = liveState {
+      count = max(collected, displayCount)
+    } else {
+      count = collected
+    }
+    return min(count, maximum)
   }
 
   private func fetchCachedItems(

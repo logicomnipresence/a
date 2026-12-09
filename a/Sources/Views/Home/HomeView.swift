@@ -57,7 +57,14 @@ struct HomeView: View {
   @StateObject private var pullRefresh = FeedPullRefresh()
   @State private var feedScrollState = FeedScrollState(offset: 0)
   @State private var scrollToTopRequestID = 0
+  /// Puts the "New posts above" line near the top after each tap on the pill.
+  @State private var newPostsAnchorRequest: FeedRowAnchorRequest?
+  @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
   @State private var isLoadingNewPosts = false
+  /// The active account's follow list is being fetched; an empty Crew then
+  /// means "not known yet", not "follows nobody".
+  @State private var isRefreshingFollowList = false
+  @State private var followListRefreshToken = 0
   @StateObject private var eventPresenter = FeedEventPresenter()
   @EnvironmentObject private var mediaPresenter: EventMediaPresenter
 
@@ -416,18 +423,25 @@ struct HomeView: View {
       }
       .onChange(of: keyManager.selectedKey) { _, _ in
         storedRelays.activate(ownerPublicKey: currentUserPublicKey)
-        fetchCurrentUserFollowList()
         supplementStore.updateSelectionPublicKey(currentUserPublicKey)
-        let didChangeFilter = restorePersistedFeedFilter()
-        feedController.resetForIdentityChange()
-        if !didChangeFilter {
-          applyFeedScope()
-        }
+        // Names requested from the previous account's relays may never
+        // arrive; ask again from this account's.
+        supplementStore.resetProfileRequests()
+        restorePersistedFeedFilter()
+        applyFeedScope(resettingForIdentityChange: true)
+        refreshCurrentUserFollowList(bypassCooldown: true)
       }
       .onChange(of: storedRelays.activeRelayAddresses) { oldRelays, newRelays in
         guard oldRelays != newRelays else { return }
         feedController.reset()
         syncPreviewRelay()
+        // A fetch made before these relays existed found nothing to ask.
+        supplementStore.resetProfileRequests()
+        refreshCurrentUserFollowList(bypassCooldown: true)
+      }
+      .onChange(of: storedRelays.isResolvingActiveOwner) { _, isResolving in
+        guard !isResolving else { return }
+        refreshCurrentUserFollowList(bypassCooldown: true)
       }
   }
 
@@ -465,7 +479,8 @@ struct HomeView: View {
           if isNewPostsCounterVisible {
             NewPostsCounterButton(
               count: feedController.pendingNewerCount,
-              action: loadNewPostsFromCounter
+              action: { loadNewPostsFromCounter() },
+              loadAllAction: { loadNewPostsFromCounter(all: true) }
             )
             .padding(.top, 8)
             .transition(.move(edge: .top).combined(with: .opacity))
@@ -828,8 +843,17 @@ struct HomeView: View {
       && !pullRefresh.isRefreshing
   }
 
-  private func loadNewPostsFromCounter() {
+  private func loadNewPostsFromCounter(all: Bool = false) {
     guard !isLoadingNewPosts, !pullRefresh.isRefreshing else { return }
+
+    // The counted posts are usually already saved; show the next batch (or
+    // all of them) now.
+    if viewIsVisible, navigation.isAtRoot, feedController.revealCollectedNewer(all: all) > 0 {
+      prefetchWarmMedia()
+      expandToolbar()
+      scrollToNewPostsBoundary()
+      return
+    }
 
     isLoadingNewPosts = true
     scrollToTopRequestID += 1
@@ -837,6 +861,26 @@ struct HomeView: View {
       await returnToLatest()
       isLoadingNewPosts = false
     }
+  }
+
+  /// Places the "New posts above" line near the top of the feed: the posts
+  /// just added are above it, the ones already seen right below. The line
+  /// stays clear of the pill while more posts wait.
+  private func scrollToNewPostsBoundary() {
+    let rows = textNotes
+    guard let boundaryID = feedController.newPostsBoundaryID,
+      let index = rows.firstIndex(where: { $0.id == boundaryID }),
+      rows.indices.contains(index + 1)
+    else {
+      scrollToTopRequestID += 1
+      return
+    }
+    newPostsAnchorRequest = FeedRowAnchorRequest(
+      rowID: rows[index + 1].id,
+      offsetFromTop: feedController.pendingNewerCount > 0 ? 104 : 60,
+      token: (newPostsAnchorRequest?.token ?? 0) + 1,
+      animated: !accessibilityReduceMotion
+    )
   }
 
   private func finishPullGesture() {
@@ -867,7 +911,7 @@ struct HomeView: View {
     isToolbarCollapsed = isCollapsed
   }
 
-  private func requestOlderFeedPage(reason: String) {
+  private func requestOlderFeedPage(reason: String, userInitiated: Bool = false) {
     guard viewIsVisible,
       navigation.isAtRoot,
       !shouldShowRelayEmptyState,
@@ -879,7 +923,7 @@ struct HomeView: View {
 
     guard !feedController.isLoadingOlder else { return }
 
-    feedController.loadOlder(trigger: reason)
+    feedController.loadOlder(trigger: reason, userInitiated: userInitiated)
   }
 
   private func openMenu() {
@@ -945,8 +989,24 @@ struct HomeView: View {
   }
 
   private func fetchCurrentUserFollowList() {
-    guard let currentUserPublicKey else { return }
-    nostrData.fetchContactList(forPublicKey: currentUserPublicKey)
+    refreshCurrentUserFollowList(bypassCooldown: false)
+  }
+
+  /// Fetches the active account's follow list; Crew follows it through
+  /// `contactLists` once it is stored.
+  private func refreshCurrentUserFollowList(bypassCooldown: Bool) {
+    guard let currentUserPublicKey else {
+      isRefreshingFollowList = false
+      return
+    }
+    followListRefreshToken += 1
+    let token = followListRefreshToken
+    isRefreshingFollowList = true
+    nostrData.fetchContactList(forPublicKey: currentUserPublicKey, bypassCooldown: bypassCooldown) {
+      // A newer refresh (another switch) owns the flag now.
+      guard token == followListRefreshToken else { return }
+      isRefreshingFollowList = false
+    }
   }
 
   private var feedContent: some View {
@@ -956,6 +1016,7 @@ struct HomeView: View {
       rows: feedRows,
       footer: placeholder == nil ? feedController.olderPageState : .hidden,
       scrollToTopRequest: scrollToTopRequestID,
+      anchorRequest: newPostsAnchorRequest,
       rowSpacing: 20,
       contentInsets: NSDirectionalEdgeInsets(top: 16, leading: 0, bottom: 112, trailing: 0),
       headerContent: { placeholder in
@@ -988,6 +1049,10 @@ struct HomeView: View {
     if feedController.isLoadingNewer || feedController.isLoadingOlder {
       return .skeleton(count: feedController.isLoadingNewer ? 10 : 3)
     }
+    // The follow list isn't known yet; empty doesn't mean "follows nobody".
+    if textNotesFilter == .crew, crewPublicKeys.isEmpty, isRefreshingFollowList {
+      return .skeleton(count: 3)
+    }
     if shouldShowFeedEmptyState {
       return .noPosts(filter: textNotesFilter, hasActiveVerseFilters: hasActiveVerseFilters)
     }
@@ -1019,7 +1084,9 @@ struct HomeView: View {
       HomeFeedRow(
         item: item,
         supplement: supplementStore.supplement(for: item),
-        isPreviewMode: isPreviewMode
+        isPreviewMode: isPreviewMode,
+        endsNewPosts: item.id == feedController.newPostsBoundaryID
+          && item.id != textNotes.last?.id
       )
     }
   }
@@ -1041,7 +1108,11 @@ struct HomeView: View {
     VStack(spacing: 20) {
       feedEventRow(row)
         .padding(.horizontal)
-      Divider()
+      if row.endsNewPosts {
+        NewPostsBoundary()
+      } else {
+        Divider()
+      }
     }
     .feedCellEnvironment(cellEnvironment)
   }
@@ -1051,6 +1122,10 @@ struct HomeView: View {
     switch state {
     case .available, .loading:
       FeedOlderFooterLoader(isLoading: state == .loading)
+    case .paused:
+      OlderSearchPausedFooter {
+        requestOlderFeedPage(reason: "search-earlier", userInitiated: true)
+      }
     case .reachedEnd:
       Text("No earlier posts")
         .font(.footnote)
@@ -1133,10 +1208,18 @@ struct HomeView: View {
     nostrData.setPreviewRelayEnabled(accessState.requiresSetup && !hasActiveRelays)
   }
 
-  private func applyFeedScope() {
+  /// - Parameter resettingForIdentityChange: The active account changed;
+  ///   the feed resets even when the scope reads the same.
+  private func applyFeedScope(resettingForIdentityChange: Bool = false) {
     let scope = currentFeedScope
     nostrData.updateTextNoteFeedScope(scope.textNoteFeedScope)
-    let didChangeScope = feedController.setScope(scope)
+    let didChangeScope: Bool
+    if resettingForIdentityChange {
+      feedController.resetForIdentityChange(scope: scope)
+      didChangeScope = true
+    } else {
+      didChangeScope = feedController.setScope(scope)
+    }
     refreshVisibleSupplements()
     prefetchWarmMedia()
     if didChangeScope, viewIsVisible, navigation.isAtRoot, scenePhase == .active {
@@ -1324,8 +1407,28 @@ private struct HomeFeedRow: Identifiable, Equatable {
   let item: FeedItem
   let supplement: FeedEventSupplement?
   let isPreviewMode: Bool
+  /// The last of the posts added by the latest tap on the new-posts pill.
+  var endsNewPosts = false
 
   var id: String { item.id }
+}
+
+/// Replaces the row divider under the posts the new-posts pill just added:
+/// above it is new, below it is what the user had already seen.
+private struct NewPostsBoundary: View {
+  var body: some View {
+    HStack(spacing: 8) {
+      Capsule().fill(.tint).frame(height: 2)
+      Text("New posts above")
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(.tint)
+        .fixedSize()
+      Capsule().fill(.tint).frame(height: 2)
+    }
+    .padding(.horizontal)
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel("End of new posts")
+  }
 }
 
 
@@ -1339,6 +1442,27 @@ private struct FeedSkeletonBatch: View {
       Divider()
         .frame(maxWidth: .infinity)
     }
+  }
+}
+
+/// Shown when several older pages in a row found nothing new, so the feed
+/// stops searching on its own and lets the person decide to keep going.
+struct OlderSearchPausedFooter: View {
+  var message = "No new posts found further back."
+  let action: () -> Void
+
+  var body: some View {
+    VStack(spacing: 10) {
+      Text(message)
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+        .multilineTextAlignment(.center)
+
+      Button("Search Earlier", action: action)
+        .buttonStyle(.bordered)
+    }
+    .frame(maxWidth: .infinity)
+    .padding(.vertical, 18)
   }
 }
 
@@ -1779,6 +1903,15 @@ final class FeedEventSupplementStore: ObservableObject {
     self.visibleItems = items
     self.selectedPublicKeyHex = selectedPublicKeyHex
     nostrData?.updateVisibleZapReceiptTargets(Set(items.map(\.eventId)))
+    refresh()
+  }
+
+  /// Forgets profile requests and their cooldowns, so authors without a
+  /// name are asked for again (from the relays now active).
+  func resetProfileRequests() {
+    profileMetadataRequests.values.forEach { $0.cancel() }
+    profileMetadataRequests.removeAll()
+    lastProfileMetadataRequestAt.removeAll()
     refresh()
   }
 

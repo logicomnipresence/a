@@ -23,6 +23,13 @@ struct EventViewModel: Identifiable, Hashable {
   let profileAvatarURL: URL?
   let repost: FeedRepost?
   let threadTarget: ThreadTarget
+  /// For a reply: the note it directly answers, and the thread's first note.
+  let replyParent: NostrEventReference?
+  let replyRoot: NostrEventReference?
+
+  var eventReference: NostrEventReference {
+    NostrEventReference(id: id, relayHints: threadTarget.focused.relayHints, kind: kind, publicKey: pubkey)
+  }
 
   func contentPresentation(hideGeneralWarnings: Bool) -> ContentPresentationDecision {
     ContentSafetyPolicy.presentationDecision(
@@ -45,7 +52,9 @@ struct EventViewModel: Identifiable, Hashable {
     profileName: String? = nil,
     profileAvatarURL: URL? = nil,
     repost: FeedRepost? = nil,
-    threadTarget: ThreadTarget? = nil
+    threadTarget: ThreadTarget? = nil,
+    replyParent: NostrEventReference? = nil,
+    replyRoot: NostrEventReference? = nil
   ) {
     self.id = id
     self.pubkey = pubkey
@@ -65,6 +74,8 @@ struct EventViewModel: Identifiable, Hashable {
       relayHints: []
     )
     self.threadTarget = threadTarget ?? ThreadTarget(focused: reference)
+    self.replyParent = replyParent ?? NIP10ReplyReferences.parent(in: tags)
+    self.replyRoot = replyRoot ?? NIP10ReplyReferences.root(in: tags)
   }
 
   init(feedItem: FeedItem) {
@@ -74,11 +85,21 @@ struct EventViewModel: Identifiable, Hashable {
       createdAt: feedItem.eventCreatedAt,
       content: feedItem.content,
       tags: feedItem.tags,
-      kind: 1,
+      kind: feedItem.kind,
       isSensitiveContent: feedItem.isSensitiveContent,
       sensitiveContentReason: feedItem.sensitiveContentReason,
-      repost: feedItem.repost
+      repost: feedItem.repost,
+      // Cached notes keep only hashtag tags; their reply ids are stored apart.
+      replyParent: NIP10ReplyReferences.parent(in: feedItem.tags)
+        ?? Self.reference(eventID: feedItem.replyTo ?? feedItem.rootEventId),
+      replyRoot: NIP10ReplyReferences.root(in: feedItem.tags)
+        ?? Self.reference(eventID: feedItem.rootEventId ?? feedItem.replyTo)
     )
+  }
+
+  private static func reference(eventID: String?) -> NostrEventReference? {
+    guard let id = eventID?.lowercased(), id.count == 64 else { return nil }
+    return NostrEventReference(id: id, kind: 1)
   }
 
   init(threadItem: ThreadItem) {
@@ -95,15 +116,27 @@ struct EventViewModel: Identifiable, Hashable {
     )
   }
 
+  /// A NIP-88 poll, when this event is one.
+  var poll: NostrPoll? {
+    NostrPoll(id: id, publicKey: pubkey, kind: kind, content: content, tags: tags)
+  }
+
   var sensitiveContentLabel: String {
     let trimmedReason = sensitiveContentReason.trimmingCharacters(in: .whitespacesAndNewlines)
     return trimmedReason.isEmpty ? "Sensitive content" : trimmedReason
   }
 }
 
-enum EventViewLayout {
+enum EventViewLayout: Equatable {
   case standard
+  /// The note a thread screen is about: larger text, full timestamp.
   case threadFocus
+  /// A note above the focused one in its conversation. A line under the
+  /// avatar connects it to the next note in the chain.
+  case threadAncestor
+  /// A reply in a thread's reply tree: the ancestor layout without its
+  /// line; the tree draws its own connectors around the row.
+  case threadReply
 }
 
 enum EventCardLayoutMetrics {
@@ -111,13 +144,6 @@ enum EventCardLayoutMetrics {
 }
 
 private enum EventPublicationTime {
-  static let shortDateFormatter: DateFormatter = {
-    let formatter = DateFormatter()
-    formatter.locale = .current
-    formatter.setLocalizedDateFormatFromTemplate("MMM d")
-    return formatter
-  }()
-
   static let fullDateFormatter: DateFormatter = {
     let formatter = DateFormatter()
     formatter.locale = .current
@@ -140,13 +166,14 @@ private enum EventPublicationTime {
     let days = hours / 24
     if days < 7 { return "\(days)d" }
 
-    return shortDateFormatter.string(from: date)
+    return fullDateFormatter.string(from: date)
   }
 }
 
 private struct EventPublicationTimeView: View {
   let date: Date
   let updatesPeriodically: Bool
+  var font: Font = .footnote
 
   var body: some View {
     Group {
@@ -163,11 +190,63 @@ private struct EventPublicationTimeView: View {
 
   private func label(now: Date) -> some View {
     Text(EventPublicationTime.label(for: date, now: now))
-      .font(.footnote.weight(.regular))
+      .font(font.weight(.regular))
       .foregroundColor(.secondary)
       .monospacedDigit()
       .lineLimit(1)
       .fixedSize(horizontal: true, vertical: false)
+  }
+}
+
+/// "Replying to @name": the author of the note this one answers. The name
+/// opens their profile.
+private struct ReplyingToLabel: View {
+  let publicKey: String
+
+  @EnvironmentObject private var navigation: AppNavigation
+  @Query private var profiles: [RUserProfile]
+
+  init(publicKey: String) {
+    self.publicKey = publicKey
+    let target = publicKey.lowercased()
+    var descriptor = FetchDescriptor<RUserProfile>(predicate: #Predicate { $0.publicKey == target })
+    descriptor.fetchLimit = 1
+    _profiles = Query(descriptor)
+  }
+
+  var body: some View {
+    Button {
+      navigation.push(.profile(publicKey: publicKey))
+    } label: {
+      Text("Replying to \(Text("@\(name)").foregroundStyle(.tint))")
+        .foregroundStyle(.secondary)
+        .font(.footnote)
+        .lineLimit(1)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel("Replying to \(name)")
+    .accessibilityHint("Opens their profile")
+  }
+
+  private var name: String {
+    if let name = profiles.first?.name, name.isValidName() { return name }
+    return (bech32_pubkey(publicKey) ?? publicKey).accordionString(index: 6)
+  }
+}
+
+/// The focused note's exact time and date, e.g. "3:28 PM · Dec 8, 2026".
+private struct EventFullTimestamp: View {
+  let date: Date
+
+  var body: some View {
+    Text(
+      "\(date.formatted(date: .omitted, time: .shortened)) · \(date.formatted(date: .abbreviated, time: .omitted))"
+    )
+    .font(.footnote)
+    .foregroundStyle(.secondary)
+    .padding(.top, 4)
   }
 }
 
@@ -184,6 +263,8 @@ private struct EventCardSurface<ActionsMenu: View, Content: View>: View {
   let navigateToProfile: () -> Void
   let navigateToReposterProfile: (() -> Void)?
   var headerAccessory: AnyView? = nil
+  /// "Replying to @name", shown under the author header.
+  var replyContext: AnyView? = nil
   @ViewBuilder let actionsMenu: () -> ActionsMenu
   @ViewBuilder let content: () -> Content
 
@@ -200,15 +281,13 @@ private struct EventCardSurface<ActionsMenu: View, Content: View>: View {
   private var eventLayout: some View {
     switch layout {
     case .standard:
-      HStack(alignment: .top, spacing: EventCardLayoutMetrics.avatarContentSpacing) {
-        avatarButton
-
-        VStack(alignment: .leading, spacing: 8) {
-          authorHeader
-          content()
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-      }
+        VStack() {
+            HStack(alignment: .center, spacing: EventCardLayoutMetrics.avatarContentSpacing) {
+              avatarButton
+              authorHeader
+            }
+            content()
+        }.frame(maxWidth: .infinity, alignment: .leading)
 
     case .threadFocus:
       VStack(alignment: .leading, spacing: 12) {
@@ -217,7 +296,38 @@ private struct EventCardSurface<ActionsMenu: View, Content: View>: View {
           authorHeader
         }
 
+        if let replyContext {
+          replyContext
+        }
+
         content()
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+
+    case .threadAncestor, .threadReply:
+      HStack(alignment: .top, spacing: 8) {
+        VStack(spacing: 4) {
+          avatarButton
+          if layout == .threadAncestor {
+            Rectangle()
+              .fill(Color(uiColor: .separator))
+              .frame(width: 2)
+              .frame(maxHeight: .infinity)
+              .accessibilityHidden(true)
+          } else {
+            Spacer(minLength: 0)
+          }
+        }
+
+        VStack(alignment: .leading, spacing: 6) {
+          authorHeader
+          if let replyContext {
+            replyContext
+          }
+          content()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.bottom, 16)
       }
       .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -256,10 +366,13 @@ private struct EventCardSurface<ActionsMenu: View, Content: View>: View {
                 .accessibilityLabel("Verified NIP-05")
             }
 
-            EventPublicationTimeView(
-              date: event.createdAt,
-              updatesPeriodically: updatesTimestampPeriodically
-            )
+            // The focused note shows its full date under the text instead.
+            if layout != .threadFocus {
+              EventPublicationTimeView(
+                date: event.createdAt,
+                updatesPeriodically: updatesTimestampPeriodically
+              )
+            }
           }
 
           Text(authorPublicKeyLabel)
@@ -293,17 +406,22 @@ private struct EventCardSurface<ActionsMenu: View, Content: View>: View {
           repostLegendContent(repost)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(reposterDisplayName) reposted this")
+        .accessibilityLabel(repostAccessibilityLabel(repost))
         .accessibilityHint("Opens the reposter's profile")
       } else {
         repostLegendContent(repost)
-          .accessibilityLabel("\(reposterDisplayName) reposted this")
+          .accessibilityLabel(repostAccessibilityLabel(repost))
       }
     }
   }
 
   private func repostLegendContent(_ repost: FeedRepost) -> some View {
-    HStack(alignment: .center, spacing: 6) {
+    HStack(alignment: .center, spacing: 2) {
+      Image(systemName: "arrow.2.squarepath")
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(.secondary)
+        .accessibilityHidden(true)
+
       AvatarView(publicKey: repost.publicKey, url: reposterAvatarURL, size: 18)
 
       HStack(alignment: .center, spacing: 5) {
@@ -325,10 +443,28 @@ private struct EventCardSurface<ActionsMenu: View, Content: View>: View {
           .font(.caption.weight(.semibold))
           .foregroundStyle(.secondary)
           .lineLimit(1)
+
+        // The feed is ordered by repost time; showing it explains why an older
+        // post appears near the top.
+        Text("·")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+          .accessibilityHidden(true)
+
+        EventPublicationTimeView(
+          date: repost.createdAt,
+          updatesPeriodically: updatesTimestampPeriodically,
+          font: .caption
+        )
       }
     }
-    .padding(.leading, 60)
+    .padding(.leading, 2)
     .contentShape(Rectangle())
+  }
+
+  private func repostAccessibilityLabel(_ repost: FeedRepost) -> String {
+    let date = EventPublicationTime.fullDateFormatter.string(from: repost.createdAt)
+    return "\(reposterDisplayName) reposted this, \(date)"
   }
 
   private var authorPublicKeyLabel: String {
@@ -500,6 +636,32 @@ struct ZapSenderSummary: Hashable, Identifiable {
         profile: total.isAnonymous ? nil : profiles[total.publicKey].map(FeedProfileSnapshot.init)
       )
     }
+  }
+}
+
+private struct CopyEventReferenceButtons: View {
+  let event: EventViewModel
+
+  var body: some View {
+    Button {
+      copyReference(NostrEventReference(id: event.id))
+    } label: {
+      Label("Copy note1", systemImage: "doc.on.doc")
+    }
+    Button {
+      copyReference(event.eventReference)
+    } label: {
+      Label("Copy nevent1", systemImage: "doc.on.doc")
+    }
+  }
+
+  private func copyReference(_ reference: NostrEventReference) {
+    guard let identifier = reference.encodedIdentifier else {
+      EfimerousManager.shared.showMessage("Could not encode event reference")
+      return
+    }
+    UIPasteboard.general.string = identifier
+    EfimerousManager.shared.showMessage("Copied")
   }
 }
 
@@ -686,23 +848,41 @@ struct FeedEventView: View, Equatable {
 
   private var originalPostContent: some View {
     VStack(alignment: .leading, spacing: 8) {
+      // Only the text opens the post. Quote cards, articles and polls handle
+      // their own taps (open the quoted note, play its video, vote); inside
+      // this tap area the gesture took touches meant for them, so tapping a
+      // quoted note's video opened this post instead of pausing it.
       VStack(alignment: .leading, spacing: 8) {
+        replyContext
+
         if let content = presentation.contentWithoutImageLinks ?? presentation.contentFormatted,
           !content.characters.isEmpty
         {
           contentView(for: content)
-        }
-
-        if let reference = presentation.eventReference {
-          EventReferencePreview(reference: reference, sourceEventID: event.id)
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
       .contentShape(Rectangle())
       .onTapGesture(perform: navigateToOriginalPost)
 
+      ForEach(presentation.eventReferences) { reference in
+        EventReferencePreview(reference: reference, sourceEventID: event.id)
+      }
+
+      ForEach(presentation.articleReferences) { reference in
+        AddressReferencePreview(reference: reference)
+      }
+
+      if let poll = event.poll {
+        NostrPollView(poll: poll)
+      }
+
       if let soundCloud = presentation.soundCloud {
         SoundCloudEventPlayer(embed: soundCloud)
+      }
+
+      if let youTube = presentation.youTube {
+        YouTubeEventPlayer(embed: youTube)
       }
 
       mediaContent
@@ -832,6 +1012,26 @@ struct FeedEventView: View, Equatable {
     navigation.push(.thread(target: event.threadTarget))
   }
 
+  /// For a reply: the note it directly answers. Deeper in a chain only the
+  /// parent is shown; opening it shows the whole thread focused on this reply.
+  @ViewBuilder
+  private var replyContext: some View {
+    if event.repost == nil, let parent = event.replyParent, parent.id != event.id {
+      let root = event.replyRoot
+      let isDeepInThread = root.map { $0.id != parent.id } ?? false
+      EventReferencePreview(
+        reference: parent,
+        sourceEventID: event.id,
+        missingTitle: "Replied note not found.",
+        unavailableTitle: "Replied note unavailable.",
+        loadingTitle: "Loading replied note",
+        accessibilityNoun: "replied note",
+        contextTitle: isDeepInThread ? "Replying in a thread" : "Replying to",
+        onOpen: navigateToOriginalPost
+      )
+    }
+  }
+
   @ViewBuilder
   private var eventFooter: some View {
     VStack(alignment: .leading, spacing: 8) {
@@ -851,12 +1051,8 @@ struct FeedEventView: View, Equatable {
       }
 
       if !zapSenders.isEmpty {
-        Button(action: openZappersSheet) {
-          ZapSenderCarousel(senders: zapSenders)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Zappers")
-        .accessibilityHint("Shows everyone who zapped this post")
+        ZapSenderRow(senders: zapSenders)
+          .id(event.id)
       }
     }
     .padding(.top, 6)
@@ -959,10 +1155,12 @@ struct FeedEventView: View, Equatable {
   @ViewBuilder
   private var eventActionsMenu: some View {
     Menu {
-      Button {
-        navigateToProfile()
-      } label: {
-        Label("Open Profile", systemImage: "person.crop.circle")
+      if !navigation.isShowingProfile(event.pubkey) {
+        Button {
+          navigateToProfile()
+        } label: {
+          Label("Open Profile", systemImage: "person.crop.circle")
+        }
       }
 
       Button {
@@ -976,6 +1174,8 @@ struct FeedEventView: View, Equatable {
       } label: {
         Label("Copy Event ID", systemImage: "number")
       }
+
+      CopyEventReferenceButtons(event: event)
 
       Button {
         copyUserPublicKey()
@@ -1034,6 +1234,8 @@ struct FeedEventView: View, Equatable {
 
   @ViewBuilder
   private var mediaContent: some View {
+    EventAudioAttachment(presentation: presentation, onOpen: navigateToOriginalPost)
+
     if let linkPreview = presentation.linkPreview {
       LinkPreviewCard(descriptor: linkPreview)
     }
@@ -1092,17 +1294,9 @@ struct FeedEventView: View, Equatable {
     ExpandableEventText(content: resolvedContent, isExpanded: $isContentExpanded)
     .padding(.top, 2)
     .environment(\.openURL, OpenURLAction { url in
-      if let publicKey = NostrInlineText.profilePublicKey(from: url) {
-        navigation.push(.profile(publicKey: publicKey))
-        return .handled
-      }
-
-      if let reference = NostrEventReference(url: url) {
-        navigation.push(.event(reference: reference))
-        return .handled
-      }
-
-      return .systemAction
+      guard let route = NostrInlineText.route(for: url) else { return .systemAction }
+      navigation.push(route)
+      return .handled
     })
   }
 
@@ -1119,6 +1313,7 @@ struct FeedEventView: View, Equatable {
             .imageThumbnailPixelSize: CGSize(width: 1_024, height: 768)
           ]
         )
+          .placeholder { EventMediaSkeleton() }
           .onSuccess { image, _, _ in
             recordMediaAspectRatio(image.size, for: imageUrl)
           }
@@ -1128,6 +1323,7 @@ struct FeedEventView: View, Equatable {
 
       default:
         KFImage(imageUrl)
+          .placeholder { EventMediaSkeleton() }
           .setProcessor(
             DownsamplingImageProcessor(size: CGSize(width: 1_024, height: 768))
           )
@@ -1152,17 +1348,12 @@ struct FeedEventView: View, Equatable {
     @ViewBuilder content: @escaping () -> Content
   ) -> some View {
     GeometryReader { proxy in
-      ZStack {
-        EventMediaSkeleton()
-
-        content()
-          .frame(width: proxy.size.width, height: proxy.size.height)
-          .clipped()
-      }
+      content()
+        .frame(width: proxy.size.width, height: proxy.size.height)
+        .clipped()
     }
     .aspectRatio(aspectRatio, contentMode: .fit)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .background(Color.secondary.opacity(0.08))
     .clipShape(RoundedRectangle(cornerRadius: Self.mediaCornerRadius, style: .continuous))
     .contentShape(RoundedRectangle(cornerRadius: Self.mediaCornerRadius, style: .continuous))
   }
@@ -1761,6 +1952,8 @@ struct EventView: View {
   let event: EventViewModel
   var onInteractionRequiresKey: (() -> Void)?
   private let layout: EventViewLayout
+  /// Author of the note this one answers, for "Replying to @name".
+  private let replyingToPublicKey: String?
   private let presentation: EventPresentationModel
   @Query private var reactions: [RReaction]
   @Query private var zapReceipts: [RZapReceipt]
@@ -1785,29 +1978,31 @@ struct EventView: View {
   @State private var loadedAttachmentURLs = Set<String>()
   @State private var loadedMediaAspectRatios: [URL: CGFloat] = [:]
   @State private var isContentExpanded = false
-  @State private var mentionProfileRequests: [String: ProfileSearchRequest] = [:]
-  @State private var authorProfileRequest: ProfileSearchRequest?
 
   init(
     threadItem: ThreadItem,
     layout: EventViewLayout = .standard,
+    replyingToPublicKey: String? = nil,
     onInteractionRequiresKey: (() -> Void)? = nil
   ) {
     self.init(
       event: EventViewModel(threadItem: threadItem),
       onInteractionRequiresKey: onInteractionRequiresKey,
-      layout: layout
+      layout: layout,
+      replyingToPublicKey: replyingToPublicKey
     )
   }
 
   private init(
     event: EventViewModel,
     onInteractionRequiresKey: (() -> Void)? = nil,
-    layout: EventViewLayout = .standard
+    layout: EventViewLayout = .standard,
+    replyingToPublicKey: String? = nil
   ) {
     self.event = event
     self.onInteractionRequiresKey = onInteractionRequiresKey
     self.layout = layout
+    self.replyingToPublicKey = replyingToPublicKey
     self.presentation = EventRenderCache.shared.rendered(for: event)
 
     let reactedEventID = event.id
@@ -1889,6 +2084,7 @@ struct EventView: View {
       updatesTimestampPeriodically: true,
       navigateToProfile: navigateToProfile,
       navigateToReposterProfile: nil,
+      replyContext: replyingToPublicKey.map { AnyView(ReplyingToLabel(publicKey: $0)) },
       actionsMenu: {
         eventActionsMenu
       },
@@ -1912,11 +2108,7 @@ struct EventView: View {
       requestMissingMentionProfiles()
     }
     .task(id: authorProfileMetadataTaskID) {
-      requestAuthorProfileIfNeeded()
-    }
-    .onDisappear {
-      authorProfileRequest?.cancel()
-      authorProfileRequest = nil
+      await requestAuthorProfileIfNeeded()
     }
     .onChange(of: coordinator.blurredImages) { _, _ in
       resetBlurState()
@@ -1937,15 +2129,30 @@ struct EventView: View {
         contentView(for: content)
       }
 
-      if let reference = presentation.eventReference {
+      ForEach(presentation.eventReferences) { reference in
         EventReferencePreview(reference: reference, sourceEventID: event.id)
+      }
+
+      ForEach(presentation.articleReferences) { reference in
+        AddressReferencePreview(reference: reference)
+      }
+
+      if let poll = event.poll {
+        NostrPollView(poll: poll)
       }
 
       if let soundCloud = presentation.soundCloud {
         SoundCloudEventPlayer(embed: soundCloud)
       }
 
+      if let youTube = presentation.youTube {
+        YouTubeEventPlayer(embed: youTube)
+      }
+
       mediaContent
+      if layout == .threadFocus {
+        EventFullTimestamp(date: event.createdAt)
+      }
       eventFooter
     case .sensitiveUnavailable:
       SensitiveContentUnavailableView()
@@ -1982,17 +2189,12 @@ struct EventView: View {
   }
 
   @MainActor
-  private func requestAuthorProfileIfNeeded() {
+  private func requestAuthorProfileIfNeeded() async {
     guard userProfiles.first?.hasFeedDisplayMetadata != true else { return }
-    guard authorProfileRequest == nil else { return }
-
-    let publicKey = event.pubkey.lowercased()
-    let repository = NostrProfileSearchRepository(nostrData: nostrData)
-    authorProfileRequest = repository.search(mode: .publicKey(publicKey), limit: 1) { _ in
-      Task { @MainActor in
-        authorProfileRequest = nil
-      }
-    }
+    // The author's own relays too: a profile often isn't on this device's.
+    // `userProfiles` (@Query) shows it as soon as it is stored.
+    await AuthorProfileRefresher.shared.refresh(
+      publicKeys: [event.pubkey.lowercased()], nostrData: nostrData)
   }
 
   private var authorNIP05VerificationTaskID: String {
@@ -2053,21 +2255,13 @@ struct EventView: View {
   @MainActor
   private func requestMissingMentionProfiles() {
     let names = mentionProfileNames
-    let repository = NostrProfileSearchRepository(nostrData: nostrData)
-
-    for publicKey in mentionPublicKeys {
-      let cachedName = names[publicKey]?
-        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-      guard cachedName.isEmpty, mentionProfileRequests[publicKey] == nil else { continue }
-
-      mentionProfileRequests[publicKey] = repository.search(
-        mode: .publicKey(publicKey),
-        limit: 1
-      ) { _ in
-        Task { @MainActor in
-          mentionProfileRequests[publicKey] = nil
-        }
-      }
+    let missing = Set(mentionPublicKeys.filter {
+      (names[$0]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty
+    })
+    guard !missing.isEmpty else { return }
+    // One batched lookup; `mentionedProfiles` (@Query) picks up the names.
+    Task {
+      await AuthorProfileRefresher.shared.refresh(publicKeys: missing, nostrData: nostrData)
     }
   }
 
@@ -2217,12 +2411,8 @@ struct EventView: View {
       }
 
       if !zapSenders.isEmpty {
-        Button(action: openZappersSheet) {
-          ZapSenderCarousel(senders: zapSenders)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Zappers")
-        .accessibilityHint("Shows everyone who zapped this post")
+        ZapSenderRow(senders: zapSenders)
+          .id(event.id)
       }
     }
     .padding(.top, 6)
@@ -2327,10 +2517,12 @@ struct EventView: View {
   @ViewBuilder
   private var eventActionsMenu: some View {
     Menu {
-      Button {
-        navigateToProfile()
-      } label: {
-        Label("Open Profile", systemImage: "person.crop.circle")
+      if !navigation.isShowingProfile(event.pubkey) {
+        Button {
+          navigateToProfile()
+        } label: {
+          Label("Open Profile", systemImage: "person.crop.circle")
+        }
       }
 
       Button {
@@ -2344,6 +2536,8 @@ struct EventView: View {
       } label: {
         Label("Copy Event ID", systemImage: "number")
       }
+
+      CopyEventReferenceButtons(event: event)
 
       Button {
         copyUserPublicKey()
@@ -2402,6 +2596,8 @@ struct EventView: View {
 
   @ViewBuilder
   private var mediaContent: some View {
+    EventAudioAttachment(presentation: presentation)
+
     if let linkPreview = presentation.linkPreview {
       LinkPreviewCard(descriptor: linkPreview)
     }
@@ -2464,17 +2660,9 @@ struct EventView: View {
     ExpandableEventText(content: resolvedContent, isExpanded: $isContentExpanded)
     .padding(.top, 2)
     .environment(\.openURL, OpenURLAction { url in
-      if let publicKey = NostrInlineText.profilePublicKey(from: url) {
-        navigation.push(.profile(publicKey: publicKey))
-        return .handled
-      }
-
-      if let reference = NostrEventReference(url: url) {
-        navigation.push(.event(reference: reference))
-        return .handled
-      }
-
-      return .systemAction
+      guard let route = NostrInlineText.route(for: url) else { return .systemAction }
+      navigation.push(route)
+      return .handled
     })
   }
 
@@ -2863,6 +3051,7 @@ struct EventView: View {
             .imageThumbnailPixelSize: CGSize(width: 1_024, height: 768)
           ]
         )
+          .placeholder { EventMediaSkeleton() }
           .onSuccess { image, _, _ in
             recordMediaAspectRatio(image.size, for: imageUrl)
           }
@@ -2872,6 +3061,7 @@ struct EventView: View {
 
       default:
         KFImage(imageUrl)
+          .placeholder { EventMediaSkeleton() }
           .setProcessor(
             DownsamplingImageProcessor(size: CGSize(width: 1_024, height: 768))
           )
@@ -2896,17 +3086,12 @@ struct EventView: View {
     @ViewBuilder content: @escaping () -> Content
   ) -> some View {
     GeometryReader { proxy in
-      ZStack {
-        EventMediaSkeleton()
-
-        content()
-          .frame(width: proxy.size.width, height: proxy.size.height)
-          .clipped()
-      }
+      content()
+        .frame(width: proxy.size.width, height: proxy.size.height)
+        .clipped()
     }
     .aspectRatio(aspectRatio, contentMode: .fit)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .background(Color.secondary.opacity(0.08))
     .clipShape(RoundedRectangle(cornerRadius: Self.mediaCornerRadius, style: .continuous))
     .contentShape(RoundedRectangle(cornerRadius: Self.mediaCornerRadius, style: .continuous))
   }
@@ -3017,44 +3202,67 @@ struct EventView: View {
 
 }
 
-private struct ZapSenderCarousel: View {
+private struct ZapSenderRow: View {
+  private let compactAvatarLimit = 10
   let senders: [ZapSenderSummary]
-  @State private var index = 0
-
-  private var visibleSender: ZapSenderSummary? {
-    guard !senders.isEmpty else { return nil }
-    return senders[index % senders.count]
-  }
+  @State private var isExpanded = false
 
   var body: some View {
-    Group {
-      if let sender = visibleSender {
-        ZapSenderPill(sender: sender)
-          .id(sender.id)
-          .transition(
-            .asymmetric(
-              insertion: .move(edge: .bottom).combined(with: .opacity),
-              removal: .move(edge: .top).combined(with: .opacity)
-            )
-          )
+    ScrollView(.horizontal) {
+      Button {
+        isExpanded.toggle()
+      } label: {
+        HStack(spacing: 6) {
+          if isExpanded {
+            Image(systemName: "chevron.left")
+              .font(.caption2.weight(.semibold))
+              .foregroundStyle(.secondary)
+              .accessibilityHidden(true)
+          } else {
+            Image(systemName: "bolt.fill")
+              .font(.caption.weight(.semibold))
+              .foregroundStyle(.orange)
+              .accessibilityHidden(true)
+            
+              Text(senders.reduce(0, {result, sender in result + sender.amountSatoshis}).compactFormatted)
+                .monospacedDigit()
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.orange)
+          }
+
+          HStack(spacing: isExpanded ? 6 : -5) {
+            ForEach(isExpanded ? senders[...] : senders.prefix(compactAvatarLimit)) { sender in
+              ZapSenderPill(sender: sender, isExpanded: isExpanded)
+            }
+          }
+
+          if !isExpanded && senders.count > compactAvatarLimit {
+            Text("+\(senders.count - compactAvatarLimit) more")
+              .font(.caption.weight(.semibold))
+              .foregroundStyle(.secondary)
+          }
+        }
+        .padding(.horizontal, isExpanded ? 0 : 10)
+        .padding(.vertical, isExpanded ? 0 : 6)
+        .background {
+          if !isExpanded {
+            Capsule().fill(.fill.tertiary)
+          }
+        }
+        .frame(minHeight: 44)
+        .contentShape(Rectangle())
       }
+      .buttonStyle(.plain)
+      .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
+      .accessibilityHint(isExpanded ? "Hides zap details" : "Shows zap details")
     }
-    .animation(.easeInOut(duration: 0.38), value: visibleSender?.id)
-    .clipped()
-    .task(id: senders.map(\.id)) {
-      index = 0
-      guard senders.count > 1 else { return }
-      while !Task.isCancelled {
-        try? await Task.sleep(for: .seconds(3))
-        guard !Task.isCancelled else { return }
-        index = (index + 1) % senders.count
-      }
-    }
+    .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
   }
 }
 
 private struct ZapSenderPill: View {
   let sender: ZapSenderSummary
+  let isExpanded: Bool
 
   var body: some View {
     HStack(spacing: 8) {
@@ -3065,25 +3273,27 @@ private struct ZapSenderPill: View {
         animatesFallbackEyes: false
       )
 
-      HStack(spacing: 2) {
-        Image(systemName: "bolt.fill")
-          .font(.caption.weight(.semibold))
-          .foregroundStyle(.orange)
-        Text(sender.amountSatoshis.compactFormatted)
-          .font(.caption.weight(.semibold))
-          .monospacedDigit()
-          .foregroundStyle(.orange)
-      }
-      .accessibilityHidden(true)
+      if isExpanded {
+        HStack(spacing: 2) {
+          Image(systemName: "bolt.fill")
+          Text(sender.amountSatoshis.compactFormatted)
+            .monospacedDigit()
+        }
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(.orange)
 
-      Text(
-        "\(Text(sender.displayName).font(.caption.weight(.semibold)).foregroundStyle(.primary)) \(Text("zapped this").font(.caption.weight(.medium)).foregroundStyle(.secondary))"
-      )
-      .lineLimit(1)
+        Text(sender.displayName)
+          .font(.caption.weight(.semibold))
+          .lineLimit(1)
+      }
     }
-    .padding(.horizontal, 10)
-    .padding(.vertical, 6)
-    .background(.fill.tertiary, in: Capsule())
+    .padding(.horizontal, isExpanded ? 10 : 0)
+    .padding(.vertical, isExpanded ? 6 : 0)
+    .background {
+      if isExpanded {
+        Capsule().fill(.fill.tertiary)
+      }
+    }
     .accessibilityElement(children: .ignore)
     .accessibilityLabel(accessibilityLabel)
   }
@@ -3877,6 +4087,327 @@ private struct ReactionButtonStyle: ButtonStyle {
 private struct EventReferencePreviewModel: Equatable {
   let item: FeedItem
   let profile: FeedProfileSnapshot?
+  /// Display names for profiles mentioned inside the quoted note.
+  var mentionNames: [String: String] = [:]
+}
+
+/// A NIP-88 poll's choices with live results. The question is the event's
+/// text, shown above. Tapping a choice votes (single choice); multiple-choice
+/// polls collect choices and send them with Vote.
+struct NostrPollView: View {
+  let poll: NostrPoll
+
+  @EnvironmentObject private var nostrData: NostrData
+  @EnvironmentObject private var keyManager: KeyManager
+  @EnvironmentObject private var contentSafety: ContentSafetyStore
+
+  @State private var loadedTally: NostrPollTally?
+  @State private var pendingChoices = Set<String>()
+
+  /// Results live in a session cache as well as in state: feed rows are torn
+  /// down when scrolled away, and a re-created row should show the results
+  /// it already had instead of empty bars and another round of requests.
+  private var tally: NostrPollTally? {
+    get { loadedTally ?? NostrPollTallyCache.tally(forKey: tallyCacheKey) }
+    nonmutating set {
+      loadedTally = newValue
+      if let newValue { NostrPollTallyCache.store(newValue, forKey: tallyCacheKey) }
+    }
+  }
+
+  /// Per viewer, since the tally records which choices are theirs.
+  private var tallyCacheKey: String {
+    "\(poll.id)|\(keyManager.selectedPublicKeyHex ?? "")"
+  }
+  @State private var isPublishing = false
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      ForEach(poll.options) { option in
+        // Closed or already answered: plain rows, so results keep full
+        // contrast instead of the dimmed look of disabled buttons.
+        if canVote {
+          Button {
+            select(option)
+          } label: {
+            optionRow(option)
+          }
+          .buttonStyle(.plain)
+          .disabled(isPublishing)
+          .accessibilityLabel(option.label)
+          .accessibilityValue(accessibilityValue(for: option))
+          .accessibilityAddTraits(isChosen(option) ? .isSelected : [])
+          .accessibilityHint(poll.isMultipleChoice ? "Selects this choice" : "Votes for this choice")
+        } else {
+          optionRow(option)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(option.label)
+            .accessibilityValue(accessibilityValue(for: option))
+            .accessibilityAddTraits(isChosen(option) ? .isSelected : [])
+        }
+      }
+
+      HStack(spacing: 8) {
+        Text(footerText)
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+        Spacer(minLength: 8)
+        if poll.isMultipleChoice, canVote {
+          Button("Vote") {
+            vote(for: Array(pendingChoices))
+          }
+          .buttonStyle(.borderedProminent)
+          .controlSize(.small)
+          .disabled(pendingChoices.isEmpty || isPublishing)
+        }
+      }
+    }
+    .task(id: poll.id) {
+      await loadResponses()
+    }
+  }
+
+  private func optionRow(_ option: NostrPoll.Option) -> some View {
+    let share = tally?.share(of: option.id) ?? 0
+    let showsResults = tally.map { $0.voterCount > 0 } ?? false
+    return HStack(spacing: 8) {
+      if isChosen(option) {
+        Image(systemName: poll.isMultipleChoice ? "checkmark.square.fill" : "checkmark.circle.fill")
+          .foregroundStyle(.tint)
+      } else if canVote {
+        Image(systemName: poll.isMultipleChoice ? "square" : "circle")
+          .foregroundStyle(.secondary)
+      }
+      Text(option.label)
+        .font(.subheadline)
+        .foregroundStyle(.primary)
+        .multilineTextAlignment(.leading)
+      Spacer(minLength: 8)
+      if showsResults {
+        Text(share, format: .percent.precision(.fractionLength(0)))
+          .font(.subheadline.monospacedDigit())
+          .foregroundStyle(.secondary)
+      }
+    }
+    .padding(.horizontal, 12)
+    .padding(.vertical, 10)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(alignment: .leading) {
+      GeometryReader { proxy in
+        // The app's tint (Settings › accent color), like the rest of the UI.
+        Rectangle()
+          .fill(.tint)
+          .opacity(isChosen(option) ? 0.45 : 0.3)
+          .frame(width: proxy.size.width * share)
+      }
+    }
+    .background(Color(uiColor: .tertiarySystemFill))
+    .clipShape(RoundedRectangle(cornerRadius: 8))
+    .contentShape(RoundedRectangle(cornerRadius: 8))
+    .animation(.easeOut(duration: 0.25), value: share)
+  }
+
+  private var viewerPublicKey: String? {
+    keyManager.selectedPrivateKeyHex.flatMap { privkey_to_pubkey(privkey: $0) }
+  }
+
+  /// Open, not yet answered by the active key, and the key can sign.
+  private var canVote: Bool {
+    !poll.isEnded()
+      && keyManager.selectedPrivateKeyHex != nil
+      && (tally?.viewerChoices.isEmpty ?? true)
+  }
+
+  private func isChosen(_ option: NostrPoll.Option) -> Bool {
+    pendingChoices.contains(option.id) || tally?.viewerChoices.contains(option.id) == true
+  }
+
+  private var footerText: String {
+    var parts: [String] = []
+    if let tally {
+      parts.append(tally.voterCount == 1 ? "1 vote" : "\(tally.voterCount) votes")
+    } else {
+      parts.append("Loading votes")
+    }
+    if let endsAt = poll.endsAt {
+      parts.append(
+        poll.isEnded()
+          ? "Final results"
+          : "Ends \(endsAt.formatted(.relative(presentation: .named)))"
+      )
+    }
+    return parts.joined(separator: " · ")
+  }
+
+  private func accessibilityValue(for option: NostrPoll.Option) -> String {
+    let votes = tally?.votesByOption[option.id] ?? 0
+    let share = (tally?.share(of: option.id) ?? 0).formatted(.percent.precision(.fractionLength(0)))
+    return "\(votes) \(votes == 1 ? "vote" : "votes"), \(share)"
+  }
+
+  private func select(_ option: NostrPoll.Option) {
+    guard canVote else { return }
+    if poll.isMultipleChoice {
+      if pendingChoices.contains(option.id) {
+        pendingChoices.remove(option.id)
+      } else {
+        pendingChoices.insert(option.id)
+      }
+    } else {
+      vote(for: [option.id])
+    }
+  }
+
+  @MainActor
+  private func loadResponses() async {
+    let cached = tally
+    // Closed polls can't change; open ones refresh behind the cached results.
+    if cached != nil, poll.isEnded() { return }
+    let events = await NostrPollLookup.responses(
+      to: poll,
+      activeRelayURLs: nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:))
+    )
+    guard !Task.isCancelled else { return }
+    let fetched = NostrPollTally(poll: poll, events: events, viewerPublicKey: viewerPublicKey)
+    // Keep a vote just cast here until relays return it.
+    if let cached, !cached.viewerChoices.isEmpty, fetched.viewerChoices.isEmpty { return }
+    // A failed refresh (no events at all) shouldn't wipe known results.
+    if let cached, cached.voterCount > 0, fetched.voterCount == 0 { return }
+    tally = fetched
+  }
+
+  private func vote(for optionIDs: [String]) {
+    guard let privateKeyHex = keyManager.selectedPrivateKeyHex, !optionIDs.isEmpty else {
+      EfimerousManager.shared.showMessage("Add a private key to vote")
+      return
+    }
+    // NIP-88: responses go to the poll's relays as well as the voter's.
+    let relayURLs = PublishedRelayListPolicy.uniqueURLs(
+      poll.relayHints.compactMap(PublishedRelayListPolicy.normalizedRelayURL)
+        + nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:))
+    )
+    guard !relayURLs.isEmpty else {
+      EfimerousManager.shared.showMessage("Select at least one relay")
+      return
+    }
+
+    do {
+      let draft = NIP88.response(to: poll, optionIDs: optionIDs, relayHint: poll.relayHints.first)
+      let response = try PostEventContent(privateKeyHex: privateKeyHex, draft: draft)
+      isPublishing = true
+      UIImpactFeedbackGenerator(style: .light).impactOccurred()
+
+      var completed = 0
+      var failed = 0
+      for relayURL in relayURLs {
+        response.sendToNostr(relayUrl: relayURL, contentSafety: contentSafety) { result in
+          DispatchQueue.main.async {
+            completed += 1
+            if case .failure = result { failed += 1 }
+            guard completed == relayURLs.count else { return }
+            isPublishing = false
+            pendingChoices = []
+            if failed == relayURLs.count {
+              EfimerousManager.shared.showMessage("Could not send your vote")
+              return
+            }
+            // Count the vote now instead of waiting for relays to echo it.
+            tally = NostrPollTally(
+              merging: tally,
+              viewerResponse: NostrPollTally.Response(
+                publicKey: response.event.publicKey.lowercased(),
+                createdAt: Date(),
+                optionIDs: optionIDs
+              ),
+              poll: poll
+            )
+          }
+        }
+      }
+    } catch {
+      EfimerousManager.shared.showMessage("Could not create your vote")
+    }
+  }
+}
+
+/// Poll results already loaded this session, keyed by poll and viewer.
+@MainActor
+enum NostrPollTallyCache {
+  private final class Box {
+    let tally: NostrPollTally
+    init(_ tally: NostrPollTally) { self.tally = tally }
+  }
+
+  private static let cache: NSCache<NSString, Box> = {
+    let cache = NSCache<NSString, Box>()
+    cache.countLimit = 200
+    return cache
+  }()
+
+  static func tally(forKey key: String) -> NostrPollTally? {
+    cache.object(forKey: key as NSString)?.tally
+  }
+
+  static func store(_ tally: NostrPollTally, forKey key: String) {
+    cache.setObject(Box(tally), forKey: key as NSString)
+  }
+}
+
+extension NostrPollTally {
+  /// `tally` with the viewer's own vote added, before relays echo it back.
+  init(merging tally: NostrPollTally?, viewerResponse: Response, poll: NostrPoll) {
+    var votes = tally?.votesByOption ?? [:]
+    let choices = poll.isMultipleChoice
+      ? Array(Set(viewerResponse.optionIDs))
+      : Array(viewerResponse.optionIDs.prefix(1))
+    for choice in choices { votes[choice, default: 0] += 1 }
+    self.init(
+      votesByOption: votes,
+      voterCount: (tally?.voterCount ?? 0) + 1,
+      viewerChoices: Set(choices)
+    )
+  }
+}
+
+/// An audio file in a note, such as a NIP-A0 voice message: play/pause,
+/// waveform with seeking, and duration, as in chat.
+private struct EventAudioAttachment: View {
+  let presentation: EventPresentationModel
+  /// In a feed row: a tap on the card (outside the play button) opens the
+  /// post, as its text would. A voice message usually has no text, so the
+  /// card is the post's body. A horizontal drag on the waveform still seeks.
+  var onOpen: (() -> Void)?
+
+  @EnvironmentObject private var coordinator: Coordinator
+
+  var body: some View {
+    if let onOpen {
+      player
+        .contentShape(RoundedRectangle(cornerRadius: 12))
+        .onTapGesture(perform: onOpen)
+        .accessibilityAction(named: "Open post", onOpen)
+    } else {
+      player
+    }
+  }
+
+  @ViewBuilder
+  private var player: some View {
+    if let audioUrl = presentation.audioUrl {
+      VoiceMessagePlayer(
+        url: audioUrl,
+        knownWaveform: presentation.voiceMetadata.map {
+          VoiceMessageWaveform(samples: $0.samples, duration: $0.duration)
+        },
+        controlColor: coordinator.accentColorSwitcher,
+        onWaveformTap: onOpen
+      )
+      .padding(.horizontal, 10)
+      .padding(.vertical, 4)
+      .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+      .id(audioUrl)
+    }
+  }
 }
 
 private struct EventInlineMedia: View {
@@ -3901,12 +4432,18 @@ private struct EventInlineMedia: View {
 
   @ViewBuilder
   private var media: some View {
+    EventAudioAttachment(presentation: presentation)
+
     if let inlineImage = presentation.inlineImage {
       EventDecodedImageAttachment(image: inlineImage, isBlurred: $isBlurred)
     }
 
     if let soundCloud = presentation.soundCloud {
       SoundCloudEventPlayer(embed: soundCloud, framedLikeMention: false)
+    }
+
+    if let youTube = presentation.youTube {
+      YouTubeEventPlayer(embed: youTube)
     }
 
     if let videoUrl = presentation.videoUrl {
@@ -3957,6 +4494,7 @@ private struct EventInlineMedia: View {
             .imageThumbnailPixelSize: CGSize(width: 1_024, height: 768)
           ]
         )
+        .placeholder { EventMediaSkeleton() }
         .onSuccess { image, _, _ in
           recordMediaAspectRatio(image.size, for: imageUrl)
         }
@@ -3965,6 +4503,7 @@ private struct EventInlineMedia: View {
         .blur(radius: isBlurred ? 40 : 0)
       default:
         KFImage(imageUrl)
+          .placeholder { EventMediaSkeleton() }
           .setProcessor(
             DownsamplingImageProcessor(size: CGSize(width: 1_024, height: 768))
           )
@@ -3989,17 +4528,12 @@ private struct EventInlineMedia: View {
     @ViewBuilder content: @escaping () -> Content
   ) -> some View {
     GeometryReader { proxy in
-      ZStack {
-        EventMediaSkeleton()
-
-        content()
-          .frame(width: proxy.size.width, height: proxy.size.height)
-          .clipped()
-      }
+      content()
+        .frame(width: proxy.size.width, height: proxy.size.height)
+        .clipped()
     }
     .aspectRatio(aspectRatio, contentMode: .fit)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .background(Color.secondary.opacity(0.08))
     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
     .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
   }
@@ -4080,6 +4614,362 @@ private struct EventInlineMedia: View {
   }
 }
 
+/// A linked NIP-23 article: kind and reading time, date, title, summary and
+/// author. Tapping it opens the article to read.
+struct ArticleReferencePreview: View {
+  private enum Phase: Equatable {
+    case loading
+    case resolved(NostrArticle)
+    case notFound
+  }
+
+  let reference: NostrAddressReference
+
+  @EnvironmentObject private var nostrData: NostrData
+  @Environment(\.openURL) private var openURL
+  @Query private var authorProfiles: [RUserProfile]
+
+  @State private var phase: Phase
+
+  init(reference: NostrAddressReference) {
+    self.reference = reference
+    let publicKey = reference.publicKey
+    var descriptor = FetchDescriptor<RUserProfile>(predicate: #Predicate { $0.publicKey == publicKey })
+    descriptor.fetchLimit = 1
+    _authorProfiles = Query(descriptor)
+    _phase = State(
+      initialValue: NostrArticleLookup.cachedArticle(for: reference).map(Phase.resolved) ?? .loading
+    )
+  }
+
+  var body: some View {
+    Button {
+      if let url = reference.webURL {
+        openURL(url)
+      }
+    } label: {
+      Group {
+        switch phase {
+        case .loading:
+          MentionedNoteSkeleton(accessibilityLabel: "Loading article")
+        case .resolved(let article):
+          card(article)
+        case .notFound:
+          notFoundCard
+        }
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .padding(14)
+      .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+      .overlay {
+        RoundedRectangle(cornerRadius: 12)
+          .stroke(Color.secondary.opacity(0.16), lineWidth: 1)
+      }
+      .contentShape(RoundedRectangle(cornerRadius: 12))
+    }
+    .buttonStyle(.plain)
+    .accessibilityHint("Opens the article")
+    .task(id: reference) {
+      await resolve()
+    }
+    .task(id: authorProfiles.first?.hasFeedDisplayMetadata == true) {
+      requestAuthorProfileIfNeeded()
+    }
+    .onDisappear {
+    }
+  }
+
+  private func card(_ article: NostrArticle) -> some View {
+    VStack(alignment: .leading, spacing: 10) {
+      HStack(alignment: .firstTextBaseline, spacing: 6) {
+        Label("Article", systemImage: "doc.text")
+          .font(.footnote.weight(.semibold))
+        Text("· \(article.readingMinutes) min read")
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+        Spacer(minLength: 8)
+        Text(Self.dateText(article.publishedAt))
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+      }
+      .lineLimit(1)
+
+      Text(article.title)
+        .font(.headline)
+        .foregroundStyle(.primary)
+        .lineLimit(3)
+        .multilineTextAlignment(.leading)
+
+      if !article.summary.isEmpty {
+        Text(article.summary)
+          .font(.subheadline)
+          .foregroundStyle(.secondary)
+          .lineLimit(3)
+          .multilineTextAlignment(.leading)
+      }
+
+      HStack(spacing: 8) {
+        AvatarView(publicKey: reference.publicKey, url: authorProfiles.first?.avatarUrl, size: 24)
+        Text(authorName)
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+          .lineLimit(1)
+        Spacer(minLength: 8)
+        HStack(spacing: 4) {
+          Text("Read article")
+          Image(systemName: "arrow.right")
+        }
+        .font(.footnote.weight(.semibold))
+        .foregroundStyle(.primary)
+      }
+      .padding(.top, 4)
+    }
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(
+      "Article: \(article.title), by \(authorName), \(article.readingMinutes) minute read"
+    )
+    .accessibilityAddTraits(.isLink)
+  }
+
+  private var notFoundCard: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Label(reference.kind == 30024 ? "Draft" : "Article", systemImage: "doc.text")
+        .font(.footnote.weight(.semibold))
+      Text("Article details aren't on your relays. Open it on the web.")
+        .font(.subheadline)
+        .foregroundStyle(.secondary)
+    }
+    .accessibilityElement(children: .combine)
+    .accessibilityAddTraits(.isLink)
+  }
+
+  private var authorName: String {
+    if let name = authorProfiles.first?.name, name.isValidName() { return name }
+    return (bech32_pubkey(reference.publicKey) ?? reference.publicKey).accordionString(index: 6)
+  }
+
+  private static func dateText(_ date: Date) -> String {
+    let sameYear = Calendar.current.isDate(date, equalTo: Date(), toGranularity: .year)
+    return sameYear
+      ? date.formatted(.dateTime.month(.abbreviated).day())
+      : date.formatted(.dateTime.month(.abbreviated).day().year())
+  }
+
+  @MainActor
+  private func resolve() async {
+    if case .resolved = phase { return }
+    let article = await NostrArticleLookup.fetch(
+      reference,
+      activeRelayURLs: nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:)),
+      modelContainer: nostrData.modelContainer
+    )
+    guard !Task.isCancelled else { return }
+    phase = article.map(Phase.resolved) ?? .notFound
+  }
+
+  @MainActor
+  private func requestAuthorProfileIfNeeded() {
+    guard authorProfiles.first?.hasFeedDisplayMetadata != true else { return }
+    let publicKey = reference.publicKey
+    let hints = reference.relayHints.compactMap(URL.init(string:))
+    Task {
+      // `authorProfiles` (@Query) shows the stored profile when it lands.
+      await AuthorProfileRefresher.shared.refresh(
+        publicKeys: [publicKey], nostrData: nostrData, hintRelayURLs: hints)
+    }
+  }
+}
+
+/// A linked addressable event: the article card for articles, a compact
+/// event card for every other kind.
+struct AddressReferencePreview: View {
+  let reference: NostrAddressReference
+
+  var body: some View {
+    if reference.isArticle {
+      ArticleReferencePreview(reference: reference)
+    } else {
+      AddressableEventPreview(reference: reference)
+    }
+  }
+}
+
+/// A compact card for a linked addressable event (an app, live event,
+/// listing, video…), like a quoted note: picture, kind, title, summary and
+/// author. Opens it on the web, where clients for its kind can show it.
+struct AddressableEventPreview: View {
+  private enum Phase: Equatable {
+    case loading
+    case resolved(NostrAddressableSummary)
+    case notFound
+  }
+
+  let reference: NostrAddressReference
+
+  @EnvironmentObject private var nostrData: NostrData
+  @EnvironmentObject private var coordinator: Coordinator
+  @Environment(\.openURL) private var openURL
+  @Query private var authorProfiles: [RUserProfile]
+
+  @State private var phase: Phase
+
+  init(reference: NostrAddressReference) {
+    self.reference = reference
+    let publicKey = reference.publicKey
+    var descriptor = FetchDescriptor<RUserProfile>(predicate: #Predicate { $0.publicKey == publicKey })
+    descriptor.fetchLimit = 1
+    _authorProfiles = Query(descriptor)
+    _phase = State(
+      initialValue: NostrAddressLookup.cachedSummary(for: reference).map(Phase.resolved) ?? .loading
+    )
+  }
+
+  var body: some View {
+    Button {
+      if let url = reference.webURL {
+        openURL(url)
+      }
+    } label: {
+      Group {
+        switch phase {
+        case .loading:
+          MentionedNoteSkeleton(accessibilityLabel: "Loading linked event")
+        case .resolved(let summary):
+          card(summary)
+        case .notFound:
+          notFoundCard
+        }
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .padding(12)
+      .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+      .overlay {
+        RoundedRectangle(cornerRadius: 12)
+          .stroke(Color.secondary.opacity(0.16), lineWidth: 1)
+      }
+      .contentShape(RoundedRectangle(cornerRadius: 12))
+    }
+    .buttonStyle(.plain)
+    .accessibilityHint("Opens it on the web")
+    .task(id: reference) {
+      await resolve()
+    }
+    .task(id: authorProfiles.first?.hasFeedDisplayMetadata == true) {
+      requestAuthorProfileIfNeeded()
+    }
+    .onDisappear {
+    }
+  }
+
+  private func card(_ summary: NostrAddressableSummary) -> some View {
+    HStack(alignment: .top, spacing: 12) {
+      thumbnail(summary)
+
+      VStack(alignment: .leading, spacing: 4) {
+        Label(summary.kindLabel, systemImage: summary.systemImage)
+          .font(.footnote.weight(.semibold))
+          .foregroundStyle(.secondary)
+          .lineLimit(1)
+
+        Text(summary.title)
+          .font(.headline)
+          .foregroundStyle(.primary)
+          .lineLimit(2)
+          .multilineTextAlignment(.leading)
+
+        if !summary.summary.isEmpty {
+          Text(summary.summary)
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+            .lineLimit(2)
+            .multilineTextAlignment(.leading)
+        }
+
+        HStack(spacing: 6) {
+          AvatarView(publicKey: reference.publicKey, url: authorProfiles.first?.avatarUrl, size: 18)
+          Text(authorName)
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+          Spacer(minLength: 8)
+          Image(systemName: "arrow.up.right")
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(.secondary)
+        }
+        .padding(.top, 2)
+      }
+    }
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel("\(summary.kindLabel): \(summary.title), by \(authorName)")
+    .accessibilityAddTraits(.isLink)
+  }
+
+  @ViewBuilder
+  private func thumbnail(_ summary: NostrAddressableSummary) -> some View {
+    let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+    // "Ask First" keeps remote pictures until the user asks.
+    if let imageURL = summary.imageURL, coordinator.selectedAttachmentLoadingMode == .automatically {
+      KFImage(imageURL)
+        .placeholder { Color.secondary.opacity(0.12) }
+        .setProcessor(DownsamplingImageProcessor(size: CGSize(width: 168, height: 168)))
+        .resizable()
+        .scaledToFill()
+        .frame(width: 56, height: 56)
+        .clipShape(shape)
+        .accessibilityHidden(true)
+    } else {
+      Image(systemName: summary.systemImage)
+        .font(.title3)
+        .foregroundStyle(.secondary)
+        .frame(width: 56, height: 56)
+        .background(Color.secondary.opacity(0.12), in: shape)
+        .accessibilityHidden(true)
+    }
+  }
+
+  private var notFoundCard: some View {
+    let label = NostrAddressableSummary.label(kind: reference.kind, alt: nil)
+    return VStack(alignment: .leading, spacing: 6) {
+      Label(label.title, systemImage: label.systemImage)
+        .font(.footnote.weight(.semibold))
+      Text("Details aren't on your relays. Open it on the web.")
+        .font(.subheadline)
+        .foregroundStyle(.secondary)
+    }
+    .accessibilityElement(children: .combine)
+    .accessibilityAddTraits(.isLink)
+  }
+
+  private var authorName: String {
+    if let name = authorProfiles.first?.name, name.isValidName() { return name }
+    return (bech32_pubkey(reference.publicKey) ?? reference.publicKey).accordionString(index: 6)
+  }
+
+  @MainActor
+  private func resolve() async {
+    if case .resolved = phase { return }
+    let event = await NostrAddressLookup.fetch(
+      reference,
+      activeRelayURLs: nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:)),
+      modelContainer: nostrData.modelContainer
+    )
+    guard !Task.isCancelled else { return }
+    phase = event.map { .resolved(NostrAddressableSummary(event: $0)) } ?? .notFound
+  }
+
+  @MainActor
+  private func requestAuthorProfileIfNeeded() {
+    guard authorProfiles.first?.hasFeedDisplayMetadata != true else { return }
+    let publicKey = reference.publicKey
+    let hints = reference.relayHints.compactMap(URL.init(string:))
+    Task {
+      // `authorProfiles` (@Query) shows the stored profile when it lands.
+      await AuthorProfileRefresher.shared.refresh(
+        publicKeys: [publicKey], nostrData: nostrData, hintRelayURLs: hints)
+    }
+  }
+}
+
 private struct MentionedNoteSkeleton: View {
   var accessibilityLabel = "Loading mentioned note"
 
@@ -4129,6 +5019,13 @@ struct EventReferencePreview: View {
   var unavailableTitle = "Mentioned note unavailable."
   var loadingTitle = "Loading mentioned note"
   var accessibilityNoun = "mentioned note"
+  /// Compact context above a reply (e.g. "Replying to"): smaller, text only,
+  /// no media or nested quotes.
+  var contextTitle: String?
+  /// Replaces the default tap (open the referenced note).
+  var onOpen: (() -> Void)?
+
+  private var isCompact: Bool { contextTitle != nil }
 
   @EnvironmentObject private var nostrData: NostrData
   @EnvironmentObject private var navigation: AppNavigation
@@ -4136,12 +5033,17 @@ struct EventReferencePreview: View {
   @EnvironmentObject private var coordinator: Coordinator
 
   @State private var phase: Phase = .loading
-  @State private var profileRequest: ProfileSearchRequest?
   @State private var profileRequestID: UUID?
+  @State private var mentionRequests: [ProfileSearchRequest] = []
+
+  private static let maximumResolvedMentions = 8
+  private static let maximumNestedReferences = 3
 
   var body: some View {
     Group {
       switch phase {
+      case .loading where isCompact:
+        statusLabel(loadingTitle, systemImage: nil)
       case .loading:
         MentionedNoteSkeleton(accessibilityLabel: loadingTitle)
       case .notFound:
@@ -4154,8 +5056,8 @@ struct EventReferencePreview: View {
         }
       }
     }
-    .frame(maxWidth: .infinity, minHeight: 88, alignment: .leading)
-    .padding(12)
+    .frame(maxWidth: .infinity, minHeight: isCompact ? nil : 88, alignment: .leading)
+    .padding(isCompact ? 10 : 12)
     .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
     .overlay {
       RoundedRectangle(cornerRadius: 8)
@@ -4165,9 +5067,9 @@ struct EventReferencePreview: View {
       await resolveReference()
     }
     .onDisappear {
-      profileRequest?.cancel()
-      profileRequest = nil
       profileRequestID = nil
+      mentionRequests.forEach { $0.cancel() }
+      mentionRequests = []
     }
   }
 
@@ -4196,18 +5098,32 @@ struct EventReferencePreview: View {
     let quotedPresentation = EventRenderCache.shared.rendered(
       for: EventViewModel(feedItem: preview.item)
     )
-    let excerpt = excerpt(from: quotedPresentation)
+    let excerpt = excerpt(from: quotedPresentation, mentionNames: preview.mentionNames)
+    // Notes quoted by the quoted note: shown as compact rows, never as nested cards.
+    let nestedReferences = quotedPresentation.eventReferences
+      .filter { $0.id != sourceEventID && $0.id != reference.id }
+      .prefix(Self.maximumNestedReferences)
 
     return VStack(alignment: .leading, spacing: 8) {
       Button {
-        navigation.push(.event(reference: reference))
+        if let onOpen {
+          onOpen()
+        } else {
+          navigation.push(.event(reference: reference))
+        }
       } label: {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: isCompact ? 6 : 8) {
+          if let contextTitle {
+            Label(contextTitle, systemImage: "arrowshape.turn.up.left")
+              .font(.caption.weight(.semibold))
+              .foregroundStyle(.secondary)
+          }
+
           HStack(spacing: 8) {
             AvatarView(
               publicKey: preview.item.pubkey,
               url: preview.profile?.avatarURL,
-              size: 30
+              size: isCompact ? 22 : 30
             )
 
             HStack(spacing: 4) {
@@ -4230,11 +5146,11 @@ struct EventReferencePreview: View {
             )
           }
 
-          if !excerpt.isEmpty {
+          if !excerpt.characters.isEmpty {
             Text(excerpt)
               .font(.subheadline)
-              .foregroundStyle(.primary)
-              .lineLimit(3)
+              .foregroundStyle(isCompact ? .secondary : .primary)
+              .lineLimit(isCompact ? 2 : 3)
               .multilineTextAlignment(.leading)
               .frame(maxWidth: .infinity, alignment: .leading)
           }
@@ -4243,9 +5159,53 @@ struct EventReferencePreview: View {
         .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
-      .accessibilityLabel("Open \(accessibilityNoun) by \(displayName(for: preview))")
+      .accessibilityLabel(
+        contextTitle.map { "\($0) \(displayName(for: preview)): \(String(excerpt.characters))" }
+          ?? "Open \(accessibilityNoun) by \(displayName(for: preview))"
+      )
 
-      EventInlineMedia(presentation: quotedPresentation)
+      if !isCompact {
+        if let poll = NostrPoll(
+          id: preview.item.eventId,
+          publicKey: preview.item.pubkey,
+          kind: preview.item.kind,
+          content: preview.item.content,
+          tags: preview.item.tags
+        ) {
+          NostrPollView(poll: poll)
+        }
+
+        EventInlineMedia(presentation: quotedPresentation)
+      }
+
+      ForEach(isCompact ? [] : Array(nestedReferences)) { nestedReference in
+        Button {
+          navigation.push(.event(reference: nestedReference))
+        } label: {
+          Label("Quoted note", systemImage: "quote.bubble")
+            .font(.footnote.weight(.semibold))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .accessibilityHint("Opens the note quoted in this \(accessibilityNoun)")
+      }
+
+      // Addressable events (articles, apps, …) linked by the quoted note:
+      // compact rows, never nested cards.
+      ForEach(isCompact ? [] : quotedPresentation.articleReferences) { article in
+        if let url = article.webURL {
+          let label = NostrAddressableSummary.label(kind: article.kind, alt: nil)
+          Link(destination: url) {
+            Label(label.title, systemImage: label.systemImage)
+              .font(.footnote.weight(.semibold))
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(.borderless)
+          .accessibilityHint("Opens the \(label.title.lowercased()) linked in this \(accessibilityNoun)")
+        }
+      }
     }
   }
 
@@ -4266,13 +5226,67 @@ struct EventReferencePreview: View {
       return
     }
 
+    let mentionKeys = mentionPublicKeys(in: item)
     phase = .resolved(
       EventReferencePreviewModel(
         item: item,
-        profile: profileSnapshot(for: item.pubkey)
+        profile: profileSnapshot(for: item.pubkey),
+        mentionNames: storedMentionNames(for: mentionKeys)
       )
     )
     requestQuotedAuthorProfileIfNeeded(for: item.pubkey)
+    requestMissingMentionProfiles(mentionKeys)
+  }
+
+  private func mentionPublicKeys(in item: FeedItem) -> [String] {
+    Array(
+      NostrInlineText.profileMentionPublicKeys(in: item.content)
+        .map { $0.lowercased() }
+        .prefix(Self.maximumResolvedMentions)
+    )
+  }
+
+  private func storedMentionNames(for publicKeys: [String]) -> [String: String] {
+    guard !publicKeys.isEmpty else { return [:] }
+    let keys = publicKeys
+    let context = ModelContext(nostrData.modelContainer)
+    let descriptor = FetchDescriptor<RUserProfile>(
+      predicate: #Predicate { keys.contains($0.publicKey) }
+    )
+    let profiles = (try? context.fetch(descriptor)) ?? []
+    return Dictionary(
+      profiles
+        .filter { $0.name.isValidName() }
+        .map { ($0.publicKey, $0.name) },
+      uniquingKeysWith: { first, _ in first }
+    )
+  }
+
+  @MainActor
+  private func requestMissingMentionProfiles(_ publicKeys: [String]) {
+    guard case .resolved(let preview) = phase else { return }
+    let missing = publicKeys.filter { preview.mentionNames[$0] == nil }
+    guard !missing.isEmpty else { return }
+
+    let repository = NostrProfileSearchRepository(nostrData: nostrData)
+    let itemID = preview.item.id
+    for publicKey in missing {
+      let request = repository.search(mode: .publicKey(publicKey), limit: 1) { _ in
+        Task { @MainActor in
+          applyStoredMentionNames(forItemID: itemID)
+        }
+      }
+      mentionRequests.append(request)
+    }
+  }
+
+  @MainActor
+  private func applyStoredMentionNames(forItemID itemID: String) {
+    guard case .resolved(var preview) = phase, preview.item.id == itemID else { return }
+    let names = storedMentionNames(for: mentionPublicKeys(in: preview.item))
+    guard names != preview.mentionNames else { return }
+    preview.mentionNames = names
+    phase = .resolved(preview)
   }
 
   @MainActor
@@ -4282,26 +5296,37 @@ struct EventReferencePreview: View {
       return
     }
 
-    profileRequest?.cancel()
     let requestID = UUID()
     profileRequestID = requestID
-    let repository = NostrProfileSearchRepository(nostrData: nostrData)
-    profileRequest = repository.search(mode: .publicKey(key), limit: 1) { profiles in
-      Task { @MainActor in
+    let hints = reference.relayHints.compactMap(URL.init(string:))
+    Task { @MainActor in
+      await AuthorProfileRefresher.shared.refresh(
+        publicKeys: [key], nostrData: nostrData, hintRelayURLs: hints
+      ) {
+        // The first relay that answers shows the name; slower ones only
+        // replace it with a newer profile.
         guard profileRequestID == requestID else { return }
-        profileRequest = nil
+        applyStoredQuotedAuthorProfile(for: key)
+      }
+      guard profileRequestID == requestID else { return }
 
-        if let profile = profiles.first(where: { $0.publicKey == key }) {
-          let identifier = profile.nip05.trimmingCharacters(in: .whitespacesAndNewlines)
-          if NIP05.parse(identifier) != nil {
-            await nostrData.verifyNIP05IfNeeded(forPublicKey: key, identifier: identifier)
-          }
-        }
-
+      let identifier = storedNIP05(for: key)
+      if NIP05.parse(identifier) != nil {
+        await nostrData.verifyNIP05IfNeeded(forPublicKey: key, identifier: identifier)
         guard profileRequestID == requestID else { return }
         applyStoredQuotedAuthorProfile(for: key)
       }
     }
+  }
+
+  private func storedNIP05(for publicKey: String) -> String {
+    let targetPublicKey = publicKey
+    var descriptor = FetchDescriptor<RUserProfile>(
+      predicate: #Predicate { $0.publicKey == targetPublicKey }
+    )
+    descriptor.fetchLimit = 1
+    let profile = try? ModelContext(nostrData.modelContainer).fetch(descriptor).first
+    return profile?.nip05.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
   }
 
   @MainActor
@@ -4315,7 +5340,11 @@ struct EventReferencePreview: View {
     let snapshot = profileSnapshot(for: publicKey)
     guard snapshot != preview.profile else { return }
     phase = .resolved(
-      EventReferencePreviewModel(item: preview.item, profile: snapshot)
+      EventReferencePreviewModel(
+        item: preview.item,
+        profile: snapshot,
+        mentionNames: preview.mentionNames
+      )
     )
   }
 
@@ -4343,10 +5372,28 @@ struct EventReferencePreview: View {
       ?? preview.item.pubkey.accordionString(index: 8)
   }
 
-  private func excerpt(from presentation: EventPresentationModel) -> String {
-    let visible = presentation.contentWithoutImageLinks ?? presentation.contentFormatted
-    guard let visible else { return "" }
-    return String(visible.characters).trimmingCharacters(in: .whitespacesAndNewlines)
+  /// The quoted note's text with mentions shown as `@name` and `naddr`s as
+  /// labels. Links are dropped: the whole excerpt sits inside one button.
+  private func excerpt(
+    from presentation: EventPresentationModel,
+    mentionNames: [String: String]
+  ) -> AttributedString {
+    guard let visible = presentation.contentWithoutImageLinks ?? presentation.contentFormatted
+    else { return AttributedString() }
+
+    var resolved = NostrInlineText.trimmingBoundaryWhitespace(
+      from: NostrInlineText.resolvingProfileMentions(
+        in: visible,
+        displayNamesByPublicKey: mentionNames
+      )
+    )
+    for run in resolved.runs where run.link != nil {
+      resolved[run.range].link = nil
+      resolved[run.range].foregroundColor = coordinator.accentColorSwitcher
+      resolved[run.range].inlinePresentationIntent = .stronglyEmphasized
+    }
+    resolved.font = nil
+    return resolved
   }
 
   private func shouldHide(_ item: FeedItem) -> Bool {
@@ -4369,7 +5416,16 @@ struct EventReferencePreview: View {
 struct EventPresentationModel {
   let contentFormatted: AttributedString?
   let contentWithoutImageLinks: AttributedString?
-  let eventReference: NostrEventReference?
+  /// Referenced notes (`note`/`nevent`) rendered as quote cards, in order.
+  let eventReferences: [NostrEventReference]
+  /// Linked addressable events (`naddr`), in order: articles as article
+  /// cards, every other kind as a compact event card.
+  var articleReferences: [NostrAddressReference] = []
+  /// An audio file (e.g. a NIP-A0 voice message), played inline.
+  var audioUrl: URL? = nil
+  var voiceMetadata: VoiceMessageMetadata? = nil
+  /// The first YouTube link, played inline instead of shown as text.
+  var youTube: YouTubeEmbed? = nil
   let imageUrls: [URL]
   let videoUrl: URL?
   let linkPreview: LinkPreviewDescriptor?
@@ -4536,6 +5592,11 @@ final class EventRenderCache {
     return rendered
   }
 
+  /// Further references stay as inline links so a post can't fan out into
+  /// an unbounded number of relay lookups.
+  private static let maximumEmbeddedEventReferences = 3
+  private static let maximumEmbeddedArticleReferences = 2
+
   private func render(content: String, tags: [NostrTag]) -> EventPresentationModel {
     let mediaDimensions = NIP92MediaMetadata.dimensionsByURL(from: tags)
     let mediaMIMETypes = NIP92MediaMetadata.mimeTypesByURL(from: tags)
@@ -4548,7 +5609,7 @@ final class EventRenderCache {
       return EventPresentationModel(
         contentFormatted: nil,
         contentWithoutImageLinks: nil,
-        eventReference: nil,
+        eventReferences: [],
         imageUrls: [],
         videoUrl: nil,
         linkPreview: nil,
@@ -4559,8 +5620,19 @@ final class EventRenderCache {
     }
 
     let displayContent = NostrInlineText.displayContent(textContent)
-    let eventReference = NostrEventLinks.firstReference(in: displayContent)
-    let contentWithoutEventReference = NostrEventLinks.removingFirstReference(from: displayContent)
+    let eventReferences = NostrEventLinks.references(
+      in: displayContent,
+      limit: Self.maximumEmbeddedEventReferences
+    )
+    let contentWithoutNoteLinks = NostrEventLinks.removing(eventReferences, from: displayContent)
+    let articleReferences = NostrAddressLinks.addressReferences(
+      in: contentWithoutNoteLinks,
+      limit: Self.maximumEmbeddedArticleReferences
+    )
+    let contentWithoutEventReference = NostrAddressLinks.removing(
+      articleReferences,
+      from: contentWithoutNoteLinks
+    )
     let parsedAttributed = try? AttributedString(
       markdown: contentWithoutEventReference,
       options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
@@ -4570,7 +5642,8 @@ final class EventRenderCache {
       return EventPresentationModel(
         contentFormatted: nil,
         contentWithoutImageLinks: nil,
-        eventReference: eventReference,
+        eventReferences: eventReferences,
+        articleReferences: articleReferences,
         imageUrls: [],
         videoUrl: nil,
         linkPreview: nil,
@@ -4584,6 +5657,8 @@ final class EventRenderCache {
     var contentWithoutImageLinks = AttributedString()
     var imageUrls: [URL] = []
     var videoUrl: URL?
+    var audioUrl: URL?
+    var youTube: YouTubeEmbed?
     var linkPreview: LinkPreviewDescriptor?
 
     for run in attributed.runs {
@@ -4606,6 +5681,16 @@ final class EventRenderCache {
         continue
       }
 
+      if audioUrl == nil, absoluteURL.isAudioType(mimeType: mimeType) {
+        audioUrl = absoluteURL
+        continue
+      }
+
+      if youTube == nil, let embed = YouTubeEmbed(url: absoluteURL) {
+        youTube = embed
+        continue
+      }
+
       if linkPreview == nil, let detectedLink = LinkPreviewDescriptor.detect(url: absoluteURL) {
         linkPreview = detectedLink
         continue
@@ -4621,7 +5706,11 @@ final class EventRenderCache {
     return EventPresentationModel(
       contentFormatted: attributed,
       contentWithoutImageLinks: contentWithoutImageLinks,
-      eventReference: eventReference,
+      eventReferences: eventReferences,
+      articleReferences: articleReferences,
+      audioUrl: audioUrl,
+      voiceMetadata: audioUrl.flatMap { VoiceMessageMetadata(url: $0, tags: tags) },
+      youTube: youTube,
       imageUrls: imageUrls,
       videoUrl: videoUrl,
       linkPreview: linkPreview,
@@ -4636,8 +5725,11 @@ final class EventRenderCache {
     let ranges = NostrInlineText.emphasisRanges(in: plainText)
     let mentionTargets = NostrInlineText.profileMentionTargets(in: plainText)
     let eventLinks = NostrEventLinks.matches(in: plainText)
+    let addressLinks = NostrAddressLinks.matches(in: plainText)
 
-    guard !ranges.isEmpty || !mentionTargets.isEmpty || !eventLinks.isEmpty else {
+    guard !ranges.isEmpty || !mentionTargets.isEmpty || !eventLinks.isEmpty
+      || !addressLinks.isEmpty
+    else {
       return attributed
     }
 
@@ -4674,6 +5766,16 @@ final class EventRenderCache {
 
       emphasized[start..<end].font = .body.weight(.semibold)
       emphasized[start..<end].link = url
+    }
+
+    for addressLink in addressLinks {
+      guard let start = AttributedString.Index(addressLink.range.lowerBound, within: emphasized),
+        let end = AttributedString.Index(addressLink.range.upperBound, within: emphasized)
+      else {
+        continue
+      }
+
+      emphasized[start..<end].link = addressLink.url
     }
 
     return emphasized

@@ -55,6 +55,12 @@ struct KeyManagerView: View {
     }
     .navigationTitle("Keys")
     .navigationBarTitleDisplayMode(.inline)
+    .task {
+      await refreshProfiles(force: false)
+    }
+    .refreshable {
+      await refreshProfiles(force: true)
+    }
     .toolbar {
       ToolbarItem(placement: .navigationBarTrailing) {
         if !keyManager.storedKeys.isEmpty {
@@ -73,6 +79,12 @@ struct KeyManagerView: View {
         secondaryButton: .cancel()
       )
     }
+  }
+
+  /// Names and pictures of the stored keys, from each key's own relays.
+  private func refreshProfiles(force: Bool) async {
+    let keys = Set(keyManager.storedKeys.compactMap { keyManager.publicKeyHex(for: $0) })
+    await AuthorProfileRefresher.shared.refresh(publicKeys: keys, nostrData: nostrData, force: force)
   }
 
   private func deleteKeys(at offsets: IndexSet) {

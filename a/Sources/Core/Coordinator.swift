@@ -9,36 +9,96 @@ class Coordinator: ObservableObject {
 
   // MARK: - Properties
 
-  @AppStorage("blurredImages") var blurredImages: Bool = true  //  TODO: Load images only when unblurred
-  @AppStorage("autoplayVideos") var autoplayVideos: Bool = true
-  @Published var hideGeneralContentWarnings: Bool {
-    didSet {
-      defaults.set(hideGeneralContentWarnings, forKey: Self.contentWarningPreferenceKey)
-    }
-  }
-  @AppStorage("attachmentLoadingMode") var attachmentLoadingMode: Int = AttachmentLoadingMode.automatically.rawValue
-  @AppStorage("themeMode") var themeMode: Int = 0
-  @AppStorage("systemTintColor") var accentColor: Int = AccentColorOption.blue.rawValue
-  @AppStorage("saturationColor") var saturationColor: Double = 0.99
-  /// Works on main app saturation, focus mode should work on independent mode
-  @AppStorage("notifyMeAbout") var notifyMeAbout: Int = 0
-  @AppStorage("selectedFontSize") var selectedFontSize: FontSize = .medium
+  // Each stored key (account) has its own settings, saved under
+  // "settings.<public key hex>.<name>". A key's first use starts from the
+  // device-wide values earlier versions saved under "<name>"; with no key
+  // selected, those device-wide values are used and edited.
 
-  private static let contentWarningPreferenceKey = "hideGeneralContentWarnings"
+  @Published var blurredImages: Bool = true { didSet { save(blurredImages, Setting.blurredImages) } }  //  TODO: Load images only when unblurred
+  @Published var autoplayVideos: Bool = true { didSet { save(autoplayVideos, Setting.autoplayVideos) } }
+  @Published var hideGeneralContentWarnings: Bool = true {
+    didSet { save(hideGeneralContentWarnings, Setting.hideGeneralContentWarnings) }
+  }
+  @Published var attachmentLoadingMode: Int = AttachmentLoadingMode.automatically.rawValue {
+    didSet { save(attachmentLoadingMode, Setting.attachmentLoadingMode) }
+  }
+  @Published var themeMode: Int = 0 { didSet { save(themeMode, Setting.themeMode) } }
+  @Published var accentColor: Int = AccentColorOption.blue.rawValue { didSet { save(accentColor, Setting.accentColor) } }
+  @Published var saturationColor: Double = 0.99 { didSet { save(saturationColor, Setting.saturationColor) } }
+  /// Works on main app saturation, focus mode should work on independent mode
+  @Published var notifyMeAbout: Int = 0 { didSet { save(notifyMeAbout, Setting.notifyMeAbout) } }
+  @Published var selectedFontSize: FontSize = .medium { didSet { save(selectedFontSize.rawValue, Setting.selectedFontSize) } }
+
+  /// The defaults names, kept from when these were device-wide `@AppStorage`.
+  enum Setting {
+    static let blurredImages = "blurredImages"
+    static let autoplayVideos = "autoplayVideos"
+    static let hideGeneralContentWarnings = "hideGeneralContentWarnings"
+    static let attachmentLoadingMode = "attachmentLoadingMode"
+    static let themeMode = "themeMode"
+    static let accentColor = "systemTintColor"
+    static let saturationColor = "saturationColor"
+    static let notifyMeAbout = "notifyMeAbout"
+    static let selectedFontSize = "selectedFontSize"
+  }
+
   private let defaults: UserDefaults
+  /// The public key whose settings are shown, or nil for device-wide ones.
+  private(set) var settingsPublicKeyHex: String?
+  private var isLoadingSettings = false
 
   // MARK: - Coordinator Initializer
 
-  init(defaults: UserDefaults = .standard) {
+  init(defaults: UserDefaults = .standard, publicKeyHex: String? = nil) {
     self.defaults = defaults
-    self.hideGeneralContentWarnings = defaults.object(forKey: Self.contentWarningPreferenceKey) as? Bool ?? true
-    /// Override UI Theme mode
-    UIView.appearance(whenContainedInInstancesOf: [UIAlertController.self])
-      .overrideUserInterfaceStyle = (themeModeSwitcherUI)
+    loadSettings(for: publicKeyHex)
+  }
 
-    /// Override UI Accent Color
-    UIView.appearance(whenContainedInInstancesOf: [UIAlertController.self]).tintColor = UIColor(
-      accentColorSwitcher)
+  /// Shows and edits the settings of `publicKeyHex` (the selected key).
+  func activateSettings(for publicKeyHex: String?) {
+    let publicKeyHex = publicKeyHex?.lowercased()
+    guard publicKeyHex != settingsPublicKeyHex else { return }
+    loadSettings(for: publicKeyHex)
+  }
+
+  static func storageKey(_ name: String, publicKeyHex: String?) -> String {
+    publicKeyHex.map { "settings.\($0).\(name)" } ?? name
+  }
+
+  private func loadSettings(for publicKeyHex: String?) {
+    settingsPublicKeyHex = publicKeyHex?.lowercased()
+    isLoadingSettings = true
+    defer {
+      isLoadingSettings = false
+      applySystemAppearance()
+    }
+    blurredImages = value(Setting.blurredImages) ?? true
+    autoplayVideos = value(Setting.autoplayVideos) ?? true
+    hideGeneralContentWarnings = value(Setting.hideGeneralContentWarnings) ?? true
+    attachmentLoadingMode = value(Setting.attachmentLoadingMode) ?? AttachmentLoadingMode.automatically.rawValue
+    themeMode = value(Setting.themeMode) ?? 0
+    accentColor = value(Setting.accentColor) ?? AccentColorOption.blue.rawValue
+    saturationColor = value(Setting.saturationColor) ?? 0.99
+    notifyMeAbout = value(Setting.notifyMeAbout) ?? 0
+    selectedFontSize = (value(Setting.selectedFontSize) as String?).flatMap(FontSize.init(rawValue:)) ?? .medium
+  }
+
+  /// The key's own value, else the device-wide one.
+  private func value<Value>(_ name: String) -> Value? {
+    defaults.object(forKey: Self.storageKey(name, publicKeyHex: settingsPublicKeyHex)) as? Value
+      ?? defaults.object(forKey: name) as? Value
+  }
+
+  private func save(_ value: Any, _ name: String) {
+    guard !isLoadingSettings else { return }
+    defaults.set(value, forKey: Self.storageKey(name, publicKeyHex: settingsPublicKeyHex))
+  }
+
+  /// Alerts are UIKit and don't inherit SwiftUI's color scheme or tint.
+  private func applySystemAppearance() {
+    let alertAppearance = UIView.appearance(whenContainedInInstancesOf: [UIAlertController.self])
+    alertAppearance.overrideUserInterfaceStyle = themeModeSwitcherUI
+    alertAppearance.tintColor = UIColor(accentColorSwitcher)
   }
 
   /// Theme mode switcher (also override system UI to keep theme selection on pop up alerts)
@@ -71,10 +131,8 @@ class Coordinator: ObservableObject {
   /// Theme Mode Setter
   func setThemeMode(_ value: Int) {
     guard themeMode != value else { return }
-    objectWillChange.send()
     themeMode = value
-    UIView.appearance(whenContainedInInstancesOf: [UIAlertController.self])
-      .overrideUserInterfaceStyle = (themeModeSwitcherUI)
+    applySystemAppearance()
   }
 
   /// Accent Color Switcher
@@ -93,9 +151,7 @@ class Coordinator: ObservableObject {
   /// Tint Color Setter
   func setAccentColor(_ value: Int) {
     accentColor = value
-    UIView.appearance(whenContainedInInstancesOf: [UIAlertController.self]).tintColor = UIColor(
-      accentColorSwitcher)
-
+    applySystemAppearance()
   }
 
   /// Get actual system font size

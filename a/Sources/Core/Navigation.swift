@@ -36,6 +36,9 @@ enum NostrDeepLink {
       return publicKey.map { .profile(publicKey: $0) }
     case .note, .event:
       return NostrEventReference(rawValue: "nostr:\(token)").map { .event(reference: $0) }
+    case .address:
+      // Addressable events aren't rendered in-app yet; open their author.
+      return NostrAddressReference(rawValue: token).map { .profile(publicKey: $0.publicKey) }
     default:
       return nil
     }
@@ -88,6 +91,12 @@ final class AppNavigation: ObservableObject {
 
   var isAtRoot: Bool {
     path.isEmpty
+  }
+
+  /// Whether the visible (topmost) destination is the profile for `publicKey`.
+  func isShowingProfile(_ publicKey: String) -> Bool {
+    guard case .profile(let visiblePublicKey) = path.last else { return false }
+    return visiblePublicKey.caseInsensitiveCompare(publicKey) == .orderedSame
   }
 
   func push(

@@ -7,6 +7,8 @@ struct ProfileSearchProfile: Identifiable, Hashable, Sendable {
   let name: String
   let about: String
   let picture: String
+  let banner: String
+  let bannerAlt: String
   let nip05: String
   let createdAt: Date
 
@@ -31,6 +33,8 @@ struct ProfileSearchProfile: Identifiable, Hashable, Sendable {
       name: cachedProfile.name,
       about: cachedProfile.about,
       picture: cachedProfile.picture,
+      banner: cachedProfile.banner,
+      bannerAlt: cachedProfile.bannerAlt,
       nip05: cachedProfile.nip05,
       createdAt: cachedProfile.createdAt
     )
@@ -41,6 +45,8 @@ struct ProfileSearchProfile: Identifiable, Hashable, Sendable {
     name: String,
     about: String,
     picture: String,
+    banner: String = "",
+    bannerAlt: String = "",
     nip05: String,
     createdAt: Date
   ) {
@@ -50,6 +56,8 @@ struct ProfileSearchProfile: Identifiable, Hashable, Sendable {
     self.name = Self.bounded(name, limit: 256)
     self.about = Self.bounded(about, limit: 4_096)
     self.picture = Self.bounded(picture, limit: 2_048)
+    self.banner = Self.bounded(banner, limit: 2_048)
+    self.bannerAlt = Self.bounded(bannerAlt, limit: 1_024)
     self.nip05 = Self.bounded(nip05.lowercased(), limit: 320)
     self.createdAt = createdAt
   }
@@ -68,6 +76,8 @@ struct ProfileSearchProfile: Identifiable, Hashable, Sendable {
       name: metadata.preferredName,
       about: metadata.about ?? "",
       picture: metadata.picture ?? "",
+      banner: metadata.normalizedBanner,
+      bannerAlt: ProfileImageMetadata.alt(for: metadata.normalizedBanner, in: event.tags),
       nip05: metadata.normalizedNIP05,
       createdAt: Date(timeIntervalSince1970: TimeInterval(event.createdAt.timestamp))
     )
@@ -352,6 +362,8 @@ final class NostrProfileSearchRepository: ProfileSearchRepositoryProtocol {
         cached.name = profile.name
         cached.about = profile.about
         cached.picture = profile.picture
+        cached.banner = profile.banner
+        cached.bannerAlt = profile.bannerAlt
         cached.nip05 = profile.nip05
         cached.createdAt = profile.createdAt
         if nip05Changed {
@@ -364,6 +376,8 @@ final class NostrProfileSearchRepository: ProfileSearchRepositoryProtocol {
             name: profile.name,
             about: profile.about,
             picture: profile.picture,
+            banner: profile.banner,
+            bannerAlt: profile.bannerAlt,
             createdAt: profile.createdAt,
             nip05: profile.nip05
           )

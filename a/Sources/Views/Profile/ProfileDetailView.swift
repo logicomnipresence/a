@@ -1,5 +1,6 @@
 // a
 
+import Kingfisher
 import NostrKit
 import SwiftData
 import SDWebImageSwiftUI
@@ -30,8 +31,11 @@ struct ProfileDetailView: View {
   @State private var showProfileReportDialog = false
   @State private var isPublishingModeration = false
   @State private var profileMetadataRequest: ProfileSearchRequest?
-  @State private var isProfileVisible = false
-  @State private var selectedFeedFilter: ProfileFeedFilter = .posts
+  @State private var selectedFeedFilter: ProfileFeedFilter = .all
+  /// Automatic loads in a row that added nothing to the selected tab. Tabs like
+  /// Replies can hide whole pages, so after a few the profile stops searching.
+  @State private var emptyFilteredLoadStreak = 0
+  @State private var filteredCountAtLoadStart: Int?
   @StateObject private var profileFeedController = HomeFeedController()
   @StateObject private var supplementStore = FeedEventSupplementStore()
   @StateObject private var eventPresenter = FeedEventPresenter()
@@ -157,16 +161,16 @@ struct ProfileDetailView: View {
       supplementStore.updateSelectionPublicKey(publicKey)
     }
     .onChange(of: selectedFeedFilter) { _, _ in
+      emptyFilteredLoadStreak = 0
+      filteredCountAtLoadStart = nil
       if textNotes.isEmpty {
-        loadOlderProfilePosts()
+        loadOlderProfilePosts(userInitiated: true)
       }
     }
     .onAppear {
-      isProfileVisible = true
       profileFeedController.setViewportActive(true)
     }
     .onDisappear {
-      isProfileVisible = false
       pullRefresh.reset()
       profileFeedController.setViewportActive(false)
       profileMetadataRequest?.cancel()
@@ -359,15 +363,24 @@ struct ProfileDetailView: View {
         ProfileFeedRow(item: item, supplement: supplementStore.supplement(for: item))
       },
       footer: ProfileFeedFooterState(
-        pageState: profileFeedController.olderPageState,
+        pageState: profileFooterPageState,
         filter: selectedFeedFilter,
-        isEmpty: textNotes.isEmpty
+        isEmpty: textNotes.isEmpty,
+        loadedCount: profileFeedController.visibleItems.count
       ),
       rowSpacing: 20,
       contentInsets: NSDirectionalEdgeInsets(top: 0, leading: 0, bottom: 16, trailing: 0),
       headerContent: { state in
         VStack(spacing: 0) {
-          profileHeader(username: state.username, avatarUrl: state.avatarURL, publicKey: publicKey)
+          if let bannerURL = state.bannerURL {
+            ProfileBannerView(url: bannerURL, accessibilityDescription: state.bannerAlt)
+          }
+          profileHeader(
+            username: state.username,
+            avatarUrl: state.avatarURL,
+            publicKey: publicKey,
+            overlapsBanner: state.bannerURL != nil
+          )
           profileFeedPicker
           Divider()
         }
@@ -387,7 +400,7 @@ struct ProfileDetailView: View {
         olderProfileFeedLoader(state)
           .feedCellEnvironment(cellEnvironment)
       },
-      onNearEnd: loadOlderProfilePosts,
+      onNearEnd: { loadOlderProfilePosts() },
       onScrollOffsetChange: { offset in
         updatePrincipalOpacity(offset: -offset)
       },
@@ -416,6 +429,8 @@ struct ProfileDetailView: View {
     ProfileHeaderState(
       username: profileDisplayTitle,
       avatarURL: userProfile.avatarUrl,
+      bannerURL: userProfile.bannerURL,
+      bannerAlt: userProfile.bannerAlt,
       about: userProfile.about,
       nip05: userProfile.nip05,
       nip05VerificationStatus: userProfile.nip05VerificationStatusRaw,
@@ -448,22 +463,20 @@ struct ProfileDetailView: View {
   private func olderProfileFeedLoader(_ state: ProfileFeedFooterState) -> some View {
     switch state.pageState {
     case .available where state.isEmpty:
-      VStack(spacing: 10) {
-        Text(state.filter.loadedEmptyMessage)
-          .font(.footnote)
-          .foregroundStyle(.secondary)
-
-        Button("Search Earlier") {
-          loadOlderProfilePosts()
-        }
-        .buttonStyle(.bordered)
+      OlderSearchPausedFooter(message: state.filter.loadedEmptyMessage) {
+        loadOlderProfilePosts(userInitiated: true)
       }
-      .frame(maxWidth: .infinity)
-      .padding(.vertical, 18)
+    case .paused:
+      OlderSearchPausedFooter(
+        message: state.isEmpty ? state.filter.loadedEmptyMessage : "No more found further back."
+      ) {
+        loadOlderProfilePosts(userInitiated: true)
+      }
     case .available, .loading:
+      // Reaching this footer starts the next page (see FeedCollectionView), so
+      // the idle state already looks like loading.
       ProfileEventSkeletonBatch(count: 1)
-        .opacity(state.pageState == .loading ? 0.9 : 0.55)
-        .accessibilityHidden(state.pageState != .loading)
+        .opacity(0.9)
     case .reachedEnd:
       Text(state.isEmpty ? state.filter.emptyMessage : state.filter.endMessage)
         .font(.footnote)
@@ -475,15 +488,44 @@ struct ProfileDetailView: View {
     }
   }
 
-  private func loadOlderProfilePosts() {
-    guard isProfileVisible,
-      profileFeedController.canLoadOlder,
+  private static let maximumEmptyFilteredLoads = 5
+
+  /// The controller's page state, paused as well when the selected tab has
+  /// gone several automatic loads without gaining a post.
+  private var profileFooterPageState: FeedOlderPageState {
+    let state = profileFeedController.olderPageState
+    if state == .available, emptyFilteredLoadStreak >= Self.maximumEmptyFilteredLoads {
+      return .paused
+    }
+    return state
+  }
+
+  private func loadOlderProfilePosts(userInitiated: Bool = false) {
+    // Settle the previous load (which may have completed synchronously from the
+    // controller's buffer): did it add anything to the selected tab?
+    if let startCount = filteredCountAtLoadStart, !profileFeedController.isLoadingOlder {
+      filteredCountAtLoadStart = nil
+      emptyFilteredLoadStreak = textNotes.count > startCount ? 0 : emptyFilteredLoadStreak + 1
+    }
+
+    if userInitiated {
+      emptyFilteredLoadStreak = 0
+    } else if emptyFilteredLoadStreak >= Self.maximumEmptyFilteredLoads {
+      return
+    }
+
+    // The controller ignores requests while the profile is off screen.
+    guard profileFeedController.canLoadOlder,
       !profileFeedController.isLoadingOlder
     else {
       return
     }
 
-    profileFeedController.loadOlder(trigger: "profile-near-end")
+    filteredCountAtLoadStart = textNotes.count
+    profileFeedController.loadOlder(
+      trigger: userInitiated ? "profile-search-earlier" : "profile-near-end",
+      userInitiated: userInitiated
+    )
   }
 
   private var profileFeedPicker: some View {
@@ -513,7 +555,12 @@ struct ProfileDetailView: View {
   }
 
   @ViewBuilder
-  private func profileHeader(username: String, avatarUrl: URL?, publicKey: String) -> some View {
+  private func profileHeader(
+    username: String,
+    avatarUrl: URL?,
+    publicKey: String,
+    overlapsBanner: Bool
+  ) -> some View {
     VStack(alignment: .leading, spacing: 18) {
       HStack(alignment: .top, spacing: 16) {
         VStack(alignment: .leading, spacing: 5) {
@@ -528,7 +575,13 @@ struct ProfileDetailView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
 
         AvatarView(publicKey: publicKey, url: avatarUrl, size: 88)
-          .padding(.top, 2)
+          .overlay {
+            if overlapsBanner {
+              Circle().strokeBorder(Color(.systemBackground), lineWidth: 4)
+            }
+          }
+          // With a banner, lift the avatar so it straddles the banner's edge.
+          .padding(.top, overlapsBanner ? -44 : 2)
       }
 
       if let about = userProfile.aboutFormatted {
@@ -591,13 +644,14 @@ struct ProfileDetailView: View {
       Text("•")
 
       Button {
-        if followingCount > 0 {
-          navigation.push(.following(publicKey: publicKey))
-        }
+        navigation.push(.following(publicKey: publicKey))
       } label: {
-        Text("\(followingCount.compactFormatted) following")
+        if followingCount > 0 || contactList?.followingEventID != nil {
+          Text("\(followingCount.compactFormatted) following")
+        } else {
+          Text("Following")
+        }
       }
-      .disabled(followingCount == 0)
     }
     .buttonStyle(.plain)
     .font(.subheadline.weight(.semibold))
@@ -856,6 +910,8 @@ struct ProfileDetailView: View {
 private struct ProfileHeaderState: Equatable {
   let username: String
   let avatarURL: URL?
+  let bannerURL: URL?
+  let bannerAlt: String
   let about: String
   let nip05: String
   let nip05VerificationStatus: String
@@ -871,6 +927,8 @@ private struct ProfileHeaderState: Equatable {
 }
 
 enum ProfileFeedFilter: String, CaseIterable, Identifiable {
+  /// Everything the profile published, newest first: its real activity.
+  case all
   case posts
   case replies
   case reposts
@@ -880,7 +938,8 @@ enum ProfileFeedFilter: String, CaseIterable, Identifiable {
 
   var title: String {
     switch self {
-    case .posts: return "Posts"
+    case .all: return "All"
+    case .posts: return "Notes"
     case .replies: return "Replies"
     case .reposts: return "Reposts"
     case .mentions: return "Mentions"
@@ -889,6 +948,7 @@ enum ProfileFeedFilter: String, CaseIterable, Identifiable {
 
   var emptyMessage: String {
     switch self {
+    case .all: return "No activity"
     case .posts: return "No posts"
     case .replies: return "No replies"
     case .reposts: return "No reposts"
@@ -898,6 +958,7 @@ enum ProfileFeedFilter: String, CaseIterable, Identifiable {
 
   var loadedEmptyMessage: String {
     switch self {
+    case .all: return "No activity in loaded history"
     case .posts: return "No posts in loaded history"
     case .replies: return "No replies in loaded history"
     case .reposts: return "No reposts in loaded history"
@@ -907,6 +968,7 @@ enum ProfileFeedFilter: String, CaseIterable, Identifiable {
 
   var endMessage: String {
     switch self {
+    case .all: return "No earlier activity"
     case .posts: return "No earlier posts"
     case .replies: return "No earlier replies"
     case .reposts: return "No earlier reposts"
@@ -916,6 +978,8 @@ enum ProfileFeedFilter: String, CaseIterable, Identifiable {
 
   func matches(_ item: FeedItem) -> Bool {
     switch self {
+    case .all:
+      return true
     case .posts:
       return item.repost == nil && !item.isReply && !isMention(item)
     case .replies:
@@ -938,6 +1002,10 @@ private struct ProfileFeedFooterState: Equatable {
   let pageState: FeedOlderPageState
   let filter: ProfileFeedFilter
   let isEmpty: Bool
+  /// Everything loaded, including items the selected tab hides. A load that
+  /// only adds hidden items still changes the footer, which lets the feed ask
+  /// for the next page instead of waiting on a row change that never comes.
+  let loadedCount: Int
 }
 
 private struct ProfileFeedRow: Identifiable, Equatable {
@@ -1227,3 +1295,90 @@ private struct ProfileEventSkeletonBatch: View {
     }
   }
 }
+
+/// Full-width profile banner (kind-0 `banner`). The frame has a fixed height so
+/// the header doesn't jump while the image loads or if it fails to load.
+private struct ProfileBannerView: View {
+  let url: URL
+  let accessibilityDescription: String
+
+  @ScaledMetric(relativeTo: .largeTitle) private var height: CGFloat = 150
+
+  var body: some View {
+    Rectangle()
+      .fill(Color(.secondarySystemBackground))
+      .frame(maxWidth: .infinity)
+      .frame(height: min(height, 260))
+      .overlay {
+        KFImage(url)
+          .setProcessor(DownsamplingImageProcessor(size: CGSize(width: 1_024, height: 768)))
+          .resizable()
+          .cancelOnDisappear(true)
+          .fade(duration: 0.2)
+          .scaledToFill()
+      }
+      .clipped()
+      .accessibilityElement(children: .ignore)
+      .accessibilityLabel(accessibilityDescription.isEmpty ? "Profile banner" : accessibilityDescription)
+      .accessibilityAddTraits(.isImage)
+      .accessibilityHidden(accessibilityDescription.isEmpty)
+  }
+}
+
+// MARK: - Previews
+
+#if DEBUG
+  /// Hosts `ProfileDetailView` with the same environment `RootView` provides,
+  /// so a real profile can be rendered in Xcode Previews against live relays.
+  private struct ProfileDetailPreviewHost: View {
+    let publicKey: String
+
+    @StateObject private var navigation = AppNavigation()
+    @StateObject private var coordinator = Coordinator()
+    @StateObject private var keyManager = KeyManager()
+    @StateObject private var contentSafety = ContentSafetyStore()
+    @StateObject private var moderation = ModerationStore()
+    @StateObject private var mediaPresenter = EventMediaPresenter()
+
+    init(npubOrHex: String) {
+      let publicKey = PublicKeyIdentity.publicKeyHex(from: npubOrHex) ?? npubOrHex
+      self.publicKey = publicKey
+
+      // Push the profile like the app does, so path-dependent UI (e.g. hiding
+      // "Open Profile" in event menus) behaves the same as on device.
+      let navigation = AppNavigation()
+      navigation.path = [.profile(publicKey: publicKey)]
+      _navigation = StateObject(wrappedValue: navigation)
+    }
+
+    var body: some View {
+      NavigationStack(path: $navigation.path) {
+        ProfilePrimaryView()
+          .navigationDestination(for: AppNavigation.Route.self) { route in
+            if case .profile(let publicKey) = route {
+              ProfileDetailView(publicKey: publicKey)
+            } else {
+              ContentUnavailableView("Not available in preview", systemImage: "eye.slash")
+            }
+          }
+      }
+      .environmentObject(NostrData.shared)
+      .environmentObject(navigation)
+      .environmentObject(coordinator)
+      .environmentObject(keyManager)
+      .environmentObject(contentSafety)
+      .environmentObject(moderation)
+      .environmentObject(mediaPresenter)
+      .modelContainer(NostrData.shared.modelContainer)
+      // The preview sandbox has no saved relays; connect a recommended one so
+      // the profile metadata and notes actually load.
+      .task { NostrData.shared.setPreviewRelayEnabled(true) }
+    }
+  }
+
+  #Preview("Profile – fiatjaf") {
+    ProfileDetailPreviewHost(
+      npubOrHex: "npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6"
+    )
+  }
+#endif

@@ -4,10 +4,23 @@ import SwiftUI
 
 struct NewPostsCounterButton: View {
   let count: Int
+  /// Tap: the next batch of posts.
   let action: () -> Void
+  /// Touch and hold: every waiting post.
+  var loadAllAction: (() -> Void)? = nil
+
+  /// The button would also report the release of a hold as a tap.
+  @State private var lastHoldDate: Date?
+  @State private var holdCount = 0
 
   var body: some View {
-    Button(action: action) {
+    Button {
+      if let lastHoldDate, Date().timeIntervalSince(lastHoldDate) < 1 {
+        self.lastHoldDate = nil
+        return
+      }
+      action()
+    } label: {
       HStack(spacing: 7) {
         Text(displayCount)
           .monospacedDigit()
@@ -31,9 +44,21 @@ struct NewPostsCounterButton: View {
       .animation(.spring(response: 0.24, dampingFraction: 0.86), value: count)
     }
     .buttonStyle(.plain)
+    .simultaneousGesture(
+      LongPressGesture(minimumDuration: 0.45).onEnded { _ in
+        guard let loadAllAction else { return }
+        lastHoldDate = Date()
+        holdCount += 1
+        loadAllAction()
+      }
+    )
+    .sensoryFeedback(.impact(weight: .medium), trigger: holdCount)
     .frame(minHeight: 44)
     .accessibilityLabel(accessibilityLabel)
-    .accessibilityHint("Shows the newest posts")
+    .accessibilityHint(loadAllAction == nil ? "Shows the newest posts" : "Shows the next posts. Touch and hold to show all.")
+    .accessibilityAction(named: "Show All New Posts") {
+      loadAllAction?()
+    }
   }
 
   private var displayCount: String {

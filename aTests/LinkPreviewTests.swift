@@ -303,7 +303,7 @@ final class LinkPreviewTests: XCTestCase {
       content: "The triangles bot is back!\n\(reference.canonicalLink)"
     )
 
-    XCTAssertEqual(presentation.eventReference, reference)
+    XCTAssertEqual(presentation.eventReferences, [reference])
     let visibleText = try XCTUnwrap(
       presentation.contentWithoutImageLinks ?? presentation.contentFormatted
     )
@@ -317,10 +317,25 @@ final class LinkPreviewTests: XCTestCase {
       content: reference.canonicalLink
     )
 
-    XCTAssertEqual(presentation.eventReference, reference)
+    XCTAssertEqual(presentation.eventReferences, [reference])
     let visibleText = (presentation.contentWithoutImageLinks ?? presentation.contentFormatted)
       .map { String($0.characters) } ?? ""
     XCTAssertTrue(visibleText.isEmpty)
+  }
+
+  func testEveryReferencedNoteBecomesAnEmbedAndLeavesTheText() throws {
+    let first = NostrEventReference(id: String(repeating: "d", count: 64))
+    let second = NostrEventReference(id: String(repeating: "e", count: 64))
+    let presentation = EventRenderCache.shared.rendered(
+      id: UUID().uuidString,
+      content: "First \(first.canonicalLink)\nSecond \(second.canonicalLink)"
+    )
+
+    XCTAssertEqual(presentation.eventReferences, [first, second])
+    let visibleText = try XCTUnwrap(
+      presentation.contentWithoutImageLinks ?? presentation.contentFormatted
+    )
+    XCTAssertFalse(String(visibleText.characters).contains("note1"))
   }
 
   func testQuotePostIncludesNIP18QTagWithoutBecomingAReply() {

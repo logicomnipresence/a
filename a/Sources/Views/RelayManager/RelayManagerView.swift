@@ -636,6 +636,14 @@ class StoredRelays: ObservableObject {
     loadPersistedRelayItems(for: activeOwnerPublicKey)
   }
 
+  /// The active relays saved for `ownerPublicKey`, without activating that
+  /// account; empty when it has no saved list.
+  func relayAddresses(forOwner ownerPublicKey: String) -> [String] {
+    (loadPersistedRelayItems(for: normalizedOwnerPublicKey(ownerPublicKey)) ?? [])
+      .filter { $0.state != Self.inactiveState }
+      .map(\.address)
+  }
+
   private func loadPersistedRelayItems(for ownerPublicKey: String?) -> [PersistedRelayItem]? {
     let key = persistedRelayItemsKey(for: ownerPublicKey)
     guard UserDefaults.standard.object(forKey: key) != nil else {

@@ -29,25 +29,62 @@ struct ThreadView: View {
   }
 
   var body: some View {
+    let state = focusState
+    let focusedRow = Self.focusedRow(for: state)
+    // The opened note is its own row, pinned to the top while the
+    // conversation above it loads into the header; scrolling up reveals it.
+    // Cells carry their own spacing so the header's thread line runs
+    // straight into the opened note.
     FeedCollectionView(
-      header: focusState,
-      rows: visibleReplies,
+      header: Self.header(for: state),
+      rows: (focusedRow.map { [$0] } ?? []) + replyRows,
       footer: repliesFooter,
-      rowSpacing: 16,
+      pinnedRowID: focusedRow?.id,
+      rowSpacing: 0,
       contentInsets: NSDirectionalEdgeInsets(top: 12, leading: 0, bottom: 24, trailing: 0),
       headerContent: { state in
-        VStack(alignment: .leading, spacing: 16) {
-          focusedSection(state)
-          Divider()
+        Group {
+          if case .item(let item, let above) = state {
+            conversationAbove(item, above)
+              .padding(.horizontal, 16)
+          } else {
+            VStack(alignment: .leading, spacing: 16) {
+              focusedSection(state)
+              Divider()
+            }
+            .padding(.bottom, 16)
+          }
         }
         .feedCellEnvironment(cellEnvironment)
       },
-      rowContent: { reply in
-        VStack(alignment: .leading, spacing: 16) {
-          EventView(threadItem: reply)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 16)
-          Divider()
+      rowContent: { row in
+        Group {
+          switch row {
+          case .focused(let item, let replyingTo):
+            VStack(alignment: .leading, spacing: 16) {
+              EventView(threadItem: item, layout: .threadFocus, replyingToPublicKey: replyingTo)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+              Divider()
+            }
+            .padding(.bottom, 16)
+          case .reply(let node, let endsGroup):
+            // Rows of one top-level branch touch, so the connectors drawn
+            // in each run unbroken from row to row.
+            VStack(alignment: .leading, spacing: 0) {
+              EventView(threadItem: node.item, layout: .threadReply)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.leading, ThreadTreeConnectors.indent(node.depth))
+                .padding(.horizontal, 16)
+              if endsGroup {
+                Divider()
+                  .padding(.bottom, 16)
+              }
+            }
+            .background(alignment: .topLeading) {
+              ThreadTreeConnectors(node: node)
+            }
+          }
         }
         .feedCellEnvironment(cellEnvironment)
       },
@@ -107,7 +144,16 @@ struct ThreadView: View {
       if contentSafety.isEventHidden(focusedItem.id) {
         return .hidden(eventID: focusedItem.id)
       }
-      return .item(focusedItem)
+      return .item(
+        focusedItem,
+        above: ThreadConversationAbove(
+          ancestors: controller.ancestors.filter {
+            !contentSafety.isBlocked($0.publicKey) && !contentSafety.isEventHidden($0.id)
+          },
+          isLoading: controller.isLoadingAncestors,
+          earlierReference: controller.earlierAncestorReference
+        )
+      )
     }
     if controller.isLoadingFocusedItem {
       return .loading
@@ -120,7 +166,7 @@ struct ThreadView: View {
 
   private var repliesFooter: ThreadRepliesFooter {
     if visibleReplies.isEmpty {
-      if controller.isLoadingInitialReplies {
+      if controller.isLoadingInitialReplies || controller.isLoadingThreadEvents {
         return .loadingInitial
       }
       if activeRelayURLs.isEmpty {
@@ -135,6 +181,18 @@ struct ThreadView: View {
       return .failed(errorMessage)
     }
     return controller.canLoadOlderReplies ? .more : .end
+  }
+
+  /// The header shows the conversation above the opened note (nothing when
+  /// there is none), or the state standing in for the note.
+  private static func header(for state: ThreadFocusState) -> ThreadFocusState? {
+    guard case .item(_, let above) = state else { return state }
+    return above.isEmpty ? nil : state
+  }
+
+  private static func focusedRow(for state: ThreadFocusState) -> ThreadRow? {
+    guard case .item(let item, let above) = state else { return nil }
+    return .focused(item, replyingTo: replyingToPublicKey(for: item, above: above.ancestors))
   }
 
   @ViewBuilder
@@ -166,10 +224,9 @@ struct ThreadView: View {
       }
       .frame(maxWidth: .infinity)
       .padding(.horizontal, 16)
-    case .item(let focusedItem):
-      EventView(threadItem: focusedItem, layout: .threadFocus)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 16)
+    case .item:
+      // Shown as the conversation header plus the focused row.
+      EmptyView()
     case .loading:
       ThreadEventSkeleton(count: 1)
     case .external(let query):
@@ -194,6 +251,53 @@ struct ThreadView: View {
       }
       .padding(.horizontal, 16)
     }
+  }
+
+  /// The conversation leading to the focused note, oldest first, each row
+  /// joined to the next by a line under its avatar.
+  @ViewBuilder
+  private func conversationAbove(_ item: ThreadItem, _ above: ThreadConversationAbove) -> some View {
+    let ancestors = above.ancestors
+
+    if let earlier = above.earlierReference {
+      Button {
+        navigation.push(.thread(target: ThreadTarget(focused: earlier, root: item.root)))
+      } label: {
+        Label("Show Earlier Notes", systemImage: "arrow.up")
+          .font(.footnote.weight(.semibold))
+      }
+      .buttonStyle(.borderless)
+      .padding(.bottom, 12)
+      .accessibilityHint("Opens the conversation above these notes")
+    }
+
+    ForEach(Array(ancestors.enumerated()), id: \.element.id) { index, ancestor in
+      EventView(
+        threadItem: ancestor,
+        layout: .threadAncestor,
+        replyingToPublicKey: Self.replyingToPublicKey(
+          for: ancestor,
+          above: Array(ancestors.prefix(index))
+        )
+      )
+    }
+
+    if above.isLoading {
+      ThreadEventSkeleton(count: 1)
+        .padding(.horizontal, -16)
+        .padding(.bottom, 12)
+        .accessibilityLabel("Loading earlier notes")
+    }
+  }
+
+  /// The parent's author: the loaded note above when there is one, otherwise
+  /// the author recorded in the reply tag.
+  private static func replyingToPublicKey(for item: ThreadItem, above: [ThreadItem]) -> String? {
+    guard let parent = item.parent else { return nil }
+    if let loadedParent = above.last, loadedParent.reference.canonicalKey == parent.canonicalKey {
+      return loadedParent.publicKey
+    }
+    return parent.publicKey
   }
 
   @ViewBuilder
@@ -390,6 +494,18 @@ struct ThreadView: View {
 
     return !contentSafety.isBlocked(focusedItem.publicKey)
       && !contentSafety.isEventHidden(focusedItem.id)
+  }
+
+  /// The direct replies with the conversation under each, as a tree; a
+  /// divider closes each top-level branch.
+  private var replyRows: [ThreadRow] {
+    let nodes = controller.replyTree { reply in
+      !contentSafety.shouldHide(eventID: reply.id, authorPublicKey: reply.publicKey)
+    }
+    return nodes.indices.map { index in
+      let next = nodes.index(after: index)
+      return ThreadRow.reply(nodes[index], endsGroup: next == nodes.endIndex || nodes[next].depth == 0)
+    }
   }
 
   private var visibleReplies: [ThreadItem] {
@@ -692,8 +808,110 @@ struct ThreadView: View {
 
 /// Everything the focused post's cell reads, so it is reconfigured whenever
 /// one of these changes.
+/// The notes above the focused one. Part of the header value so the list
+/// redraws the header when they arrive.
+private struct ThreadConversationAbove: Equatable {
+  var ancestors: [ThreadItem] = []
+  var isLoading = false
+  var earlierReference: ThreadReference?
+
+  var isEmpty: Bool { ancestors.isEmpty && !isLoading && earlierReference == nil }
+}
+
+private enum ThreadRow: Identifiable, Equatable {
+  case focused(ThreadItem, replyingTo: String?)
+  case reply(ThreadReplyTree.Node, endsGroup: Bool)
+
+  var id: String {
+    switch self {
+    case .focused(let item, _): "focused:\(item.id)"
+    case .reply(let node, _): node.item.id
+    }
+  }
+}
+
+/// The branch lines of a reply tree row. Each parent's line drops from
+/// its avatar and curves into each
+/// reply's avatar; it runs on past a reply only while later siblings
+/// follow, and the lines of ancestors' later siblings pass by on the left.
+/// Below `maximumIndentedDepth` replies stop indenting and continue as a
+/// straight chain from avatar to avatar.
+private struct ThreadTreeConnectors: View {
+  static let step: CGFloat = 30
+  static let maximumIndentedDepth = 3
+  /// Matches EventView: rows start at 16pt, the avatar's 48pt frame is at
+  /// the top, the drawn circle inset by 2pt.
+  private static let leadingMargin: CGFloat = 16
+  private static let avatarFrame: CGFloat = 48
+  private static let avatarInset: CGFloat = 2
+  private static let lineWidth: CGFloat = 2
+  private static let cornerRadius: CGFloat = 8
+
+  let node: ThreadReplyTree.Node
+
+  static func indent(_ depth: Int) -> CGFloat {
+    CGFloat(min(depth, maximumIndentedDepth)) * step
+  }
+
+  /// The x of the line joining the replies of a note at `depth`: that
+  /// note's avatar center.
+  private static func branchX(_ depth: Int) -> CGFloat {
+    leadingMargin + indent(depth) + avatarFrame / 2
+  }
+
+  var body: some View {
+    Canvas { context, size in
+      var path = Path()
+      let depth = node.depth
+
+      // Later siblings of ancestors below: their parents' lines pass by.
+      for (offset, continues) in node.ancestorsContinue.enumerated() where continues {
+        let ancestorDepth = offset + 1
+        guard ancestorDepth <= Self.maximumIndentedDepth else { continue }
+        let x = Self.branchX(ancestorDepth - 1)
+        path.move(to: CGPoint(x: x, y: 0))
+        path.addLine(to: CGPoint(x: x, y: size.height))
+      }
+
+      // This reply's elbow from its parent's line into its avatar.
+      if depth >= 1, depth <= Self.maximumIndentedDepth {
+        let x = Self.branchX(depth - 1)
+        let centerY = Self.avatarFrame / 2
+        let avatarLeft = Self.leadingMargin + Self.indent(depth) + Self.avatarInset
+        path.move(to: CGPoint(x: x, y: 0))
+        path.addLine(to: CGPoint(x: x, y: centerY - Self.cornerRadius))
+        path.addQuadCurve(
+          to: CGPoint(x: x + Self.cornerRadius, y: centerY),
+          control: CGPoint(x: x, y: centerY)
+        )
+        path.addLine(to: CGPoint(x: avatarLeft, y: centerY))
+        if !node.isLastSibling {
+          path.move(to: CGPoint(x: x, y: centerY - Self.cornerRadius))
+          path.addLine(to: CGPoint(x: x, y: size.height))
+        }
+      }
+
+      // The line down to this reply's own replies, to the row's bottom edge
+      // where the next row's elbow (or, past the indent limit, avatar) starts.
+      if node.hasReplies {
+        let x = Self.branchX(depth)
+        path.move(to: CGPoint(x: x, y: Self.avatarFrame + 4))
+        path.addLine(to: CGPoint(x: x, y: size.height))
+      }
+
+      context.stroke(
+        path,
+        with: .color(Color(uiColor: .separator)),
+        style: StrokeStyle(lineWidth: Self.lineWidth, lineCap: .round)
+      )
+    }
+    .allowsHitTesting(false)
+    .accessibilityHidden(true)
+  }
+}
+
 private enum ThreadFocusState: Equatable {
-  case item(ThreadItem)
+  case item(ThreadItem, above: ThreadConversationAbove)
   case blocked(publicKey: String)
   case hidden(eventID: String)
   case loading
