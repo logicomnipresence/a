@@ -68,6 +68,17 @@
   on the active and indexer relays, one key at a time and stored as it arrives.
   A refresh respects the network toggle and a ten-minute interval per key; a
   cancelled refresh leaves the keys it did not reach due.
+- Every metadata batch asks the indexer relays (`purplepag.es`,
+  `user.kindpag.es`) and fills the rest of its bounded relay list with active
+  relays. A device with many active relays must never push the indexers out.
+- A row that shows a person without being a full event card (thread ancestors,
+  reply-summary avatars) only reads the cache, so its screen asks for every
+  displayed key without displayable metadata in one batch
+  (`ProfileMetadataHydrator.requestMissingProfiles`). The request runs on the
+  hydrator's own task, so a list that changes while it is out never cancels it.
+  Keys the shared relays do not answer are asked again on their own NIP-65
+  write relays, a bounded number per batch. The ten-minute interval per key
+  still applies, so a key with no published profile is not asked in a loop.
 - A profile name is free text. `String.isValidName()` only rejects empty, blank
   and invisible-only names, so "Leo Wandersleb" or "Jack 🌱" are shown as
   written. `String.isValidUsername()` is the stricter rule for the handle typed

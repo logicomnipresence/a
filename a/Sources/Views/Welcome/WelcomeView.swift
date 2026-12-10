@@ -162,8 +162,8 @@ struct WelcomeView: View {
       } footer: {
         Text(
           foundPublishedRelayList
-            ? "These relays came from this identity's NIP-65 list. Confirm the ones this device should connect to."
-            : "These relays are recommended by a. Connect only to the ones you want; each active relay adds network traffic and may increase battery and data use."
+            ? "Relays are independent servers that store your posts and deliver posts from the people you follow. These come from this identity's published relay list (NIP-65). Confirm the ones this device should connect to."
+            : "Relays are independent servers that store your posts and deliver posts from the people you follow. Your device connects to them directly. Each one you connect to can keep a copy of what you publish and may increase battery and data use, so connect only to the ones you want."
         )
       }
       .listRowBackground(Color(.secondarySystemGroupedBackground))

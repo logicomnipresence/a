@@ -127,6 +127,51 @@ final class ProfileSearchTests: XCTestCase {
       ProfileMetadataHydrationPlan.relayURLs(authorWriteRelays: [], shared: shared), shared)
   }
 
+  func testMetadataBatchesAlwaysAskIndexersBeforeActiveRelays() {
+    let indexers = [
+      URL(string: "wss://purplepag.es")!,
+      URL(string: "wss://user.kindpag.es")!,
+    ]
+    let active =
+      (1...6).compactMap { URL(string: "wss://active\($0).example.com") }
+      + [URL(string: "wss://purplepag.es")!]
+
+    let relays = ProfileMetadataHydrationPlan.sharedRelayURLs(
+      active: active,
+      indexers: indexers,
+      limit: 6
+    )
+
+    XCTAssertEqual(relays.count, 6)
+    XCTAssertEqual(Array(relays.prefix(2)), indexers)
+    XCTAssertEqual(Array(relays.dropFirst(2)), Array(active.prefix(4)))
+    XCTAssertEqual(
+      ProfileMetadataHydrationPlan.sharedRelayURLs(active: [], indexers: indexers, limit: 6),
+      indexers
+    )
+  }
+
+  @MainActor
+  func testDisplayedProfilesAskOnlyForKeysWithoutDisplayMetadata() throws {
+    let schema = Schema([RUserProfile.self])
+    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+    let container = try ModelContainer(for: schema, configurations: [configuration])
+    let described = String(repeating: "a", count: 64)
+    let blank = String(repeating: "b", count: 64)
+    let uncached = String(repeating: "c", count: 64)
+    let context = ModelContext(container)
+    context.insert(RUserProfile(publicKey: described, name: "Alice"))
+    context.insert(RUserProfile(publicKey: blank, name: "  "))
+    try context.save()
+
+    let missing = ProfileMetadataHydrator.publicKeysMissingDisplayMetadata(
+      [uncached.uppercased(), described, blank, "invalid", uncached],
+      modelContainer: container
+    )
+
+    XCTAssertEqual(missing, [uncached, blank])
+  }
+
   func testTextSearchDropsResultsThatDoNotMatchMetadata() throws {
     let unrelatedEvent = try metadataEvent(
       id: "3",

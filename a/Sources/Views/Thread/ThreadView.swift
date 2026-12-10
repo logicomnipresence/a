@@ -83,6 +83,12 @@ struct ThreadView: View {
       }
     }
     .feedEventPresentations(eventPresenter)
+    .task(id: displayedProfilePublicKeys) {
+      ProfileMetadataHydrator.shared.requestMissingProfiles(
+        publicKeys: displayedProfilePublicKeys,
+        nostrData: nostrData
+      )
+    }
     .onAppear {
       let repository = repository ?? NostrThreadRepository(nostrData: nostrData)
       self.repository = repository
@@ -121,6 +127,22 @@ struct ThreadView: View {
         isLoading: controller.isLoadingAncestors
       )
     )
+  }
+
+  /// Everyone the screen shows outside a full event card: the authors of the
+  /// notes above and the people they mention, and the latest repliers under
+  /// each reply. Cards ask for their own author and mentions; these rows only
+  /// read the cache, so the screen asks for them in one batch.
+  private var displayedProfilePublicKeys: [String] {
+    var publicKeys: [String] = []
+    for ancestor in controller.ancestors {
+      publicKeys.append(ancestor.publicKey)
+      publicKeys.append(contentsOf: ThreadAncestorRow.mentionPublicKeys(in: ancestor))
+    }
+    for reply in visibleReplies {
+      publicKeys.append(contentsOf: controller.replySummaries[reply.id]?.participantPublicKeys ?? [])
+    }
+    return ProfileMetadataHydrationPlan.batches(for: publicKeys).flatMap { $0 }
   }
 
   private var replyRows: [ThreadReplyRow] {
@@ -841,14 +863,31 @@ private struct ThreadAncestorRow: View {
 
   private let item: ThreadItem
 
+  /// The people the preview names, capped like event cards.
+  static func mentionPublicKeys(in item: ThreadItem) -> [String] {
+    Array(NostrInlineText.profileMentionPublicKeys(in: item.content).prefix(8))
+  }
+
   init(item: ThreadItem) {
     self.item = item
-    let publicKey = item.publicKey
-    var descriptor = FetchDescriptor<RUserProfile>(
-      predicate: #Predicate { $0.publicKey == publicKey }
+    let publicKeys = Set([item.publicKey.lowercased()] + Self.mentionPublicKeys(in: item))
+    _profiles = Query(
+      FetchDescriptor<RUserProfile>(
+        predicate: #Predicate { publicKeys.contains($0.publicKey) }
+      )
     )
-    descriptor.fetchLimit = 1
-    _profiles = Query(descriptor)
+  }
+
+  private var authorProfile: RUserProfile? {
+    let publicKey = item.publicKey.lowercased()
+    return profiles.first { $0.publicKey == publicKey }
+  }
+
+  private var mentionNames: [String: String] {
+    Dictionary(
+      profiles.map { ($0.publicKey, $0.name) },
+      uniquingKeysWith: { first, _ in first }
+    )
   }
 
   var body: some View {
@@ -859,7 +898,7 @@ private struct ThreadAncestorRow: View {
         VStack(spacing: 0) {
           AvatarView(
             publicKey: item.publicKey,
-            url: profiles.first?.avatarUrl,
+            url: authorProfile?.avatarUrl,
             size: EventCardLayoutMetrics.avatarSize
           )
           .frame(
@@ -900,7 +939,7 @@ private struct ThreadAncestorRow: View {
 
   private var displayName: String {
     guard !isHidden else { return "Hidden note" }
-    if let name = profiles.first?.name, name.isValidName() {
+    if let name = authorProfile?.name, name.isValidName() {
       return name
     }
     return "Anonymous"
@@ -916,7 +955,11 @@ private struct ThreadAncestorRow: View {
       tags: item.tags
     )
     if let formatted = presentation.contentWithoutImageLinks ?? presentation.contentFormatted {
-      let text = String(formatted.characters).trimmingCharacters(in: .whitespacesAndNewlines)
+      let resolved = NostrInlineText.resolvingProfileMentions(
+        in: formatted,
+        displayNamesByPublicKey: mentionNames
+      )
+      let text = String(resolved.characters).trimmingCharacters(in: .whitespacesAndNewlines)
       if !text.isEmpty { return text }
     }
     return "Media"

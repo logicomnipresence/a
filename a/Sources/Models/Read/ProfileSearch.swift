@@ -402,7 +402,7 @@ private final class ProfileSearchAggregationState {
 enum ProfileMetadataBatchFetcher {
   static let maximumPublicKeys = 160
   private static let publicKeysPerRequest = 40
-  private static let maximumRelayCount = 6
+  static let maximumRelayCount = 6
   private static let requestTimeout: TimeInterval = 8
 
   static func fetch(
@@ -514,6 +514,14 @@ enum ProfileMetadataHydrationPlan {
   static func relayURLs(authorWriteRelays: [URL], shared: [URL]) -> [URL] {
     PublishedRelayListPolicy.uniqueURLs(authorWriteRelays + shared)
   }
+
+  /// The relays every metadata batch asks. Indexers keep kind `0` for most
+  /// people, so they always take their place first and the active relays fill
+  /// the rest; a device with many active relays must not push them out of the
+  /// fetcher's bounded list.
+  static func sharedRelayURLs(active: [URL], indexers: [URL], limit: Int) -> [URL] {
+    Array(PublishedRelayListPolicy.uniqueURLs(indexers + active).prefix(max(limit, 0)))
+  }
 }
 
 @MainActor
@@ -521,6 +529,10 @@ final class ProfileMetadataHydrator {
   static let shared = ProfileMetadataHydrator()
 
   private static let refreshInterval: TimeInterval = 60 * 10
+  /// Keys a displayed batch asks again on their own write relays when the
+  /// shared relays had nothing for them. Bounded because each one first
+  /// looks up the author's relay list.
+  static let maximumAuthorWriteRelayFallbacks = 8
   private var lastAttemptDates: [String: Date] = [:]
   private var inFlightPublicKeys = Set<String>()
 
@@ -558,11 +570,59 @@ final class ProfileMetadataHydrator {
     }
   }
 
+  /// Profiles a screen is showing right now without a name, picture, about or
+  /// NIP-05. Keys already described in the cache are skipped. The request runs
+  /// on its own task, not the view's, so a list that changes while it is out
+  /// never cancels it and leaves keys marked as asked but never answered. A key
+  /// the shared relays do not know is then asked on its own write relays.
+  func requestMissingProfiles(publicKeys: [String], nostrData: NostrData) {
+    guard nostrData.isNetworkEnabled else { return }
+    let missing = Self.publicKeysMissingDisplayMetadata(
+      publicKeys,
+      modelContainer: nostrData.modelContainer
+    )
+    guard !missing.isEmpty else { return }
+
+    Task { [weak nostrData] in
+      for batch in ProfileMetadataHydrationPlan.batches(for: missing) {
+        guard let nostrData else { return }
+        await self.hydrate(
+          publicKeys: batch,
+          nostrData: nostrData,
+          fallsBackToAuthorWriteRelays: true
+        )
+      }
+    }
+  }
+
+  /// Valid keys, in the order given, that have no cached profile or one with
+  /// nothing to display yet.
+  static func publicKeysMissingDisplayMetadata(
+    _ publicKeys: [String],
+    modelContainer: ModelContainer
+  ) -> [String] {
+    let requested = ProfileMetadataHydrationPlan.batches(for: publicKeys).flatMap { $0 }
+    guard !requested.isEmpty else { return [] }
+
+    let requestedSet = Set(requested)
+    let context = ModelContext(modelContainer)
+    let descriptor = FetchDescriptor<RUserProfile>(
+      predicate: #Predicate { requestedSet.contains($0.publicKey) }
+    )
+    let described = Set(
+      ((try? context.fetch(descriptor)) ?? [])
+        .filter(\.hasFeedDisplayMetadata)
+        .map(\.publicKey)
+    )
+    return requested.filter { !described.contains($0) }
+  }
+
   func hydrate(
     publicKeys: [String],
     nostrData: NostrData,
     force: Bool = false,
-    asksAuthorWriteRelays: Bool = false
+    asksAuthorWriteRelays: Bool = false,
+    fallsBackToAuthorWriteRelays: Bool = false
   ) async {
     guard nostrData.isNetworkEnabled else { return }
 
@@ -586,36 +646,14 @@ final class ProfileMetadataHydrator {
     due.forEach { lastAttemptDates[$0] = now }
     defer { inFlightPublicKeys.subtract(due) }
 
-    let relayURLs = PublishedRelayListPolicy.uniqueURLs(
-      nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:))
-        + PublishedRelayListPolicy.indexerRelayURLs
+    let relayURLs = ProfileMetadataHydrationPlan.sharedRelayURLs(
+      active: nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:)),
+      indexers: PublishedRelayListPolicy.indexerRelayURLs,
+      limit: ProfileMetadataBatchFetcher.maximumRelayCount
     )
 
     if asksAuthorWriteRelays {
-      // One key at a time, each on its own relays first, and stored as it
-      // arrives so a slow relay of one key never holds another key's name back.
-      for (index, publicKey) in due.enumerated() {
-        guard !Task.isCancelled else {
-          // Keys not asked yet stay due instead of waiting out the interval.
-          due[index...].forEach { lastAttemptDates[$0] = nil }
-          break
-        }
-        let writeRelayURLs = await AuthorOutboxLookup.writeRelayURLs(
-          for: publicKey,
-          discoveryRelayURLs: relayURLs,
-          modelContainer: nostrData.modelContainer
-        )
-        let eventsByPublicKey = await ProfileMetadataBatchFetcher.fetch(
-          publicKeys: [publicKey],
-          relayURLs: ProfileMetadataHydrationPlan.relayURLs(
-            authorWriteRelays: writeRelayURLs,
-            shared: relayURLs
-          )
-        )
-        for event in eventsByPublicKey.values {
-          _ = nostrData.persistPublishedProfileMetadata(event)
-        }
-      }
+      await fetchFromAuthorWriteRelays(due, sharedRelayURLs: relayURLs, nostrData: nostrData)
     } else {
       let eventsByPublicKey = await ProfileMetadataBatchFetcher.fetch(
         publicKeys: due,
@@ -623,6 +661,18 @@ final class ProfileMetadataHydrator {
       )
       for event in eventsByPublicKey.values {
         _ = nostrData.persistPublishedProfileMetadata(event)
+      }
+
+      let unanswered = due.filter { eventsByPublicKey[$0] == nil }
+      if Task.isCancelled {
+        // A cancelled batch may have been cut short; what it did not get stays due.
+        unanswered.forEach { lastAttemptDates[$0] = nil }
+      } else if fallsBackToAuthorWriteRelays, !unanswered.isEmpty {
+        await fetchFromAuthorWriteRelays(
+          Array(unanswered.prefix(Self.maximumAuthorWriteRelayFallbacks)),
+          sharedRelayURLs: relayURLs,
+          nostrData: nostrData
+        )
       }
     }
 
@@ -647,6 +697,37 @@ final class ProfileMetadataHydrator {
           forPublicKey: publicKey,
           identifier: identifier
         )
+      }
+    }
+  }
+
+  /// One key at a time, each on its own relays first, and stored as it
+  /// arrives so a slow relay of one key never holds another key's name back.
+  private func fetchFromAuthorWriteRelays(
+    _ publicKeys: [String],
+    sharedRelayURLs: [URL],
+    nostrData: NostrData
+  ) async {
+    for (index, publicKey) in publicKeys.enumerated() {
+      guard !Task.isCancelled else {
+        // Keys not asked yet stay due instead of waiting out the interval.
+        publicKeys[index...].forEach { lastAttemptDates[$0] = nil }
+        return
+      }
+      let writeRelayURLs = await AuthorOutboxLookup.writeRelayURLs(
+        for: publicKey,
+        discoveryRelayURLs: sharedRelayURLs,
+        modelContainer: nostrData.modelContainer
+      )
+      let eventsByPublicKey = await ProfileMetadataBatchFetcher.fetch(
+        publicKeys: [publicKey],
+        relayURLs: ProfileMetadataHydrationPlan.relayURLs(
+          authorWriteRelays: writeRelayURLs,
+          shared: sharedRelayURLs
+        )
+      )
+      for event in eventsByPublicKey.values {
+        _ = nostrData.persistPublishedProfileMetadata(event)
       }
     }
   }

@@ -55,6 +55,7 @@ A reply shows the notes it answers as compact context, so a reader sees what is 
 - Ancestors are resolved from the cache first. Relays are asked only for the single parent the cache lacks, one hop at a time, and the walk stops at three, at a root, or at a parent that points back into the chain.
 - While a parent is being looked up a skeleton holds its place, so the focused event does not jump when the ancestors arrive.
 - Hidden notes and blocked authors appear as a neutral placeholder, and sensitive notes show a label instead of their text.
+- An ancestor row shows its author's name and avatar and resolves the profiles its text mentions to `@name`, like an event card, never a raw `nostr:nprofile`. Its author and mentions, and the avatars of the reply summaries, are asked for in one batch by the thread screen when the cache has nothing displayable for them (see `docs/architecture/feed-relays.md`, Contact profile metadata).
 
 #### Reply summaries
 
