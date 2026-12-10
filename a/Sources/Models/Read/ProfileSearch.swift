@@ -7,6 +7,7 @@ struct ProfileSearchProfile: Identifiable, Hashable, Sendable {
   let name: String
   let about: String
   let picture: String
+  let banner: String
   let nip05: String
   let createdAt: Date
 
@@ -31,6 +32,7 @@ struct ProfileSearchProfile: Identifiable, Hashable, Sendable {
       name: cachedProfile.name,
       about: cachedProfile.about,
       picture: cachedProfile.picture,
+      banner: cachedProfile.banner,
       nip05: cachedProfile.nip05,
       createdAt: cachedProfile.createdAt
     )
@@ -41,6 +43,7 @@ struct ProfileSearchProfile: Identifiable, Hashable, Sendable {
     name: String,
     about: String,
     picture: String,
+    banner: String = "",
     nip05: String,
     createdAt: Date
   ) {
@@ -50,6 +53,7 @@ struct ProfileSearchProfile: Identifiable, Hashable, Sendable {
     self.name = Self.bounded(name, limit: 256)
     self.about = Self.bounded(about, limit: 4_096)
     self.picture = Self.bounded(picture, limit: 2_048)
+    self.banner = Self.bounded(banner, limit: 2_048)
     self.nip05 = Self.bounded(nip05.lowercased(), limit: 320)
     self.createdAt = createdAt
   }
@@ -68,6 +72,7 @@ struct ProfileSearchProfile: Identifiable, Hashable, Sendable {
       name: metadata.preferredName,
       about: metadata.about ?? "",
       picture: metadata.picture ?? "",
+      banner: metadata.normalizedBanner,
       nip05: metadata.normalizedNIP05,
       createdAt: Date(timeIntervalSince1970: TimeInterval(event.createdAt.timestamp))
     )
@@ -352,6 +357,7 @@ final class NostrProfileSearchRepository: ProfileSearchRepositoryProtocol {
         cached.name = profile.name
         cached.about = profile.about
         cached.picture = profile.picture
+        cached.banner = profile.banner
         cached.nip05 = profile.nip05
         cached.createdAt = profile.createdAt
         if nip05Changed {
@@ -364,6 +370,7 @@ final class NostrProfileSearchRepository: ProfileSearchRepositoryProtocol {
             name: profile.name,
             about: profile.about,
             picture: profile.picture,
+            banner: profile.banner,
             createdAt: profile.createdAt,
             nip05: profile.nip05
           )
@@ -481,6 +488,27 @@ enum ProfileMetadataBatchFetcher {
   }
 }
 
+enum ProfileMetadataHydrationPlan {
+  static let batchSize = 40
+
+  /// Preserves first-seen order and covers every valid key. Batching limits
+  /// request size and concurrency; it never truncates the caller's list.
+  static func batches(for publicKeys: [String]) -> [[String]] {
+    var seen = Set<String>()
+    let normalized = publicKeys.compactMap { value -> String? in
+      let key = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      guard ProfileSearchProfile.isValidPublicKey(key), seen.insert(key).inserted else {
+        return nil
+      }
+      return key
+    }
+
+    return stride(from: 0, to: normalized.count, by: batchSize).map { start in
+      Array(normalized[start..<min(start + batchSize, normalized.count)])
+    }
+  }
+}
+
 @MainActor
 final class ProfileMetadataHydrator {
   static let shared = ProfileMetadataHydrator()
@@ -488,6 +516,20 @@ final class ProfileMetadataHydrator {
   private static let refreshInterval: TimeInterval = 60 * 10
   private var lastAttemptDates: [String: Date] = [:]
   private var inFlightPublicKeys = Set<String>()
+
+  /// Hydrates an arbitrary number of profiles without applying a total cap.
+  /// Batches run serially so opening a large contact list does not create an
+  /// unbounded fan-out of relay requests.
+  func hydrateAll(
+    publicKeys: [String],
+    nostrData: NostrData,
+    force: Bool = false
+  ) async {
+    for batch in ProfileMetadataHydrationPlan.batches(for: publicKeys) {
+      guard !Task.isCancelled else { return }
+      await hydrate(publicKeys: batch, nostrData: nostrData, force: force)
+    }
+  }
 
   func hydrate(
     publicKeys: [String],

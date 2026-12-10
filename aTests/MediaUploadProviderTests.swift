@@ -294,6 +294,30 @@ final class MediaUploadProviderTests: XCTestCase {
     XCTAssertEqual(metadata.lud16, "alice@example.com")
   }
 
+  func testProfileMetadataRepublishesTheBannerItCannotEdit() throws {
+    let draft = NIP01.profileMetadata(
+      name: "alice",
+      about: "hello",
+      picture: "https://cdn.example.com/avatar.jpg",
+      banner: " https://cdn.example.com/banner.jpg ",
+      nip05: "alice@example.com"
+    )
+    let metadata = try JSONDecoder().decode(
+      NostrProfileMetadata.self,
+      from: XCTUnwrap(draft.content.data(using: .utf8))
+    )
+
+    XCTAssertEqual(draft.kind, .setMetadata)
+    XCTAssertEqual(metadata.banner, "https://cdn.example.com/banner.jpg")
+    XCTAssertEqual(metadata.picture, "https://cdn.example.com/avatar.jpg")
+  }
+
+  func testProfileMetadataWithoutABannerPublishesNoBannerKey() {
+    let draft = NIP01.profileMetadata(name: "alice", about: "", picture: nil, banner: "  ")
+
+    XCTAssertFalse(draft.content.contains("banner"))
+  }
+
   func testProfileImagePreparationUsesTheSmallerAvatarBudget() async throws {
     let sourceURL = FileManager.default.temporaryDirectory
       .appendingPathComponent(UUID().uuidString)

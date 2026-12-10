@@ -1,8 +1,10 @@
+import AVFoundation
 import Foundation
 import Kingfisher
 import NostrKit
 import SwiftData
 import UIKit
+import UniformTypeIdentifiers
 import XCTest
 
 @testable import a
@@ -98,6 +100,17 @@ final class ProfileSearchTests: XCTestCase {
 
     XCTAssertEqual(selected.count, 1)
     XCTAssertEqual(selected[alicePublicKey]?.id, newAlice.id)
+  }
+
+  func testMetadataHydrationPlanCoversEveryKeyInBoundedBatches() {
+    let publicKeys = (1...165).map { String(format: "%064x", $0) }
+    let batches = ProfileMetadataHydrationPlan.batches(
+      for: publicKeys + [publicKeys[0].uppercased(), "invalid"]
+    )
+
+    XCTAssertEqual(batches.count, 5)
+    XCTAssertTrue(batches.allSatisfy { $0.count <= ProfileMetadataHydrationPlan.batchSize })
+    XCTAssertEqual(batches.flatMap { $0 }, publicKeys)
   }
 
   func testTextSearchDropsResultsThatDoNotMatchMetadata() throws {
@@ -329,6 +342,82 @@ final class ProfileSearchTests: XCTestCase {
     XCTAssertEqual(profiles.first?.name, "Alice")
   }
 
+  func testBannerIsReadFromProfileMetadataAndTrimmed() throws {
+    let withBanner = try JSONDecoder().decode(
+      NostrProfileMetadata.self,
+      from: Data(#"{"name":"Alice","banner":"  https://cdn.example.com/banner.jpg  "}"#.utf8)
+    )
+    let withoutBanner = try JSONDecoder().decode(
+      NostrProfileMetadata.self,
+      from: Data(#"{"name":"Alice"}"#.utf8)
+    )
+
+    XCTAssertEqual(withBanner.normalizedBanner, "https://cdn.example.com/banner.jpg")
+    XCTAssertEqual(withoutBanner.normalizedBanner, "")
+  }
+
+  func testSearchResultCarriesTheBannerOfTheProfileEvent() throws {
+    let event = try metadataEvent(
+      id: "3",
+      publicKey: alicePublicKey,
+      createdAt: 30,
+      metadata: ["name": "Alice", "banner": "https://cdn.example.com/banner.jpg"]
+    )
+
+    XCTAssertEqual(
+      ProfileSearchProfile(event: event)?.banner,
+      "https://cdn.example.com/banner.jpg"
+    )
+  }
+
+  func testRelayIngestStoresTheBannerAndFillsItInForAnAlreadyCachedProfile() async throws {
+    let schema = Schema([RTextNote.self, RUserProfile.self])
+    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+    let container = try ModelContainer(for: schema, configurations: [configuration])
+    let persistence = RelayPersistenceActor(modelContainer: container)
+
+    func ingest(_ event: Event) async throws {
+      let batch = RelayPersistenceBatch(
+        profileEvents: [try JSONEncoder().encode(event)],
+        textNoteEvents: [],
+        repostEvents: [],
+        reactionEvents: [],
+        zapReceipts: [],
+        followEvents: [],
+        threadActivityEvents: [],
+        profileFetchedTextNoteIDs: []
+      )
+      let result = await persistence.ingest(batch)
+      XCTAssertNil(result.errorDescription)
+    }
+
+    // A profile cached before banners were stored has none.
+    try await ingest(
+      metadataEvent(id: "4", publicKey: alicePublicKey, createdAt: 100, metadata: ["name": "Alice"])
+    )
+    XCTAssertEqual(try ModelContext(container).fetch(FetchDescriptor<RUserProfile>()).first?.banner, "")
+
+    // The same metadata date, now with the banner, still updates it.
+    try await ingest(
+      metadataEvent(
+        id: "5",
+        publicKey: alicePublicKey,
+        createdAt: 100,
+        metadata: ["name": "Alice", "banner": "https://cdn.example.com/one.jpg"]
+      )
+    )
+    XCTAssertEqual(
+      try ModelContext(container).fetch(FetchDescriptor<RUserProfile>()).first?.banner,
+      "https://cdn.example.com/one.jpg"
+    )
+
+    // A newer profile that dropped the banner removes it.
+    try await ingest(
+      metadataEvent(id: "6", publicKey: alicePublicKey, createdAt: 200, metadata: ["name": "Alice"])
+    )
+    XCTAssertEqual(try ModelContext(container).fetch(FetchDescriptor<RUserProfile>()).first?.banner, "")
+  }
+
   private func metadataEvent(
     id: Character,
     publicKey: String,
@@ -393,6 +482,420 @@ final class AvatarImageTierTests: XCTestCase {
     XCTAssertNotNil(toolbar.memoryCachedImage(for: url))
     XCTAssertNil(profileHeader.memoryCachedImage(for: url))
     XCTAssertNotNil(profileHeader.smallerMemoryCachedImage(for: url))
+  }
+}
+
+final class EventStillImageLoaderTests: XCTestCase {
+  func testFindsAPostImageDecodedInMemoryUnderTheSharedProcessor() {
+    let url = URL(string: "https://example.com/post-\(UUID().uuidString).jpg")!
+    let identifier = EventStillImageLoader.processor.identifier
+    let image = UIGraphicsImageRenderer(size: CGSize(width: 4, height: 4)).image { context in
+      UIColor.blue.setFill()
+      context.fill(CGRect(x: 0, y: 0, width: 4, height: 4))
+    }
+    XCTAssertNil(EventStillImageLoader.memoryCachedImage(for: url))
+
+    ImageCache.default.store(image, forKey: url.cacheKey, processorIdentifier: identifier, toDisk: false)
+    defer { ImageCache.default.removeImage(forKey: url.cacheKey, processorIdentifier: identifier) }
+
+    XCTAssertNotNil(EventStillImageLoader.memoryCachedImage(for: url))
+  }
+
+  func testIgnoresACopyDecodedForADifferentProcessor() {
+    let url = URL(string: "https://example.com/post-\(UUID().uuidString).jpg")!
+    let otherIdentifier = DownsamplingImageProcessor(size: CGSize(width: 64, height: 64)).identifier
+    let image = UIGraphicsImageRenderer(size: CGSize(width: 4, height: 4)).image { context in
+      UIColor.green.setFill()
+      context.fill(CGRect(x: 0, y: 0, width: 4, height: 4))
+    }
+
+    ImageCache.default.store(image, forKey: url.cacheKey, processorIdentifier: otherIdentifier, toDisk: false)
+    defer { ImageCache.default.removeImage(forKey: url.cacheKey, processorIdentifier: otherIdentifier) }
+
+    XCTAssertNil(EventStillImageLoader.memoryCachedImage(for: url))
+  }
+}
+
+final class ProfileBannerTests: XCTestCase {
+  private func bannerURL(_ value: String) -> URL? {
+    RUserProfile(publicKey: String(repeating: "a", count: 64), banner: value).bannerUrl
+  }
+
+  func testOnlyWebAddressesBecomeABanner() {
+    XCTAssertEqual(
+      bannerURL(" https://cdn.example.com/banner.jpg "),
+      URL(string: "https://cdn.example.com/banner.jpg")
+    )
+    XCTAssertNotNil(bannerURL("http://cdn.example.com/banner.jpg"))
+
+    for rejected in [
+      "", "   ", "javascript:alert(1)", "file:///etc/passwd",
+      "data:image/png;base64,AAAA", "https://", "cdn.example.com/banner.jpg", "not a url",
+    ] {
+      XCTAssertNil(bannerURL(rejected), rejected)
+    }
+  }
+
+  func testFindsABannerDecodedInMemoryUnderItsOwnProcessor() {
+    let url = URL(string: "https://example.com/banner-\(UUID().uuidString).jpg")!
+    let identifier = ProfileBannerImage.processor.identifier
+    let image = UIGraphicsImageRenderer(size: CGSize(width: 6, height: 2)).image { context in
+      UIColor.red.setFill()
+      context.fill(CGRect(x: 0, y: 0, width: 6, height: 2))
+    }
+    XCTAssertNil(ProfileBannerImage.memoryCachedImage(for: url))
+
+    ImageCache.default.store(image, forKey: url.cacheKey, processorIdentifier: identifier, toDisk: false)
+    defer { ImageCache.default.removeImage(forKey: url.cacheKey, processorIdentifier: identifier) }
+
+    XCTAssertNotNil(ProfileBannerImage.memoryCachedImage(for: url))
+  }
+
+  func testIgnoresACopyDecodedForAnotherProcessor() {
+    let url = URL(string: "https://example.com/banner-\(UUID().uuidString).jpg")!
+    let otherIdentifier = EventStillImageLoader.processor.identifier
+    let image = UIGraphicsImageRenderer(size: CGSize(width: 6, height: 2)).image { context in
+      UIColor.green.setFill()
+      context.fill(CGRect(x: 0, y: 0, width: 6, height: 2))
+    }
+
+    ImageCache.default.store(image, forKey: url.cacheKey, processorIdentifier: otherIdentifier, toDisk: false)
+    defer { ImageCache.default.removeImage(forKey: url.cacheKey, processorIdentifier: otherIdentifier) }
+
+    XCTAssertNil(ProfileBannerImage.memoryCachedImage(for: url))
+  }
+}
+
+final class ByteRangeSetTests: XCTestCase {
+  func testInsertMergesOverlappingAndTouchingRanges() {
+    var set = ByteRangeSet()
+    set.insert(0..<10)
+    set.insert(20..<30)
+    set.insert(10..<15)
+    XCTAssertEqual(set.ranges, [0..<15, 20..<30])
+
+    set.insert(14..<21)
+    XCTAssertEqual(set.ranges, [0..<30])
+    XCTAssertEqual(set.byteCount, 30)
+  }
+
+  func testInsertKeepsRangesSortedAndIgnoresEmptyOnes() {
+    var set = ByteRangeSet()
+    set.insert(50..<60)
+    set.insert(0..<5)
+    set.insert(5..<5)
+    XCTAssertEqual(set.ranges, [0..<5, 50..<60])
+  }
+
+  func testCoveredRangeStartsAtTheOffsetAndNextStartFindsTheFollowingRange() {
+    var set = ByteRangeSet()
+    set.insert(10..<20)
+    set.insert(40..<50)
+
+    XCTAssertEqual(set.coveredRange(startingAt: 12), 12..<20)
+    XCTAssertNil(set.coveredRange(startingAt: 20))
+    XCTAssertNil(set.coveredRange(startingAt: 9))
+    XCTAssertEqual(set.nextStart(after: 20), 40)
+    XCTAssertNil(set.nextStart(after: 40))
+  }
+
+  func testClampForgetsEverythingBeyondTheLength() {
+    var set = ByteRangeSet()
+    set.insert(0..<10)
+    set.insert(20..<30)
+
+    var clamped = set
+    clamped.clamp(to: 25)
+    XCTAssertEqual(clamped.ranges, [0..<10, 20..<25])
+
+    set.clamp(to: 5)
+    XCTAssertEqual(set.ranges, [0..<5])
+  }
+
+  func testSurvivesAJSONRoundTrip() throws {
+    var set = ByteRangeSet()
+    set.insert(0..<10)
+    set.insert(100..<200)
+
+    let decoded = try JSONDecoder().decode(ByteRangeSet.self, from: JSONEncoder().encode(set))
+    XCTAssertEqual(decoded, set)
+  }
+}
+
+final class ContentRangeHeaderTests: XCTestCase {
+  func testParsesAKnownTotal() {
+    let header = ContentRangeHeader("bytes 0-1023/4096")
+    XCTAssertEqual(header?.range, 0..<1_024)
+    XCTAssertEqual(header?.total, 4_096)
+  }
+
+  func testParsesAnUnknownTotal() {
+    let header = ContentRangeHeader("bytes 10-19/*")
+    XCTAssertEqual(header?.range, 10..<20)
+    XCTAssertNil(header?.total)
+  }
+
+  func testRejectsMalformedValues() {
+    XCTAssertNil(ContentRangeHeader("bytes */4096"))
+    XCTAssertNil(ContentRangeHeader("items 0-1/2"))
+    XCTAssertNil(ContentRangeHeader("bytes 5-1/10"))
+    XCTAssertNil(ContentRangeHeader("bytes 0-10/5"))
+    XCTAssertNil(ContentRangeHeader("bytes 0-1"))
+    XCTAssertNil(ContentRangeHeader("garbage"))
+  }
+}
+
+final class RemoteVideoServingPlanTests: XCTestCase {
+  private func stored(_ ranges: Range<Int64>...) -> ByteRangeSet {
+    var set = ByteRangeSet()
+    for range in ranges { set.insert(range) }
+    return set
+  }
+
+  func testServesStoredBytesOneChunkAtATime() {
+    let plan = RemoteVideoServingPlan.next(
+      offset: 100,
+      limit: 10_000_000,
+      contentLength: 10_000_000,
+      stored: stored(0..<5_000_000),
+      inFlight: []
+    )
+    XCTAssertEqual(plan, .serve(100..<(100 + RemoteVideoServingPlan.chunkByteCount)))
+  }
+
+  func testServingStopsAtTheEndOfTheRequestOrOfTheStoredRange() {
+    XCTAssertEqual(
+      RemoteVideoServingPlan.next(offset: 100, limit: 150, contentLength: 1_000, stored: stored(0..<1_000), inFlight: []),
+      .serve(100..<150)
+    )
+    XCTAssertEqual(
+      RemoteVideoServingPlan.next(offset: 100, limit: 1_000, contentLength: 1_000, stored: stored(0..<120), inFlight: []),
+      .serve(100..<120)
+    )
+  }
+
+  func testWaitsForADownloadThatIsAboutToDeliverTheOffset() {
+    let plan = RemoteVideoServingPlan.next(
+      offset: 100,
+      limit: 1_000,
+      contentLength: 1_000_000,
+      stored: ByteRangeSet(),
+      inFlight: [90..<1_000_000]
+    )
+    XCTAssertEqual(plan, .wait)
+  }
+
+  func testStartsADownloadWhenTheRunningOneIsFarBehind() {
+    let plan = RemoteVideoServingPlan.next(
+      offset: 7_000_000,
+      limit: 10_000_000,
+      contentLength: 10_000_000,
+      stored: ByteRangeSet(),
+      inFlight: [0..<8_000_000]
+    )
+    XCTAssertEqual(plan, .fetch(7_000_000..<10_000_000))
+  }
+
+  func testASmallRequestStillFetchesTheMinimumAndNeverPastTheFile() {
+    XCTAssertEqual(
+      RemoteVideoServingPlan.next(offset: 0, limit: 2, contentLength: 10_000_000, stored: ByteRangeSet(), inFlight: []),
+      .fetch(0..<RemoteVideoServingPlan.minimumFetchByteCount)
+    )
+    XCTAssertEqual(
+      RemoteVideoServingPlan.next(offset: 0, limit: 2, contentLength: 100, stored: ByteRangeSet(), inFlight: []),
+      .fetch(0..<100)
+    )
+  }
+
+  func testAFetchNeverOverlapsStoredBytesOrARunningDownload() {
+    XCTAssertEqual(
+      RemoteVideoServingPlan.next(offset: 0, limit: 5_000, contentLength: 10_000, stored: stored(1_000..<2_000), inFlight: []),
+      .fetch(0..<1_000)
+    )
+    XCTAssertEqual(
+      RemoteVideoServingPlan.next(offset: 0, limit: 5_000, contentLength: 10_000, stored: ByteRangeSet(), inFlight: [3_000..<6_000]),
+      .fetch(0..<3_000)
+    )
+  }
+
+  func testAFetchIsCappedSoOneDownloadStaysSmall() {
+    let plan = RemoteVideoServingPlan.next(
+      offset: 0,
+      limit: 100_000_000,
+      contentLength: 100_000_000,
+      stored: ByteRangeSet(),
+      inFlight: []
+    )
+    XCTAssertEqual(plan, .fetch(0..<RemoteVideoServingPlan.maximumFetchByteCount))
+  }
+}
+
+final class RemoteVideoCacheTests: XCTestCase {
+  private func makeDirectory() -> URL {
+    let directory = FileManager.default.temporaryDirectory
+      .appendingPathComponent("a-remote-video-tests-\(UUID().uuidString)", isDirectory: true)
+    try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+    return directory
+  }
+
+  private func writeEntry(_ key: String, in cache: RemoteVideoCache, byteCount: Int64, usedAt: TimeInterval) throws {
+    var metadata = RemoteVideoMetadata(
+      sourceURL: key,
+      contentLength: 1_000,
+      contentTypeIdentifier: UTType.mpeg4Movie.identifier,
+      validator: nil,
+      ranges: ByteRangeSet()
+    )
+    metadata.ranges.insert(0..<byteCount)
+    try Data(count: Int(byteCount)).write(to: cache.dataURL(forKey: key))
+    try JSONEncoder().encode(metadata).write(to: cache.metadataURL(forKey: key))
+    try FileManager.default.setAttributes(
+      [.modificationDate: Date(timeIntervalSince1970: usedAt)],
+      ofItemAtPath: cache.dataURL(forKey: key).path
+    )
+  }
+
+  func testProxyURLRoundTripsAndKeepsTheFileExtension() {
+    let url = URL(string: "https://media.example.com/clips/a.mp4?x=1")!
+    let proxy = RemoteVideoCache.proxyURL(for: url)
+
+    XCTAssertEqual(proxy?.scheme, "a-video-cache-https")
+    XCTAssertEqual(proxy?.pathExtension, "mp4")
+    XCTAssertEqual(proxy.flatMap(RemoteVideoCache.originalURL(from:)), url)
+  }
+
+  func testOnlyPlainHTTPFilesAreCacheable() {
+    XCTAssertTrue(RemoteVideoCache.isCacheable(URL(string: "https://example.com/a.mp4")!))
+    XCTAssertTrue(RemoteVideoCache.isCacheable(URL(string: "http://example.com/a.mov")!))
+    XCTAssertFalse(RemoteVideoCache.isCacheable(URL(string: "https://example.com/live.m3u8")!))
+    XCTAssertFalse(RemoteVideoCache.isCacheable(URL(fileURLWithPath: "/tmp/a.mp4")))
+    XCTAssertNil(RemoteVideoCache.proxyURL(for: URL(string: "https://example.com/live.m3u8")!))
+  }
+
+  func testAssetsForUncacheableURLsAreStreamedDirectly() {
+    let cache = RemoteVideoCache(directory: makeDirectory())
+    let playlist = URL(string: "https://example.com/live.m3u8")!
+
+    XCTAssertEqual(cache.asset(for: playlist).url, playlist)
+    XCTAssertTrue(cache.asset(for: URL(string: "https://example.com/a.mp4")!) is CachedVideoAsset)
+  }
+
+  func testEntryKeysAreStablePerURL() {
+    let first = URL(string: "https://example.com/a.mp4")!
+    let second = URL(string: "https://example.com/b.mp4")!
+
+    XCTAssertEqual(RemoteVideoCache.entryKey(for: first), RemoteVideoCache.entryKey(for: first))
+    XCTAssertNotEqual(RemoteVideoCache.entryKey(for: first), RemoteVideoCache.entryKey(for: second))
+  }
+
+  func testContentTypeIsAUniformTypeIdentifierNotAMIMEType() {
+    func type(_ mimeType: String?, _ pathExtension: String) -> UTType? {
+      UTType(RemoteVideoMetadata.typeIdentifier(mimeType: mimeType, pathExtension: pathExtension))
+    }
+
+    XCTAssertEqual(type("video/mp4", "mp4")?.conforms(to: .mpeg4Movie), true)
+    XCTAssertEqual(type("video/quicktime", "mov")?.conforms(to: .quickTimeMovie), true)
+    // Hosts often send a generic type for video, so the extension decides.
+    XCTAssertEqual(type("application/octet-stream", "mov")?.conforms(to: .quickTimeMovie), true)
+    XCTAssertEqual(type(nil, "")?.conforms(to: .mpeg4Movie), true)
+  }
+
+  func testPruneEvictsTheLeastRecentlyUsedEntriesFirst() throws {
+    let cache = RemoteVideoCache(directory: makeDirectory(), maximumTotalByteCount: 10)
+    try writeEntry("old", in: cache, byteCount: 6, usedAt: 1_000)
+    try writeEntry("middle", in: cache, byteCount: 6, usedAt: 1_001)
+    try writeEntry("new", in: cache, byteCount: 6, usedAt: 1_002)
+
+    cache.prune()
+
+    let fileManager = FileManager.default
+    XCTAssertFalse(fileManager.fileExists(atPath: cache.dataURL(forKey: "old").path))
+    XCTAssertFalse(fileManager.fileExists(atPath: cache.metadataURL(forKey: "old").path))
+    XCTAssertFalse(fileManager.fileExists(atPath: cache.dataURL(forKey: "middle").path))
+    XCTAssertTrue(fileManager.fileExists(atPath: cache.dataURL(forKey: "new").path))
+  }
+
+  func testPruneNeverEvictsAnEntryThatIsInUse() throws {
+    let cache = RemoteVideoCache(directory: makeDirectory(), maximumTotalByteCount: 10)
+    try writeEntry("playing", in: cache, byteCount: 6, usedAt: 1_000)
+    try writeEntry("other", in: cache, byteCount: 6, usedAt: 1_001)
+    try writeEntry("newest", in: cache, byteCount: 6, usedAt: 1_002)
+    cache.markActive("playing")
+
+    cache.prune()
+
+    let fileManager = FileManager.default
+    XCTAssertTrue(fileManager.fileExists(atPath: cache.dataURL(forKey: "playing").path))
+    XCTAssertFalse(fileManager.fileExists(atPath: cache.dataURL(forKey: "other").path))
+    XCTAssertFalse(fileManager.fileExists(atPath: cache.dataURL(forKey: "newest").path))
+
+    cache.markInactive("playing")
+  }
+
+  func testRemoveAllDeletesEveryEntry() throws {
+    let directory = makeDirectory()
+    let cache = RemoteVideoCache(directory: directory)
+    try writeEntry("entry", in: cache, byteCount: 4, usedAt: 1_000)
+
+    cache.removeAll()
+
+    XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+  }
+}
+
+@MainActor
+final class EventVideoSessionStoreTests: XCTestCase {
+  private let url = URL(string: "https://example.com/a.mp4")!
+
+  func testRemembersAPositionUntilItIsForgotten() {
+    let store = EventVideoSessionStore()
+    XCTAssertNil(store.position(for: url))
+
+    store.setPosition(12.5, for: url)
+    XCTAssertEqual(store.position(for: url), 12.5)
+
+    store.setPosition(nil, for: url)
+    XCTAssertNil(store.position(for: url))
+  }
+
+  func testKeepsOnlyTheMostRecentPositions() {
+    let store = EventVideoSessionStore()
+    let urls = (0..<(EventVideoSessionStore.snapshotLimit + 5)).map {
+      URL(string: "https://example.com/\($0).mp4")!
+    }
+    for (index, url) in urls.enumerated() {
+      store.setPosition(Double(index + 1), for: url)
+    }
+
+    XCTAssertNil(store.position(for: urls[0]))
+    XCTAssertEqual(store.position(for: urls[urls.count - 1]), Double(urls.count))
+  }
+
+  func testParkedPlayersAreHandedBackOnceAndTheOldestIsReleased() {
+    let store = EventVideoSessionStore()
+    let urls = (0..<3).map { URL(string: "https://example.com/\($0).mp4")! }
+    let players = urls.map { _ in AVPlayer() }
+    for (url, player) in zip(urls, players) {
+      store.park(player, position: 3, for: url)
+    }
+
+    XCTAssertNil(store.takeParkedPlayer(for: urls[0]))
+    XCTAssertTrue(store.takeParkedPlayer(for: urls[1]) === players[1])
+    XCTAssertNil(store.takeParkedPlayer(for: urls[1]))
+    XCTAssertEqual(store.position(for: urls[0]), 3)
+  }
+
+  func testSoundPreferenceStartsMutedAndIsSharedByEveryVideo() {
+    let store = EventVideoSessionStore()
+    XCTAssertFalse(store.prefersSound)
+
+    store.prefersSound = true
+    XCTAssertTrue(store.prefersSound)
+  }
+
+  func testAPlayerAtTheStartHasNothingToResume() {
+    XCTAssertNil(EventVideoSessionStore.resumablePosition(of: AVPlayer()))
   }
 }
 

@@ -690,8 +690,11 @@ enum NostrEventLinks {
     guard let regex else { return [] }
 
     let source = content as NSString
-    return regex
-      .matches(in: content, range: NSRange(location: 0, length: source.length))
+    let matches = regex.matches(
+      in: content,
+      range: NSRange(location: 0, length: source.length)
+    )
+    return WebURLRanges.excludingURLs(matches, in: content)
       .compactMap { result in
         guard let range = Range(result.range, in: content) else { return nil }
 
@@ -713,6 +716,33 @@ enum NostrEventLinks {
 
   static func firstReference(in content: String) -> NostrEventReference? {
     matches(in: content).first?.reference
+  }
+
+  static func references(in content: String, limit: Int) -> [NostrEventReference] {
+    guard limit > 0 else { return [] }
+    var seen = Set<String>()
+    var references: [NostrEventReference] = []
+
+    for match in matches(in: content) where references.count < limit {
+      guard seen.insert(match.reference.id).inserted else { continue }
+      references.append(match.reference)
+    }
+    return references
+  }
+
+  static func removing(
+    _ references: [NostrEventReference],
+    from content: String
+  ) -> String {
+    let eventIDs = Set(references.map(\.id))
+    guard !eventIDs.isEmpty else { return content }
+
+    var result = content
+    for match in matches(in: content).reversed()
+    where eventIDs.contains(match.reference.id) {
+      result.removeSubrange(match.range)
+    }
+    return result.trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
   static func isOnlyEventLink(_ content: String) -> Bool {

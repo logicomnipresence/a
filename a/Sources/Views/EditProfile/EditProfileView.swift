@@ -443,6 +443,8 @@ struct EditProfileView: View {
         name: name,
         about: about,
         picture: picture,
+        // Not editable here, but republishing must not erase it everywhere else.
+        banner: userProfile.banner,
         nip05: nip05,
         lud06: userProfile.lud06,
         lud16: userProfile.lud16

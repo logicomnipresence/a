@@ -175,6 +175,7 @@ struct NostrWriteEventDraft {
     case nip18 = "NIP-18"
     case nip51 = "NIP-51"
     case nip56 = "NIP-56"
+    case nip88 = "NIP-88"
   }
 }
 
@@ -1401,6 +1402,7 @@ enum NIP01 {
     let name: String
     let about: String
     let picture: String?
+    let banner: String?
     let nip05: String?
     let lud06: String?
     let lud16: String?
@@ -1459,11 +1461,13 @@ enum NIP01 {
     name: String,
     about: String,
     picture: String?,
+    banner: String? = nil,
     nip05: String? = nil,
     lud06: String? = nil,
     lud16: String? = nil
   ) -> NostrWriteEventDraft {
     let trimmedPicture = picture?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let trimmedBanner = banner?.trimmingCharacters(in: .whitespacesAndNewlines)
     let trimmedNIP05 = nip05?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     let trimmedLUD06 = lud06?.trimmingCharacters(in: .whitespacesAndNewlines)
     let trimmedLUD16 = lud16?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1471,6 +1475,7 @@ enum NIP01 {
       name: name,
       about: about,
       picture: trimmedPicture?.isEmpty == false ? trimmedPicture : nil,
+      banner: trimmedBanner?.isEmpty == false ? trimmedBanner : nil,
       nip05: trimmedNIP05?.isEmpty == false ? trimmedNIP05 : nil,
       lud06: trimmedLUD06?.isEmpty == false ? trimmedLUD06 : nil,
       lud16: trimmedLUD16?.isEmpty == false ? trimmedLUD16 : nil
@@ -2158,6 +2163,30 @@ enum NIP25 {
       tags: tags,
       content: content,
       nips: [.nip25]
+    )
+  }
+}
+
+enum NIP88 {
+  /// A vote (kind 1018) for `optionIDs` in `poll`. A single-choice poll counts
+  /// only one, so only one is written.
+  static func response(
+    to poll: NostrPoll,
+    optionIDs: [String],
+    relayHint: String? = nil
+  ) -> NostrWriteEventDraft {
+    let hint = relayHint ?? ""
+    let choices = poll.isMultipleChoice ? optionIDs : Array(optionIDs.prefix(1))
+    var tags = [
+      EventTag(id: "e", otherInformation: poll.id, hint, poll.publicKey),
+      EventTag(id: "p", otherInformation: poll.publicKey, hint),
+    ]
+    tags += choices.map { EventTag(id: "response", otherInformation: $0) }
+    return NostrWriteEventDraft(
+      kind: .custom(NostrPoll.responseKind),
+      tags: tags,
+      content: "",
+      nips: [.nip88]
     )
   }
 }

@@ -343,6 +343,7 @@ actor RelayPersistenceActor {
     let nextName = metadata.preferredName
     let nextAbout = metadata.about ?? ""
     let nextPicture = metadata.picture ?? ""
+    let nextBanner = metadata.normalizedBanner
     let nextNIP05 = metadata.normalizedNIP05
     let nextLUD06 = metadata.normalizedLUD06
     let nextLUD16 = metadata.normalizedLUD16
@@ -351,6 +352,7 @@ actor RelayPersistenceActor {
       || profile.name != nextName
       || profile.about != nextAbout
       || profile.picture != nextPicture
+      || profile.banner != nextBanner
       || profile.nip05 != nextNIP05
       || profile.lud06 != nextLUD06
       || profile.lud16 != nextLUD16
@@ -362,6 +364,7 @@ actor RelayPersistenceActor {
     profile.name = nextName
     profile.about = nextAbout
     profile.picture = nextPicture
+    profile.banner = nextBanner
     profile.nip05 = nextNIP05
     profile.lud06 = nextLUD06
     profile.lud16 = nextLUD16

@@ -1,5 +1,6 @@
 // a
 
+import Kingfisher
 import NostrKit
 import SwiftData
 import SDWebImageSwiftUI
@@ -14,6 +15,7 @@ struct ProfileDetailView: View {
   @EnvironmentObject private var coordinator: Coordinator
   @EnvironmentObject private var mediaPresenter: EventMediaPresenter
   @Environment(\.modelContext) private var modelContext
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
   // SWIFT DATA OBJECTS
   let publicKey: String
@@ -31,7 +33,7 @@ struct ProfileDetailView: View {
   @State private var isPublishingModeration = false
   @State private var profileMetadataRequest: ProfileSearchRequest?
   @State private var isProfileVisible = false
-  @State private var selectedFeedFilter: ProfileFeedFilter = .posts
+  @State private var selectedFeedFilter: ProfileFeedFilter = .all
   @StateObject private var profileFeedController = HomeFeedController()
   @StateObject private var supplementStore = FeedEventSupplementStore()
   @StateObject private var eventPresenter = FeedEventPresenter()
@@ -367,7 +369,12 @@ struct ProfileDetailView: View {
       contentInsets: NSDirectionalEdgeInsets(top: 0, leading: 0, bottom: 16, trailing: 0),
       headerContent: { state in
         VStack(spacing: 0) {
-          profileHeader(username: state.username, avatarUrl: state.avatarURL, publicKey: publicKey)
+          profileHeader(
+            username: state.username,
+            avatarUrl: state.avatarURL,
+            bannerUrl: state.bannerURL,
+            publicKey: publicKey
+          )
           profileFeedPicker
           Divider()
         }
@@ -416,12 +423,16 @@ struct ProfileDetailView: View {
     ProfileHeaderState(
       username: profileDisplayTitle,
       avatarURL: userProfile.avatarUrl,
+      bannerURL: userProfile.bannerUrl,
       about: userProfile.about,
       nip05: userProfile.nip05,
       nip05VerificationStatus: userProfile.nip05VerificationStatusRaw,
       nip05VerificationURL: userProfile.nip05VerificationURLString,
       followingCount: contactList?.visibleFollowingCount ?? 0,
       followedByCount: contactList?.visibleFollowedByCount ?? 0,
+      isFollowingLoading: contactList?.hasResolvedFollowing != true,
+      isFollowersLoading: contactList?.hasResolvedFollowers != true,
+      isFollowersCountPartial: contactList?.isFollowersCountPartial ?? false,
       isFollowing: isFollowing,
       isFollowedByViewedProfile: isFollowedByViewedProfile,
       isPublishingFollow: isPublishingFollow,
@@ -486,15 +497,30 @@ struct ProfileDetailView: View {
     profileFeedController.loadOlder(trigger: "profile-near-end")
   }
 
+  @ViewBuilder
   private var profileFeedPicker: some View {
-    Picker("Profile activity", selection: $selectedFeedFilter) {
-      ForEach(ProfileFeedFilter.allCases) { filter in
-        Text(filter.title).tag(filter)
+    if dynamicTypeSize.isAccessibilitySize {
+      LabeledContent("Profile activity") {
+        Picker("Profile activity", selection: $selectedFeedFilter) {
+          ForEach(ProfileFeedFilter.allCases) { filter in
+            Text(filter.title).tag(filter)
+          }
+        }
+        .labelsHidden()
+        .pickerStyle(.menu)
       }
+      .padding(.horizontal, 16)
+      .padding(.bottom, 12)
+    } else {
+      Picker("Profile activity", selection: $selectedFeedFilter) {
+        ForEach(ProfileFeedFilter.allCases) { filter in
+          Text(filter.title).tag(filter)
+        }
+      }
+      .pickerStyle(.segmented)
+      .padding(.horizontal, 16)
+      .padding(.bottom, 12)
     }
-    .pickerStyle(.segmented)
-    .padding(.horizontal, 16)
-    .padding(.bottom, 12)
   }
 
   private var profileDisplayTitle: String {
@@ -513,8 +539,21 @@ struct ProfileDetailView: View {
   }
 
   @ViewBuilder
-  private func profileHeader(username: String, avatarUrl: URL?, publicKey: String) -> some View {
+  private func profileHeader(
+    username: String,
+    avatarUrl: URL?,
+    bannerUrl: URL?,
+    publicKey: String
+  ) -> some View {
     VStack(alignment: .leading, spacing: 18) {
+      // Above everything else and clear of the avatar. Only a profile that
+      // published a banner gets one; the rest of the header is unchanged.
+      if let bannerUrl {
+        // A new address is a new picture: start from its own state.
+        ProfileBannerView(url: bannerUrl)
+          .id(bannerUrl)
+      }
+
       HStack(alignment: .top, spacing: 16) {
         VStack(alignment: .leading, spacing: 5) {
           Text(username)
@@ -577,27 +616,56 @@ struct ProfileDetailView: View {
   private var profileStatsRow: some View {
     let followingCount = contactList?.visibleFollowingCount ?? 0
     let followedByCount = contactList?.visibleFollowedByCount ?? 0
+    let isFollowingLoading = contactList?.hasResolvedFollowing != true
+    let isFollowersLoading = contactList?.hasResolvedFollowers != true
+    let isFollowersCountPartial = contactList?.isFollowersCountPartial ?? false
 
     HStack(spacing: 6) {
       Button {
-        if followedByCount > 0 {
+        if !isFollowersLoading, followedByCount > 0 {
           navigation.push(.followers(publicKey: publicKey))
         }
       } label: {
-        Text("\(followedByCount.compactFormatted) \(Self.followersLabel(for: followedByCount))")
+        if isFollowersLoading {
+          HStack(spacing: 4) {
+            ProgressView()
+              .controlSize(.mini)
+            Text("followers")
+          }
+          .accessibilityElement(children: .combine)
+          .accessibilityLabel("Loading followers")
+        } else {
+          // A scan still in progress only proves a lower bound, so the count
+          // reads "87+" until it completes instead of looking final.
+          let marker = isFollowersCountPartial ? "+" : ""
+          let label = Self.followersLabel(
+            for: isFollowersCountPartial ? max(followedByCount, 2) : followedByCount
+          )
+          Text("\(followedByCount.compactFormatted)\(marker) \(label)")
+        }
       }
-      .disabled(followedByCount == 0)
+      .disabled(isFollowersLoading || followedByCount == 0)
 
       Text("•")
 
       Button {
-        if followingCount > 0 {
+        if !isFollowingLoading, followingCount > 0 {
           navigation.push(.following(publicKey: publicKey))
         }
       } label: {
-        Text("\(followingCount.compactFormatted) following")
+        if isFollowingLoading {
+          HStack(spacing: 4) {
+            ProgressView()
+              .controlSize(.mini)
+            Text("following")
+          }
+          .accessibilityElement(children: .combine)
+          .accessibilityLabel("Loading following")
+        } else {
+          Text("\(followingCount.compactFormatted) following")
+        }
       }
-      .disabled(followingCount == 0)
+      .disabled(isFollowingLoading || followingCount == 0)
     }
     .buttonStyle(.plain)
     .font(.subheadline.weight(.semibold))
@@ -856,12 +924,16 @@ struct ProfileDetailView: View {
 private struct ProfileHeaderState: Equatable {
   let username: String
   let avatarURL: URL?
+  let bannerURL: URL?
   let about: String
   let nip05: String
   let nip05VerificationStatus: String
   let nip05VerificationURL: String
   let followingCount: Int
   let followedByCount: Int
+  let isFollowingLoading: Bool
+  let isFollowersLoading: Bool
+  let isFollowersCountPartial: Bool
   let isFollowing: Bool
   let isFollowedByViewedProfile: Bool
   let isPublishingFollow: Bool
@@ -871,6 +943,7 @@ private struct ProfileHeaderState: Equatable {
 }
 
 enum ProfileFeedFilter: String, CaseIterable, Identifiable {
+  case all
   case posts
   case replies
   case reposts
@@ -880,7 +953,8 @@ enum ProfileFeedFilter: String, CaseIterable, Identifiable {
 
   var title: String {
     switch self {
-    case .posts: return "Posts"
+    case .all: return "All"
+    case .posts: return "Notes"
     case .replies: return "Replies"
     case .reposts: return "Reposts"
     case .mentions: return "Mentions"
@@ -889,7 +963,8 @@ enum ProfileFeedFilter: String, CaseIterable, Identifiable {
 
   var emptyMessage: String {
     switch self {
-    case .posts: return "No posts"
+    case .all: return "No activity"
+    case .posts: return "No notes"
     case .replies: return "No replies"
     case .reposts: return "No reposts"
     case .mentions: return "No mentions"
@@ -898,7 +973,8 @@ enum ProfileFeedFilter: String, CaseIterable, Identifiable {
 
   var loadedEmptyMessage: String {
     switch self {
-    case .posts: return "No posts in loaded history"
+    case .all: return "No activity in loaded history"
+    case .posts: return "No notes in loaded history"
     case .replies: return "No replies in loaded history"
     case .reposts: return "No reposts in loaded history"
     case .mentions: return "No mentions in loaded history"
@@ -907,7 +983,8 @@ enum ProfileFeedFilter: String, CaseIterable, Identifiable {
 
   var endMessage: String {
     switch self {
-    case .posts: return "No earlier posts"
+    case .all: return "No earlier activity"
+    case .posts: return "No earlier notes"
     case .replies: return "No earlier replies"
     case .reposts: return "No earlier reposts"
     case .mentions: return "No earlier mentions"
@@ -916,6 +993,8 @@ enum ProfileFeedFilter: String, CaseIterable, Identifiable {
 
   func matches(_ item: FeedItem) -> Bool {
     switch self {
+    case .all:
+      return true
     case .posts:
       return item.repost == nil && !item.isReply && !isMention(item)
     case .replies:
@@ -1224,6 +1303,74 @@ private struct ProfileEventSkeletonBatch: View {
         .padding(.horizontal)
       Divider()
         .frame(maxWidth: .infinity)
+    }
+  }
+}
+
+/// Sizing and decoding shared by every profile banner.
+enum ProfileBannerImage {
+  /// A banner is a wide strip. Its frame is always 3:1, as on the large
+  /// networks, so the header has its final height before the file arrives and
+  /// the picture is cropped to fit instead of leaving bars.
+  static let aspectRatio: CGFloat = 3
+  static let cornerRadius: CGFloat = 14
+
+  static let processor = DownsamplingImageProcessor(size: CGSize(width: 640, height: 214))
+
+  /// The decoded banner when Kingfisher already holds it in memory.
+  static func memoryCachedImage(for url: URL) -> UIImage? {
+    ImageCache.default.retrieveImageInMemoryCache(
+      forKey: url.cacheKey,
+      options: [.processor(processor)]
+    )
+  }
+}
+
+/// The banner a profile publishes (kind 0 `banner`, NIP-24), shown above the
+/// header and clear of the avatar. Decorative, so VoiceOver skips it. The
+/// caller gives it an identity per address (`.id`), because its state belongs to
+/// one picture.
+private struct ProfileBannerView: View {
+  let url: URL
+
+  // Chosen once per view identity, so leaving a profile and coming back draws a
+  // banner that is already in memory on the first frame instead of an empty one.
+  @State private var memoryImage: UIImage?
+  @State private var didLoad = false
+  @State private var didFail = false
+
+  init(url: URL) {
+    self.url = url
+    _memoryImage = State(initialValue: ProfileBannerImage.memoryCachedImage(for: url))
+  }
+
+  var body: some View {
+    Rectangle()
+      .fill(SkeletonTone.soft)
+      .skeletonShimmer(isActive: memoryImage == nil && !didLoad && !didFail)
+      .aspectRatio(ProfileBannerImage.aspectRatio, contentMode: .fit)
+      .overlay { banner }
+      .clipShape(
+        RoundedRectangle(cornerRadius: ProfileBannerImage.cornerRadius, style: .continuous)
+      )
+      .accessibilityHidden(true)
+  }
+
+  @ViewBuilder
+  private var banner: some View {
+    if let memoryImage {
+      Image(uiImage: memoryImage)
+        .resizable()
+        .coveringMediaFrame()
+    } else {
+      KFImage(url)
+        .setProcessor(ProfileBannerImage.processor)
+        .onSuccess { _ in didLoad = true }
+        .onFailure { _ in didFail = true }
+        .resizable()
+        .cancelOnDisappear(true)
+        .transition(.fade(duration: 0.16))
+        .coveringMediaFrame()
     }
   }
 }

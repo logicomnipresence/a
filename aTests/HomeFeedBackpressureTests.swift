@@ -164,7 +164,7 @@ final class HomeFeedBackpressureTests: XCTestCase {
     XCTAssertNotNil(FeedItem(networkEvent: legacyReply, includeReplies: true))
   }
 
-  func testProfileFeedFiltersSeparatePostsRepliesRepostsAndMentions() {
+  func testProfileFeedFiltersExposeAllAndSeparateNotesRepliesRepostsAndMentions() {
     let post = item("post", at: 4)
     let reply = feedItem("reply", at: 3, replyTo: String(repeating: "a", count: 64))
     let repost = feedItem(
@@ -188,7 +188,15 @@ final class HomeFeedBackpressureTests: XCTestCase {
     XCTAssertTrue(ProfileFeedFilter.reposts.matches(repost))
     XCTAssertTrue(ProfileFeedFilter.mentions.matches(mention))
 
-    for filter in ProfileFeedFilter.allCases {
+    let items = [post, reply, repost, mention]
+    XCTAssertEqual(items.filter(ProfileFeedFilter.all.matches).count, items.count)
+
+    for filter in [
+      ProfileFeedFilter.posts,
+      .replies,
+      .reposts,
+      .mentions,
+    ] {
       XCTAssertEqual([post, reply, repost, mention].filter(filter.matches).count, 1)
     }
   }
@@ -597,6 +605,47 @@ final class HomeFeedBackpressureTests: XCTestCase {
     XCTAssertEqual(session.publicKeys, ["a", "b", "c", "d"])
   }
 
+  func testContactListDistinguishesUnknownFromResolvedEmptyLists() {
+    let contactList = RContactList.createEmpty(withPublicKey: "owner")
+
+    XCTAssertFalse(contactList.hasResolvedFollowing)
+    XCTAssertFalse(contactList.hasResolvedFollowers)
+
+    contactList.followingRefreshedAt = Date()
+    contactList.followedByRefreshedAt = Date()
+
+    XCTAssertTrue(contactList.hasResolvedFollowing)
+    XCTAssertTrue(contactList.hasResolvedFollowers)
+    XCTAssertEqual(contactList.visibleFollowingCount, 0)
+    XCTAssertEqual(contactList.visibleFollowedByCount, 0)
+  }
+
+  @MainActor
+  func testFollowerCandidatesPublishKeysAndCountTogether() throws {
+    let schema = Schema([RUserProfile.self, RContactList.self])
+    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+    let container = try ModelContainer(for: schema, configurations: [configuration])
+    let context = ModelContext(container)
+    let contactList = RContactList.createEmpty(withPublicKey: "owner")
+    context.insert(contactList)
+
+    contactList.mergeFollowerCandidates(["b", "a"], in: context)
+
+    XCTAssertEqual(contactList.effectiveFollowedByPublicKeys, ["a", "b"])
+    XCTAssertEqual(contactList.visibleFollowedByCount, 2)
+    XCTAssertTrue(contactList.hasResolvedFollowers)
+
+    contactList.mergeFollowerCandidates(["c", "a"], in: context)
+
+    XCTAssertEqual(contactList.effectiveFollowedByPublicKeys, ["a", "b", "c"])
+    XCTAssertEqual(contactList.visibleFollowedByCount, 3)
+
+    // Candidates are a lower bound until a scan completes.
+    XCTAssertTrue(contactList.isFollowersCountPartial)
+    contactList.followedByRefreshedAt = Date()
+    XCTAssertFalse(contactList.isFollowersCountPartial)
+  }
+
   @MainActor
   func testFollowNotificationsPersistMetadataWithoutKind3Payload() async throws {
     let schema = Schema([
@@ -961,6 +1010,40 @@ final class HomeFeedBackpressureTests: XCTestCase {
     XCTAssertEqual(completed.snapshot.state, .collecting)
     XCTAssertEqual(completed.snapshot.pendingCount, 0)
     XCTAssertEqual(completed.snapshot.latestObservedCursor, 13)
+  }
+
+  func testEmptyLatestPageCompletesRefreshAndKeepsLiveHandoff() {
+    let admission = HomeLiveEventAdmission(capacity: 2, refreshCapacity: 2)
+    _ = admission.activate()
+    XCTAssertEqual(admit("pending", at: 1, to: admission), .collectBacklog)
+
+    XCTAssertEqual(admission.beginRefresh().state, .refreshing)
+    XCTAssertEqual(admit("live", at: 12, to: admission), .collectRefreshHandoff)
+
+    let completed = admission.completeRefresh(
+      pageItems: [],
+      newestCursor: nil
+    )
+
+    XCTAssertEqual(completed.items.map(\.id), ["live"])
+    XCTAssertEqual(completed.snapshot.state, .collecting)
+    XCTAssertEqual(completed.snapshot.pendingCount, 0)
+    XCTAssertEqual(completed.snapshot.latestObservedCursor, 12)
+  }
+
+  func testEmptyLatestPageWithoutHandoffIsUpToDateNotFailed() {
+    let admission = HomeLiveEventAdmission(capacity: 2, refreshCapacity: 2)
+    _ = admission.activate()
+    XCTAssertEqual(admission.beginRefresh().state, .refreshing)
+
+    let completed = admission.completeRefresh(
+      pageItems: [],
+      newestCursor: nil
+    )
+
+    XCTAssertTrue(completed.items.isEmpty)
+    XCTAssertEqual(completed.snapshot.state, .collecting)
+    XCTAssertEqual(completed.snapshot.pendingCount, 0)
   }
 
   func testMemoryWarningDropsBacklogButRetainsScalarCursorForRebase() {

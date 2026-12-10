@@ -1131,6 +1131,18 @@ enum PublishedRelayListHarvester {
   }
 }
 
+extension URLRequest {
+  /// A relay WebSocket request without permessage-deflate. URLSession
+  /// negotiates compression by default but fails with "Protocol error" on the
+  /// second compressed frame from common relays (e.g. strfry), so a query
+  /// would end after its first event. An empty extensions header opts out.
+  static func nostrRelayWebSocket(_ url: URL) -> URLRequest {
+    var request = URLRequest(url: url)
+    request.setValue("", forHTTPHeaderField: "Sec-WebSocket-Extensions")
+    return request
+  }
+}
+
 /// One REQ against one relay, closed at EOSE, CLOSED or timeout. Only events
 /// whose id and signature verify are returned.
 enum NostrOneShotQuery {
@@ -1145,13 +1157,44 @@ enum NostrOneShotQuery {
     else {
       return (false, [])
     }
-    let subscriptionID = subscription.id
+    return await run(
+      requestMessage: requestMessage,
+      closeMessage: closeMessage,
+      subscriptionID: subscription.id,
+      relayURL: relayURL,
+      timeout: timeout
+    )
+  }
 
-    return await withCheckedContinuation { continuation in
+  /// For filters `EventFilter` cannot express, such as `#d` for addressable
+  /// events. `filterJSON` is one filter object.
+  static func events(
+    matchingFilterJSON filterJSON: String,
+    from relayURL: URL,
+    timeout: TimeInterval
+  ) async -> (didComplete: Bool, events: [Event]) {
+    let subscriptionID = UUID().uuidString
+    return await run(
+      requestMessage: "[\"REQ\",\"\(subscriptionID)\",\(filterJSON)]",
+      closeMessage: "[\"CLOSE\",\"\(subscriptionID)\"]",
+      subscriptionID: subscriptionID,
+      relayURL: relayURL,
+      timeout: timeout
+    )
+  }
+
+  private static func run(
+    requestMessage: String,
+    closeMessage: String,
+    subscriptionID: String,
+    relayURL: URL,
+    timeout: TimeInterval
+  ) async -> (didComplete: Bool, events: [Event]) {
+    await withCheckedContinuation { continuation in
       DispatchQueue.global(qos: .utility).async {
 
         let session = URLSession(configuration: .default)
-        let webSocketTask = session.webSocketTask(with: relayURL)
+        let webSocketTask = session.webSocketTask(with: .nostrRelayWebSocket(relayURL))
         let stateQueue = DispatchQueue(label: "nostr.one-shot.\(UUID().uuidString)")
         var didFinish = false
         var eventsByID: [String: Event] = [:]
@@ -1203,6 +1246,11 @@ enum NostrOneShotQuery {
           }
         }
 
+        // The deadline covers connecting too: a relay that never completes the
+        // handshake would otherwise hold the query until URLSession gives up.
+        stateQueue.asyncAfter(deadline: .now() + timeout) {
+          finish(didComplete: false)
+        }
         webSocketTask.resume()
         webSocketTask.send(.string(requestMessage)) { error in
           stateQueue.async {
@@ -1212,9 +1260,6 @@ enum NostrOneShotQuery {
               return
             }
             receiveNext()
-            stateQueue.asyncAfter(deadline: .now() + timeout) {
-              finish(didComplete: false)
-            }
           }
         }
       }
@@ -1318,6 +1363,7 @@ enum AuthorOutboxFeed {
   static let discoveryRefreshInterval: TimeInterval = 60 * 10
   private static let requestTimeout: TimeInterval = 8
   @MainActor private static var lastDiscoveryDates: [String: Date] = [:]
+  @MainActor private static var discoveryAuthorsInFlight = Set<String>()
 
   static func authors(for scope: FeedScope) -> [String] {
     let authors: Set<String>
@@ -1378,31 +1424,29 @@ enum AuthorOutboxFeed {
       return FeedPage(items: [], cursor: nil, exhausted: true)
     }
 
-    await refreshRelayListsIfNeeded(
+    var groups = storedRelayGroups(
       authors: authors,
-      discoveryRelayURLs: discoveryRelayURLs,
+      excludingRelayURLs: excludingRelayURLs,
       modelContainer: modelContainer
     )
-
-    let writeRelayURLsByAuthor = Dictionary(
-      uniqueKeysWithValues: authors.map { author in
-        (
-          author,
-          Array(
-            PublishedRelayListStore.currentWriteURLs(
-              ownerPublicKey: author,
-              modelContainer: modelContainer
-            )
-            .prefix(maximumWriteRelaysPerAuthor)
-          )
-        )
-      }
-    )
-    let groups = relayGroups(
-      authors: authors,
-      writeRelayURLsByAuthor: writeRelayURLsByAuthor,
-      excluding: excludingRelayURLs
-    )
+    if groups.isEmpty {
+      await refreshRelayListsIfNeeded(
+        authors: authors,
+        discoveryRelayURLs: discoveryRelayURLs,
+        modelContainer: modelContainer
+      )
+      groups = storedRelayGroups(
+        authors: authors,
+        excludingRelayURLs: excludingRelayURLs,
+        modelContainer: modelContainer
+      )
+    } else {
+      refreshRelayListsInBackgroundIfNeeded(
+        authors: authors,
+        discoveryRelayURLs: discoveryRelayURLs,
+        modelContainer: modelContainer
+      )
+    }
     guard !groups.isEmpty else {
       return FeedPage(items: [], cursor: nil, exhausted: true)
     }
@@ -1447,6 +1491,55 @@ enum AuthorOutboxFeed {
       FeedCursor(until: max(0, $0.createdAtTimestamp - 1))
     }
     return FeedPage(items: pageItems, cursor: cursor, exhausted: items.isEmpty)
+  }
+
+  @MainActor
+  private static func storedRelayGroups(
+    authors: [String],
+    excludingRelayURLs: [URL],
+    modelContainer: ModelContainer
+  ) -> [AuthorOutboxRelayGroup] {
+    let writeRelayURLsByAuthor = Dictionary(
+      uniqueKeysWithValues: authors.map { author in
+        (
+          author,
+          Array(
+            PublishedRelayListStore.currentWriteURLs(
+              ownerPublicKey: author,
+              modelContainer: modelContainer
+            )
+            .prefix(maximumWriteRelaysPerAuthor)
+          )
+        )
+      }
+    )
+    return relayGroups(
+      authors: authors,
+      writeRelayURLsByAuthor: writeRelayURLsByAuthor,
+      excluding: excludingRelayURLs
+    )
+  }
+
+  @MainActor
+  private static func refreshRelayListsInBackgroundIfNeeded(
+    authors: [String],
+    discoveryRelayURLs: [URL],
+    modelContainer: ModelContainer
+  ) {
+    let availableAuthors = authors.filter {
+      !discoveryAuthorsInFlight.contains($0)
+    }
+    guard !availableAuthors.isEmpty else { return }
+
+    discoveryAuthorsInFlight.formUnion(availableAuthors)
+    Task { @MainActor in
+      defer { discoveryAuthorsInFlight.subtract(availableAuthors) }
+      await refreshRelayListsIfNeeded(
+        authors: availableAuthors,
+        discoveryRelayURLs: discoveryRelayURLs,
+        modelContainer: modelContainer
+      )
+    }
   }
 
   @MainActor

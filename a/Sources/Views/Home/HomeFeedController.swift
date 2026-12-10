@@ -11,6 +11,12 @@ enum FeedOlderPageState: Equatable {
   case hidden
 }
 
+enum HomeLatestRefreshOutcome: Equatable {
+  case updated(newerCount: Int)
+  case upToDate
+  case unavailable
+}
+
 @MainActor
 final class HomeFeedController: ObservableObject {
   private(set) var modelContainer: ModelContainer?
@@ -45,6 +51,7 @@ final class HomeFeedController: ObservableObject {
   private let relayFetchPageSize = 20
   private let latestRelayFetchPageSize = 24
   private let maximumPendingNewerNotes = 100
+  private let maximumAutomaticBoundaryAdvances = 1
   private let debugLoggingEnabled = true
 
   var oldestVisible: Date? {
@@ -257,38 +264,54 @@ final class HomeFeedController: ObservableObject {
   }
 
   @discardableResult
-  func refreshToLatest() async -> Int {
-    guard !isLoadingNewer else { return 0 }
-    guard let nostrData else { return 0 }
-    guard isViewportActive else { return 0 }
+  func refreshToLatest() async -> HomeLatestRefreshOutcome {
+    guard !isLoadingNewer else { return .unavailable }
+    guard let nostrData else { return .unavailable }
+    guard isViewportActive else { return .unavailable }
 
     isLoadingNewer = true
     defer { isLoadingNewer = false }
     let generation = feedGeneration
+    let requestedScope = scope
+    let previouslyVisibleIDs = visibleIds
+    let previousNewestTimestamp = visibleItems.first?.createdAtTimestamp
     nostrData.beginHomeLatestRefresh()
 
     let page = await nostrData.fetchLatestFeedPage(
-      scope: scope,
+      scope: requestedScope,
       limit: latestRelayFetchPageSize
     )
 
-    guard generation == feedGeneration else { return 0 }
+    guard generation == feedGeneration, requestedScope == scope else {
+      return .unavailable
+    }
     guard isViewportActive else {
       nostrData.failHomeLatestRefresh()
-      return 0
-    }
-
-    guard !page.items.isEmpty else {
-      nostrData.failHomeLatestRefresh()
-      return 0
+      return .unavailable
     }
 
     let committedItems = nostrData.completeHomeLatestRefresh(pageItems: page.items)
-    let latestItems = Array(committedItems.prefix(initialPageSize))
-    guard !latestItems.isEmpty else {
-      nostrData.failHomeLatestRefresh()
-      return 0
+    let newerCount = committedItems.reduce(into: 0) { count, item in
+      guard !previouslyVisibleIDs.contains(item.id) else { return }
+      guard let previousNewestTimestamp else {
+        count += 1
+        return
+      }
+      if item.createdAtTimestamp >= previousNewestTimestamp {
+        count += 1
+      }
     }
+
+    clearPendingNewer()
+    guard !committedItems.isEmpty else {
+      logDebug("latest refresh completed scope=\(scope.debugDescription) newer=0 received=0")
+      return .upToDate
+    }
+    let latestItems = Array(
+      Self.uniqued(committedItems + visibleItems)
+        .sorted(by: Self.sortNewestFirst)
+        .prefix(initialPageSize)
+    )
 
     feedGeneration += 1
     visibleItems = latestItems
@@ -296,7 +319,6 @@ final class HomeFeedController: ObservableObject {
     olderCursor = latestItems.last.map {
       FeedCursor(until: max(0, $0.createdAtTimestamp - 1))
     }
-    clearPendingNewer()
     clearOlderBuffer()
     isLoadingOlder = false
     hasReachedOlderEnd = false
@@ -305,7 +327,10 @@ final class HomeFeedController: ObservableObject {
       nostrData.updateLastSeenDate(to: newest)
     }
 
-    return latestItems.count
+    logDebug(
+      "latest refresh completed scope=\(scope.debugDescription) newer=\(newerCount) received=\(committedItems.count)"
+    )
+    return newerCount > 0 ? .updated(newerCount: newerCount) : .upToDate
   }
 
   /// For scopes other than the home feed, which has no live admission: posts
@@ -336,7 +361,10 @@ final class HomeFeedController: ObservableObject {
     return newerItems.count
   }
 
-  func loadOlder(trigger: String = "manual") {
+  func loadOlder(
+    trigger: String = "manual",
+    automaticBoundaryAdvanceCount: Int = 0
+  ) {
     logDebug(
       "older demand trigger=\(trigger) offset~\(latestScrollOffsetPoints)pt rendered=\(visibleItems.count) buffer=\(olderBuffer.count) loading=\(isLoadingOlder) exhausted=\(hasReachedOlderEnd) cursor=\(Self.debugDate(olderCursor?.date ?? oldestVisible))"
     )
@@ -394,7 +422,8 @@ final class HomeFeedController: ObservableObject {
           page: page,
           generation: generation,
           requestID: requestID,
-          trigger: trigger
+          trigger: trigger,
+          automaticBoundaryAdvanceCount: automaticBoundaryAdvanceCount
         )
       }
     }
@@ -404,7 +433,8 @@ final class HomeFeedController: ObservableObject {
     page: FeedPage<FeedItem>,
     generation: Int,
     requestID: Int,
-    trigger: String
+    trigger: String,
+    automaticBoundaryAdvanceCount: Int
   ) {
     guard generation == feedGeneration else {
       if requestID == olderLoadSequence {
@@ -471,7 +501,16 @@ final class HomeFeedController: ObservableObject {
       "older boundary advance request#\(requestID) received=\(page.items.count) unique=\(uniqueItems.count) visible=0 scope=\(scope.debugDescription)"
     )
     isLoadingOlder = false
-    loadOlder(trigger: "boundary-advance")
+    guard automaticBoundaryAdvanceCount < maximumAutomaticBoundaryAdvances else {
+      logDebug(
+        "older boundary advance paused request#\(requestID) reason=automatic-limit scope=\(scope.debugDescription)"
+      )
+      return
+    }
+    loadOlder(
+      trigger: "boundary-advance",
+      automaticBoundaryAdvanceCount: automaticBoundaryAdvanceCount + 1
+    )
   }
 
   @discardableResult

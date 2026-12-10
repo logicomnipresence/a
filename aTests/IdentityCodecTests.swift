@@ -310,4 +310,24 @@ final class IdentityCodecTests: XCTestCase {
     let mixedCase = "N" + String(publicKeyNpub.dropFirst())
     XCTAssertNil(PublicKeyIdentity.publicKeyHex(from: mixedCase))
   }
+
+  func testReferenceParserExtractsDistinctReferencesButNotTokensInsideWebURLs() throws {
+    let first = NostrEventReference(id: String(repeating: "a", count: 64))
+    let second = NostrEventReference(id: String(repeating: "c", count: 64))
+    let firstToken = first.canonicalLink
+    let secondToken = second.canonicalLink
+    let content = "One \(firstToken) two \(secondToken) again \(firstToken) https://example.com/?next=\(secondToken)"
+
+    let parsed = EventContentParser.references(in: content)
+    let extracted = parsed.embeds.compactMap { embed -> NostrEventReference? in
+      guard case .event(let reference) = embed else { return nil }
+      return reference
+    }
+
+    XCTAssertEqual(extracted, [first, second])
+    XCTAssertFalse(parsed.displayContent.contains(firstToken))
+    XCTAssertTrue(
+      parsed.displayContent.contains("https://example.com/?next=\(secondToken)")
+    )
+  }
 }

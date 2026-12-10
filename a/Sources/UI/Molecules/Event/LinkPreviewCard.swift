@@ -6,25 +6,6 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-struct LinkPreviewDescriptor: Identifiable, Hashable, Sendable {
-  let sourceURL: URL
-
-  var id: String {
-    sourceURL.absoluteString
-  }
-
-  static func detect(url: URL) -> LinkPreviewDescriptor? {
-    guard let scheme = url.scheme?.lowercased(),
-      ["http", "https"].contains(scheme),
-      url.host != nil
-    else {
-      return nil
-    }
-
-    return LinkPreviewDescriptor(sourceURL: url)
-  }
-}
-
 /// Title and artwork a page declares in its `<head>`: Open Graph first, then
 /// Twitter cards, then the plain HTML title and icons.
 struct LinkPreviewPageMetadata: Equatable, Sendable {

@@ -534,7 +534,12 @@ struct FeedEventView: View, Equatable {
   @State private var likePopID = UUID()
   @State private var isBlurred = true
   @State private var loadedAttachmentURLs = Set<String>()
+  /// Natural shapes (width over height, not clamped) that pictures reported.
   @State private var loadedMediaAspectRatios: [URL: CGFloat] = [:]
+  /// The natural shape of each picture as the last layout of this row used it.
+  /// A plain reference on purpose: recording into it never invalidates the view,
+  /// so a picture can report its size while SwiftUI is still updating the row.
+  @State private var renderedMediaShapes = EventRenderedMediaShapes()
   @State private var isContentExpanded = false
 
   init(
@@ -693,9 +698,10 @@ struct FeedEventView: View, Equatable {
           contentView(for: content)
         }
 
-        if let reference = presentation.eventReference {
-          EventReferencePreview(reference: reference, sourceEventID: event.id)
-        }
+        EventEmbeddedReferences(
+          presentation: presentation,
+          sourceEventID: event.id
+        )
       }
       .frame(maxWidth: .infinity, alignment: .leading)
       .contentShape(Rectangle())
@@ -1034,6 +1040,10 @@ struct FeedEventView: View, Equatable {
 
   @ViewBuilder
   private var mediaContent: some View {
+    if let youTube = presentation.youTube {
+      YouTubeEventPlayer(embed: youTube)
+    }
+
     if let linkPreview = presentation.linkPreview {
       LinkPreviewCard(descriptor: linkPreview)
     }
@@ -1061,13 +1071,15 @@ struct FeedEventView: View, Equatable {
 
       if imageUrls.count > 1 {
         if imageUrls.allSatisfy(shouldLoadAttachment) {
+          // One frame for every page, shaped by the first picture; each page
+          // covers it, as in the other big feeds. Full screen shows each whole.
           TabView {
             ForEach(Array(imageUrls.enumerated()), id: \.offset) { _, imageUrl in
-              imageView(for: imageUrl)
-                .padding(.vertical, 2)
+              imageView(for: imageUrl, fillsPage: true)
             }
           }
           .tabViewStyle(.page(indexDisplayMode: .automatic))
+          .indexViewStyle(.page(backgroundDisplayMode: .always))
           .aspectRatio(mediaAspectRatio(for: imageUrls[0]), contentMode: .fit)
         } else {
           attachmentPlaceholder(for: imageUrls)
@@ -1107,10 +1119,10 @@ struct FeedEventView: View, Equatable {
   }
 
   @ViewBuilder
-  private func imageView(for imageUrl: URL) -> some View {
+  private func imageView(for imageUrl: URL, fillsPage: Bool = false) -> some View {
     let mediaItem = EventFullscreenMediaItem.image(url: imageUrl)
 
-    mediaContainer(aspectRatio: mediaAspectRatio(for: imageUrl)) {
+    mediaContainer(aspectRatio: fillsPage ? nil : mediaAspectRatio(for: imageUrl)) {
       switch imageUrl.pathExtension.lowercased() {
       case "gif", "webp", "svg":
         AnimatedImage(
@@ -1123,22 +1135,18 @@ struct FeedEventView: View, Equatable {
             recordMediaAspectRatio(image.size, for: imageUrl)
           }
           .resizable()
-          .aspectRatio(contentMode: .fit)
+          .coveringMediaFrame(
+            aspectRatio: naturalMediaAspectRatio(for: imageUrl) ?? mediaAspectRatio(for: imageUrl))
           .blur(radius: isBlurred ? 40 : 0)
 
       default:
-        KFImage(imageUrl)
-          .setProcessor(
-            DownsamplingImageProcessor(size: CGSize(width: 1_024, height: 768))
-          )
-          .onSuccess { result in
-            recordMediaAspectRatio(result.image.size, for: imageUrl)
-          }
-          .resizable()
-          .cancelOnDisappear(true)
-          .transition(.fade(duration: 0.16))
-          .aspectRatio(contentMode: .fit)
-          .blur(radius: isBlurred ? 40 : 0)
+        EventStillImage(
+          url: imageUrl, isBlurred: isBlurred,
+          naturalAspectRatio: naturalMediaAspectRatio(for: imageUrl)
+        ) { size in
+          recordMediaAspectRatio(size, for: imageUrl)
+        }
+        .id(imageUrl)
       }
     }
     .gesture(mediaTapGesture(for: mediaItem))
@@ -1147,8 +1155,10 @@ struct FeedEventView: View, Equatable {
     }
   }
 
+  /// With no ratio the container takes the size it is offered, which is how a
+  /// page of a carousel fills the frame the carousel decided on.
   private func mediaContainer<Content: View>(
-    aspectRatio: CGFloat,
+    aspectRatio: CGFloat?,
     @ViewBuilder content: @escaping () -> Content
   ) -> some View {
     GeometryReader { proxy in
@@ -1160,7 +1170,7 @@ struct FeedEventView: View, Equatable {
           .clipped()
       }
     }
-    .aspectRatio(aspectRatio, contentMode: .fit)
+    .fittingAspectRatio(aspectRatio)
     .frame(maxWidth: .infinity, alignment: .leading)
     .background(Color.secondary.opacity(0.08))
     .clipShape(RoundedRectangle(cornerRadius: Self.mediaCornerRadius, style: .continuous))
@@ -1238,23 +1248,41 @@ struct FeedEventView: View, Equatable {
     )
   }
 
+  /// What the picture's own shape is, if this row or an earlier one learned it.
+  /// Reading it for layout also notes it as drawn (see `renderedMediaShapes`).
+  private func naturalMediaAspectRatio(for url: URL) -> CGFloat? {
+    let ratio =
+      loadedMediaAspectRatios[url]
+      ?? EventMediaAspectRatioCache.shared.naturalAspectRatio(for: url)
+    renderedMediaShapes.naturalAspectRatios[url] = ratio
+    return ratio
+  }
+
   private func mediaAspectRatio(for url: URL) -> CGFloat {
-    loadedMediaAspectRatios[url]
-      ?? EventMediaAspectRatioCache.shared.aspectRatio(for: url)
+    naturalMediaAspectRatio(for: url).map(EventMediaLayout.sanitizedAspectRatio)
       ?? presentation.aspectRatio(for: url)
       ?? Self.mediaAspectRatio
   }
 
   private func recordMediaAspectRatio(_ size: CGSize, for url: URL) {
-    guard let aspectRatio = EventMediaAspectRatioCache.shared.record(size: size, for: url) else {
+    guard EventMediaAspectRatioCache.shared.record(size: size, for: url) != nil,
+      let natural = EventMediaAspectRatioCache.shared.naturalAspectRatio(for: url)
+    else {
       return
     }
-    guard loadedMediaAspectRatios[url] != aspectRatio else { return }
+    // A picture that decoded before can report from a cache hit while SwiftUI is
+    // still building the row, where state cannot change. The row drew this shape
+    // already then, and rows built later read it from the shared cache.
+    guard renderedMediaShapes.naturalAspectRatios[url] != natural,
+      loadedMediaAspectRatios[url] != natural
+    else {
+      return
+    }
 
     var transaction = Transaction()
     transaction.disablesAnimations = true
     withTransaction(transaction) {
-      loadedMediaAspectRatios[url] = aspectRatio
+      loadedMediaAspectRatios[url] = natural
     }
   }
 
@@ -1783,7 +1811,12 @@ struct EventView: View {
 
   @State private var isBlurred = true
   @State private var loadedAttachmentURLs = Set<String>()
+  /// Natural shapes (width over height, not clamped) that pictures reported.
   @State private var loadedMediaAspectRatios: [URL: CGFloat] = [:]
+  /// The natural shape of each picture as the last layout of this row used it.
+  /// A plain reference on purpose: recording into it never invalidates the view,
+  /// so a picture can report its size while SwiftUI is still updating the row.
+  @State private var renderedMediaShapes = EventRenderedMediaShapes()
   @State private var isContentExpanded = false
   @State private var mentionProfileRequests: [String: ProfileSearchRequest] = [:]
   @State private var authorProfileRequest: ProfileSearchRequest?
@@ -1937,9 +1970,10 @@ struct EventView: View {
         contentView(for: content)
       }
 
-      if let reference = presentation.eventReference {
-        EventReferencePreview(reference: reference, sourceEventID: event.id)
-      }
+      EventEmbeddedReferences(
+        presentation: presentation,
+        sourceEventID: event.id
+      )
 
       if let soundCloud = presentation.soundCloud {
         SoundCloudEventPlayer(embed: soundCloud)
@@ -2402,6 +2436,10 @@ struct EventView: View {
 
   @ViewBuilder
   private var mediaContent: some View {
+    if let youTube = presentation.youTube {
+      YouTubeEventPlayer(embed: youTube)
+    }
+
     if let linkPreview = presentation.linkPreview {
       LinkPreviewCard(descriptor: linkPreview)
     }
@@ -2429,13 +2467,15 @@ struct EventView: View {
 
       if imageUrls.count > 1 {
         if imageUrls.allSatisfy(shouldLoadAttachment) {
+          // One frame for every page, shaped by the first picture; each page
+          // covers it, as in the other big feeds. Full screen shows each whole.
           TabView {
             ForEach(Array(imageUrls.enumerated()), id: \.offset) { _, imageUrl in
-              imageView(for: imageUrl)
-                .padding(.vertical, 2)
+              imageView(for: imageUrl, fillsPage: true)
             }
           }
           .tabViewStyle(.page(indexDisplayMode: .automatic))
+          .indexViewStyle(.page(backgroundDisplayMode: .always))
           .aspectRatio(mediaAspectRatio(for: imageUrls[0]), contentMode: .fit)
         } else {
           attachmentPlaceholder(for: imageUrls)
@@ -2851,10 +2891,10 @@ struct EventView: View {
 
   // MARK: - Image renderer honoring your existing handling
   @ViewBuilder
-  private func imageView(for imageUrl: URL) -> some View {
+  private func imageView(for imageUrl: URL, fillsPage: Bool = false) -> some View {
     let mediaItem = EventFullscreenMediaItem.image(url: imageUrl)
 
-    mediaContainer(aspectRatio: mediaAspectRatio(for: imageUrl)) {
+    mediaContainer(aspectRatio: fillsPage ? nil : mediaAspectRatio(for: imageUrl)) {
       switch imageUrl.pathExtension.lowercased() {
       case "gif", "webp", "svg":
         AnimatedImage(
@@ -2867,22 +2907,18 @@ struct EventView: View {
             recordMediaAspectRatio(image.size, for: imageUrl)
           }
           .resizable()
-          .aspectRatio(contentMode: .fit)
+          .coveringMediaFrame(
+            aspectRatio: naturalMediaAspectRatio(for: imageUrl) ?? mediaAspectRatio(for: imageUrl))
           .blur(radius: isBlurred ? 40 : 0)
 
       default:
-        KFImage(imageUrl)
-          .setProcessor(
-            DownsamplingImageProcessor(size: CGSize(width: 1_024, height: 768))
-          )
-          .onSuccess { result in
-            recordMediaAspectRatio(result.image.size, for: imageUrl)
-          }
-          .resizable()
-          .cancelOnDisappear(true)
-          .transition(.fade(duration: 0.16))
-          .aspectRatio(contentMode: .fit)
-          .blur(radius: isBlurred ? 40 : 0)
+        EventStillImage(
+          url: imageUrl, isBlurred: isBlurred,
+          naturalAspectRatio: naturalMediaAspectRatio(for: imageUrl)
+        ) { size in
+          recordMediaAspectRatio(size, for: imageUrl)
+        }
+        .id(imageUrl)
       }
     }
     .gesture(mediaTapGesture(for: mediaItem))
@@ -2891,8 +2927,10 @@ struct EventView: View {
     }
   }
 
+  /// With no ratio the container takes the size it is offered, which is how a
+  /// page of a carousel fills the frame the carousel decided on.
   private func mediaContainer<Content: View>(
-    aspectRatio: CGFloat,
+    aspectRatio: CGFloat?,
     @ViewBuilder content: @escaping () -> Content
   ) -> some View {
     GeometryReader { proxy in
@@ -2904,7 +2942,7 @@ struct EventView: View {
           .clipped()
       }
     }
-    .aspectRatio(aspectRatio, contentMode: .fit)
+    .fittingAspectRatio(aspectRatio)
     .frame(maxWidth: .infinity, alignment: .leading)
     .background(Color.secondary.opacity(0.08))
     .clipShape(RoundedRectangle(cornerRadius: Self.mediaCornerRadius, style: .continuous))
@@ -2982,23 +3020,41 @@ struct EventView: View {
     )
   }
 
+  /// What the picture's own shape is, if this row or an earlier one learned it.
+  /// Reading it for layout also notes it as drawn (see `renderedMediaShapes`).
+  private func naturalMediaAspectRatio(for url: URL) -> CGFloat? {
+    let ratio =
+      loadedMediaAspectRatios[url]
+      ?? EventMediaAspectRatioCache.shared.naturalAspectRatio(for: url)
+    renderedMediaShapes.naturalAspectRatios[url] = ratio
+    return ratio
+  }
+
   private func mediaAspectRatio(for url: URL) -> CGFloat {
-    loadedMediaAspectRatios[url]
-      ?? EventMediaAspectRatioCache.shared.aspectRatio(for: url)
+    naturalMediaAspectRatio(for: url).map(EventMediaLayout.sanitizedAspectRatio)
       ?? presentation.aspectRatio(for: url)
       ?? Self.mediaAspectRatio
   }
 
   private func recordMediaAspectRatio(_ size: CGSize, for url: URL) {
-    guard let aspectRatio = EventMediaAspectRatioCache.shared.record(size: size, for: url) else {
+    guard EventMediaAspectRatioCache.shared.record(size: size, for: url) != nil,
+      let natural = EventMediaAspectRatioCache.shared.naturalAspectRatio(for: url)
+    else {
       return
     }
-    guard loadedMediaAspectRatios[url] != aspectRatio else { return }
+    // A picture that decoded before can report from a cache hit while SwiftUI is
+    // still building the row, where state cannot change. The row drew this shape
+    // already then, and rows built later read it from the shared cache.
+    guard renderedMediaShapes.naturalAspectRatios[url] != natural,
+      loadedMediaAspectRatios[url] != natural
+    else {
+      return
+    }
 
     var transaction = Transaction()
     transaction.disablesAnimations = true
     withTransaction(transaction) {
-      loadedMediaAspectRatios[url] = aspectRatio
+      loadedMediaAspectRatios[url] = natural
     }
   }
 
@@ -3879,6 +3935,50 @@ private struct EventReferencePreviewModel: Equatable {
   let profile: FeedProfileSnapshot?
 }
 
+/// A quoted poll or voice message: resolved by id only, never a thread.
+private struct LookupOnlyPreviewModel: Equatable {
+  let event: LookupOnlyEvent
+  let profile: FeedProfileSnapshot?
+}
+
+/// The author line of a quoted event: avatar, name, verification and time.
+private struct QuotedAuthorHeader: View {
+  let publicKey: String
+  let profile: FeedProfileSnapshot?
+  let date: Date
+
+  var body: some View {
+    HStack(spacing: 8) {
+      AvatarView(publicKey: publicKey, url: profile?.avatarURL, size: 30)
+
+      HStack(spacing: 4) {
+        Text(displayName)
+          .font(.subheadline.weight(.semibold))
+          .lineLimit(1)
+
+        if profile?.isNIP05Verified == true {
+          Image(systemName: "checkmark.seal.fill")
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(.tint)
+        }
+      }
+
+      Spacer(minLength: 6)
+
+      EventPublicationTimeView(date: date, updatesPeriodically: false)
+    }
+  }
+
+  var displayName: String {
+    if let name = profile?.name, name.isValidName() {
+      return name
+    }
+
+    return bech32_pubkey(publicKey)?.accordionString(index: 8)
+      ?? publicKey.accordionString(index: 8)
+  }
+}
+
 private struct EventInlineMedia: View {
   let presentation: EventPresentationModel
 
@@ -3887,7 +3987,12 @@ private struct EventInlineMedia: View {
 
   @State private var isBlurred = true
   @State private var loadedAttachmentURLs = Set<String>()
+  /// Natural shapes (width over height, not clamped) that pictures reported.
   @State private var loadedMediaAspectRatios: [URL: CGFloat] = [:]
+  /// The natural shape of each picture as the last layout of this row used it.
+  /// A plain reference on purpose: recording into it never invalidates the view,
+  /// so a picture can report its size while SwiftUI is still updating the row.
+  @State private var renderedMediaShapes = EventRenderedMediaShapes()
 
   var body: some View {
     media
@@ -3909,6 +4014,10 @@ private struct EventInlineMedia: View {
       SoundCloudEventPlayer(embed: soundCloud, framedLikeMention: false)
     }
 
+    if let youTube = presentation.youTube {
+      YouTubeEventPlayer(embed: youTube)
+    }
+
     if let videoUrl = presentation.videoUrl {
       if shouldLoadAttachment(videoUrl) {
         let mediaItem = EventFullscreenMediaItem.video(url: videoUrl)
@@ -3924,13 +4033,15 @@ private struct EventInlineMedia: View {
       }
     } else if presentation.imageUrls.count > 1 {
       if presentation.imageUrls.allSatisfy(shouldLoadAttachment) {
+        // One frame for every page, shaped by the first picture; each page
+        // covers it, as in the other big feeds. Full screen shows each whole.
         TabView {
           ForEach(Array(presentation.imageUrls.enumerated()), id: \.offset) { _, imageUrl in
-            imageView(for: imageUrl)
-              .padding(.vertical, 2)
+            imageView(for: imageUrl, fillsPage: true)
           }
         }
         .tabViewStyle(.page(indexDisplayMode: .automatic))
+        .indexViewStyle(.page(backgroundDisplayMode: .always))
         .aspectRatio(mediaAspectRatio(for: presentation.imageUrls[0]), contentMode: .fit)
       } else {
         attachmentPlaceholder(for: presentation.imageUrls)
@@ -3945,10 +4056,10 @@ private struct EventInlineMedia: View {
   }
 
   @ViewBuilder
-  private func imageView(for imageUrl: URL) -> some View {
+  private func imageView(for imageUrl: URL, fillsPage: Bool = false) -> some View {
     let mediaItem = EventFullscreenMediaItem.image(url: imageUrl)
 
-    mediaContainer(aspectRatio: mediaAspectRatio(for: imageUrl)) {
+    mediaContainer(aspectRatio: fillsPage ? nil : mediaAspectRatio(for: imageUrl)) {
       switch imageUrl.pathExtension.lowercased() {
       case "gif", "webp", "svg":
         AnimatedImage(
@@ -3961,21 +4072,17 @@ private struct EventInlineMedia: View {
           recordMediaAspectRatio(image.size, for: imageUrl)
         }
         .resizable()
-        .aspectRatio(contentMode: .fit)
+        .coveringMediaFrame(
+          aspectRatio: naturalMediaAspectRatio(for: imageUrl) ?? mediaAspectRatio(for: imageUrl))
         .blur(radius: isBlurred ? 40 : 0)
       default:
-        KFImage(imageUrl)
-          .setProcessor(
-            DownsamplingImageProcessor(size: CGSize(width: 1_024, height: 768))
-          )
-          .onSuccess { result in
-            recordMediaAspectRatio(result.image.size, for: imageUrl)
-          }
-          .resizable()
-          .cancelOnDisappear(true)
-          .transition(.fade(duration: 0.16))
-          .aspectRatio(contentMode: .fit)
-          .blur(radius: isBlurred ? 40 : 0)
+        EventStillImage(
+          url: imageUrl, isBlurred: isBlurred,
+          naturalAspectRatio: naturalMediaAspectRatio(for: imageUrl)
+        ) { size in
+          recordMediaAspectRatio(size, for: imageUrl)
+        }
+        .id(imageUrl)
       }
     }
     .gesture(mediaTapGesture(for: mediaItem))
@@ -3984,8 +4091,10 @@ private struct EventInlineMedia: View {
     }
   }
 
+  /// With no ratio the container takes the size it is offered, which is how a
+  /// page of a carousel fills the frame the carousel decided on.
   private func mediaContainer<Content: View>(
-    aspectRatio: CGFloat,
+    aspectRatio: CGFloat?,
     @ViewBuilder content: @escaping () -> Content
   ) -> some View {
     GeometryReader { proxy in
@@ -3997,7 +4106,7 @@ private struct EventInlineMedia: View {
           .clipped()
       }
     }
-    .aspectRatio(aspectRatio, contentMode: .fit)
+    .fittingAspectRatio(aspectRatio)
     .frame(maxWidth: .infinity, alignment: .leading)
     .background(Color.secondary.opacity(0.08))
     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -4059,28 +4168,46 @@ private struct EventInlineMedia: View {
     )
   }
 
+  /// What the picture's own shape is, if this row or an earlier one learned it.
+  /// Reading it for layout also notes it as drawn (see `renderedMediaShapes`).
+  private func naturalMediaAspectRatio(for url: URL) -> CGFloat? {
+    let ratio =
+      loadedMediaAspectRatios[url]
+      ?? EventMediaAspectRatioCache.shared.naturalAspectRatio(for: url)
+    renderedMediaShapes.naturalAspectRatios[url] = ratio
+    return ratio
+  }
+
   private func mediaAspectRatio(for url: URL) -> CGFloat {
-    loadedMediaAspectRatios[url]
-      ?? EventMediaAspectRatioCache.shared.aspectRatio(for: url)
+    naturalMediaAspectRatio(for: url).map(EventMediaLayout.sanitizedAspectRatio)
       ?? presentation.aspectRatio(for: url)
       ?? EventMediaLayout.fallbackAspectRatio
   }
 
   private func recordMediaAspectRatio(_ size: CGSize, for url: URL) {
-    guard let aspectRatio = EventMediaAspectRatioCache.shared.record(size: size, for: url) else {
+    guard EventMediaAspectRatioCache.shared.record(size: size, for: url) != nil,
+      let natural = EventMediaAspectRatioCache.shared.naturalAspectRatio(for: url)
+    else {
       return
     }
-    guard loadedMediaAspectRatios[url] != aspectRatio else { return }
+    // A picture that decoded before can report from a cache hit while SwiftUI is
+    // still building the row, where state cannot change. The row drew this shape
+    // already then, and rows built later read it from the shared cache.
+    guard renderedMediaShapes.naturalAspectRatios[url] != natural,
+      loadedMediaAspectRatios[url] != natural
+    else {
+      return
+    }
 
     var transaction = Transaction()
     transaction.disablesAnimations = true
     withTransaction(transaction) {
-      loadedMediaAspectRatios[url] = aspectRatio
+      loadedMediaAspectRatios[url] = natural
     }
   }
 }
 
-private struct MentionedNoteSkeleton: View {
+struct MentionedNoteSkeleton: View {
   var accessibilityLabel = "Loading mentioned note"
 
   var body: some View {
@@ -4116,10 +4243,29 @@ private struct MentionedNoteSkeleton: View {
   }
 }
 
+private struct EventEmbeddedReferences: View {
+  let presentation: EventPresentationModel
+  let sourceEventID: String
+
+  var body: some View {
+    ForEach(presentation.referenceEmbeds, id: \.self) { embed in
+      switch embed {
+      case .event(let reference):
+        EventReferencePreview(reference: reference, sourceEventID: sourceEventID)
+      case .article(let reference):
+        ArticleReferencePreview(reference: reference)
+      case .youTube, .image, .video, .link:
+        EmptyView()
+      }
+    }
+  }
+}
+
 struct EventReferencePreview: View {
   private enum Phase: Equatable {
     case loading
     case resolved(EventReferencePreviewModel)
+    case resolvedLookupOnly(LookupOnlyPreviewModel)
     case notFound
   }
 
@@ -4152,15 +4298,16 @@ struct EventReferencePreview: View {
         } else {
           resolvedPreview(preview)
         }
+      case .resolvedLookupOnly(let preview):
+        if shouldHide(preview.event) {
+          statusLabel(unavailableTitle, systemImage: "eye.slash")
+        } else {
+          resolvedLookupOnlyPreview(preview)
+        }
       }
     }
     .frame(maxWidth: .infinity, minHeight: 88, alignment: .leading)
-    .padding(12)
-    .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-    .overlay {
-      RoundedRectangle(cornerRadius: 8)
-        .stroke(Color.secondary.opacity(0.16), lineWidth: 1)
-    }
+    .embedCard()
     .task(id: reference) {
       await resolveReference()
     }
@@ -4203,32 +4350,11 @@ struct EventReferencePreview: View {
         navigation.push(.event(reference: reference))
       } label: {
         VStack(alignment: .leading, spacing: 8) {
-          HStack(spacing: 8) {
-            AvatarView(
-              publicKey: preview.item.pubkey,
-              url: preview.profile?.avatarURL,
-              size: 30
-            )
-
-            HStack(spacing: 4) {
-              Text(displayName(for: preview))
-                .font(.subheadline.weight(.semibold))
-                .lineLimit(1)
-
-              if preview.profile?.isNIP05Verified == true {
-                Image(systemName: "checkmark.seal.fill")
-                  .font(.caption2.weight(.semibold))
-                  .foregroundStyle(.tint)
-              }
-            }
-
-            Spacer(minLength: 6)
-
-            EventPublicationTimeView(
-              date: preview.item.eventCreatedAt,
-              updatesPeriodically: false
-            )
-          }
+          QuotedAuthorHeader(
+            publicKey: preview.item.pubkey,
+            profile: preview.profile,
+            date: preview.item.eventCreatedAt
+          )
 
           if !excerpt.isEmpty {
             Text(excerpt)
@@ -4249,6 +4375,39 @@ struct EventReferencePreview: View {
     }
   }
 
+  /// A quoted poll or voice message: the author (who opens their profile, as
+  /// there is no thread to open) above the poll or the player.
+  private func resolvedLookupOnlyPreview(_ preview: LookupOnlyPreviewModel) -> some View {
+    VStack(alignment: .leading, spacing: 10) {
+      Button {
+        navigation.push(.profile(publicKey: preview.event.publicKey))
+      } label: {
+        QuotedAuthorHeader(
+          publicKey: preview.event.publicKey,
+          profile: preview.profile,
+          date: preview.event.createdAt
+        )
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel("Open profile of \(displayName(for: preview))")
+
+      switch preview.event.content {
+      case .poll(let poll):
+        if !poll.question.isEmpty {
+          Text(poll.question)
+            .font(.subheadline)
+            .foregroundStyle(.primary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .multilineTextAlignment(.leading)
+        }
+        NostrPollView(poll: poll)
+      case .voiceMessage(let message):
+        VoiceMessageEmbed(message: message)
+      }
+    }
+  }
+
   @MainActor
   private func resolveReference() async {
     phase = .loading
@@ -4257,10 +4416,20 @@ struct EventReferencePreview: View {
       return
     }
 
+    // A reference that names a lookup-only kind goes straight to its own
+    // lookup. One that names no kind is a note until no note answers.
+    if let kind = reference.kind, LookupOnlyEventKind.contains(kind) {
+      await resolveLookupOnlyEvent()
+      return
+    }
+
     guard let item = await nostrData.fetchTextNoteEvent(reference: reference),
       !Task.isCancelled
     else {
-      if !Task.isCancelled {
+      guard !Task.isCancelled else { return }
+      if reference.kind == nil {
+        await resolveLookupOnlyEvent()
+      } else {
         phase = .notFound
       }
       return
@@ -4273,6 +4442,25 @@ struct EventReferencePreview: View {
       )
     )
     requestQuotedAuthorProfileIfNeeded(for: item.pubkey)
+  }
+
+  @MainActor
+  private func resolveLookupOnlyEvent() async {
+    let event = await EmbeddedEventLookup.lookupOnlyEvent(
+      for: reference,
+      activeRelayURLs: nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:)),
+      modelContainer: nostrData.modelContainer
+    )
+    guard !Task.isCancelled else { return }
+    guard let event else {
+      phase = .notFound
+      return
+    }
+
+    phase = .resolvedLookupOnly(
+      LookupOnlyPreviewModel(event: event, profile: profileSnapshot(for: event.publicKey))
+    )
+    requestQuotedAuthorProfileIfNeeded(for: event.publicKey)
   }
 
   @MainActor
@@ -4306,17 +4494,23 @@ struct EventReferencePreview: View {
 
   @MainActor
   private func applyStoredQuotedAuthorProfile(for publicKey: String) {
-    guard case .resolved(let preview) = phase,
-      preview.item.pubkey.lowercased() == publicKey.lowercased()
-    else {
+    let key = publicKey.lowercased()
+    let snapshot = profileSnapshot(for: publicKey)
+
+    switch phase {
+    case .resolved(let preview) where preview.item.pubkey.lowercased() == key:
+      guard snapshot != preview.profile else { return }
+      phase = .resolved(
+        EventReferencePreviewModel(item: preview.item, profile: snapshot)
+      )
+    case .resolvedLookupOnly(let preview) where preview.event.publicKey == key:
+      guard snapshot != preview.profile else { return }
+      phase = .resolvedLookupOnly(
+        LookupOnlyPreviewModel(event: preview.event, profile: snapshot)
+      )
+    default:
       return
     }
-
-    let snapshot = profileSnapshot(for: publicKey)
-    guard snapshot != preview.profile else { return }
-    phase = .resolved(
-      EventReferencePreviewModel(item: preview.item, profile: snapshot)
-    )
   }
 
   private func profileSnapshot(for publicKey: String) -> FeedProfileSnapshot? {
@@ -4334,19 +4528,39 @@ struct EventReferencePreview: View {
     return (FeedProfileSnapshot(profile: profile), profile.hasFeedDisplayMetadata)
   }
 
-  private func displayName(for preview: EventReferencePreviewModel) -> String {
-    if let name = preview.profile?.name, name.isValidName() {
-      return name
-    }
+  private func displayName(for preview: LookupOnlyPreviewModel) -> String {
+    QuotedAuthorHeader(
+      publicKey: preview.event.publicKey,
+      profile: preview.profile,
+      date: preview.event.createdAt
+    ).displayName
+  }
 
-    return bech32_pubkey(preview.item.pubkey)?.accordionString(index: 8)
-      ?? preview.item.pubkey.accordionString(index: 8)
+  private func displayName(for preview: EventReferencePreviewModel) -> String {
+    QuotedAuthorHeader(
+      publicKey: preview.item.pubkey,
+      profile: preview.profile,
+      date: preview.item.eventCreatedAt
+    ).displayName
   }
 
   private func excerpt(from presentation: EventPresentationModel) -> String {
     let visible = presentation.contentWithoutImageLinks ?? presentation.contentFormatted
     guard let visible else { return "" }
     return String(visible.characters).trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  /// A quoted poll or voice message follows the rules of a quoted note:
+  /// content warnings, blocked authors and hidden events.
+  private func shouldHide(_ event: LookupOnlyEvent) -> Bool {
+    let warning = event.contentWarning
+    return ContentSafetyPolicy.presentationDecision(
+      isSensitive: warning.isSensitive,
+      reason: warning.reason,
+      tags: event.tags,
+      hideGeneralWarnings: coordinator.hideGeneralContentWarnings
+    ) == .sensitiveUnavailable
+      || contentSafety.shouldHide(eventID: event.id, authorPublicKey: event.publicKey)
   }
 
   private func shouldHide(_ item: FeedItem) -> Bool {
@@ -4369,13 +4583,59 @@ struct EventReferencePreview: View {
 struct EventPresentationModel {
   let contentFormatted: AttributedString?
   let contentWithoutImageLinks: AttributedString?
-  let eventReference: NostrEventReference?
-  let imageUrls: [URL]
-  let videoUrl: URL?
-  let linkPreview: LinkPreviewDescriptor?
+  let embeds: [EventContentEmbed]
   let mediaDimensions: [URL: EventMediaDimensions]
   let inlineImage: UIImage?
   let soundCloud: SoundCloudEmbed?
+
+  var eventReferences: [NostrEventReference] {
+    embeds.compactMap {
+      guard case .event(let reference) = $0 else { return nil }
+      return reference
+    }
+  }
+
+  /// Compatibility for callers that intentionally render only one reference.
+  var eventReference: NostrEventReference? { eventReferences.first }
+
+  /// The embeds that render as a card of their own (a quoted event or an
+  /// article), in the order the parser found them.
+  var referenceEmbeds: [EventContentEmbed] {
+    embeds.filter {
+      switch $0 {
+      case .event, .article: return true
+      case .youTube, .image, .video, .link: return false
+      }
+    }
+  }
+
+  var youTube: YouTubeEmbed? {
+    embeds.lazy.compactMap {
+      guard case .youTube(let embed) = $0 else { return nil }
+      return embed
+    }.first
+  }
+
+  var imageUrls: [URL] {
+    embeds.compactMap {
+      guard case .image(let url) = $0 else { return nil }
+      return url
+    }
+  }
+
+  var videoUrl: URL? {
+    embeds.lazy.compactMap {
+      guard case .video(let url) = $0 else { return nil }
+      return url
+    }.first
+  }
+
+  var linkPreview: LinkPreviewDescriptor? {
+    embeds.lazy.compactMap {
+      guard case .link(let descriptor) = $0 else { return nil }
+      return descriptor
+    }.first
+  }
 
   func aspectRatio(for url: URL) -> CGFloat? {
     mediaDimensions[url]?.aspectRatio
@@ -4402,26 +4662,145 @@ enum EventMediaLayout {
   }
 }
 
+extension View {
+  /// Fills the frame it is given and crops what overflows, so a picture more
+  /// extreme than `EventMediaLayout` allows still covers its frame instead of
+  /// sitting in the middle with bars that read as an empty skeleton. Inside the
+  /// limits the frame has the picture's own shape and nothing is cropped. The
+  /// crop comes before any blur, so a blurred edge still fades into whatever is
+  /// behind the picture, the shimmer included. `clipped()` does not clip
+  /// touches, so the overflow is kept from answering them.
+  ///
+  /// With no `naturalAspectRatio` the picture's shape comes from the view
+  /// itself. That is wrong for a view that reports a placeholder size until its
+  /// image arrives (an `AnimatedImage` does), which stretched the bitmap to a
+  /// square; pass the shape whenever it is known.
+  func coveringMediaFrame(aspectRatio naturalAspectRatio: CGFloat? = nil) -> some View {
+    Color.clear
+      .overlay { aspectRatio(naturalAspectRatio, contentMode: .fill) }
+      .clipped()
+      .contentShape(Rectangle())
+  }
+}
+
+extension View {
+  /// `aspectRatio(_:contentMode:)` that leaves the view alone without a ratio.
+  /// The system version with `nil` sizes by the view's ideal size, which for a
+  /// `GeometryReader` is a fixed square.
+  @ViewBuilder
+  fileprivate func fittingAspectRatio(_ aspectRatio: CGFloat?) -> some View {
+    if let aspectRatio {
+      self.aspectRatio(aspectRatio, contentMode: .fit)
+    } else {
+      self
+    }
+  }
+}
+
+/// Downsampling shared by every still image in a post, so a picture seen in the
+/// feed, a profile and a thread resolves to the same memory-cache entry.
+enum EventStillImageLoader {
+  static let processor = DownsamplingImageProcessor(size: CGSize(width: 1_024, height: 768))
+
+  /// The decoded image when Kingfisher already holds it in memory.
+  static func memoryCachedImage(for url: URL) -> UIImage? {
+    ImageCache.default.retrieveImageInMemoryCache(
+      forKey: url.cacheKey,
+      options: [.processor(processor)]
+    )
+  }
+}
+
+/// A still image in a post. `KFImage` always draws one empty frame before it
+/// starts loading, even for a picture that is already decoded in memory, which
+/// showed the skeleton flashing whenever a row was rebuilt (leaving a profile
+/// and entering it again). A picture found in memory is drawn on the first
+/// frame instead; anything else goes through `KFImage` as before.
+private struct EventStillImage: View {
+  let url: URL
+  let isBlurred: Bool
+  /// The picture's own shape when it is already known, so it is drawn at that
+  /// shape from the first frame instead of one inferred from its loading view.
+  let naturalAspectRatio: CGFloat?
+  let onImageSize: (CGSize) -> Void
+
+  // Chosen once per view identity so a later cache fill cannot swap the branch
+  // under a `KFImage` that is already on screen.
+  @State private var memoryImage: UIImage?
+
+  init(
+    url: URL, isBlurred: Bool, naturalAspectRatio: CGFloat?,
+    onImageSize: @escaping (CGSize) -> Void
+  ) {
+    self.url = url
+    self.isBlurred = isBlurred
+    self.naturalAspectRatio = naturalAspectRatio
+    self.onImageSize = onImageSize
+    _memoryImage = State(initialValue: EventStillImageLoader.memoryCachedImage(for: url))
+  }
+
+  var body: some View {
+    if let memoryImage {
+      Image(uiImage: memoryImage)
+        .resizable()
+        .coveringMediaFrame(
+          aspectRatio: memoryImage.size.height > 0
+            ? memoryImage.size.width / memoryImage.size.height : nil)
+        .blur(radius: isBlurred ? 40 : 0)
+        .onAppear { onImageSize(memoryImage.size) }
+    } else {
+      KFImage(url)
+        .setProcessor(EventStillImageLoader.processor)
+        .onSuccess { result in
+          onImageSize(result.image.size)
+        }
+        .resizable()
+        .cancelOnDisappear(true)
+        .transition(.fade(duration: 0.16))
+        .coveringMediaFrame(aspectRatio: naturalAspectRatio)
+        .blur(radius: isBlurred ? 40 : 0)
+    }
+  }
+}
+
 final class EventMediaAspectRatioCache: @unchecked Sendable {
   static let shared = EventMediaAspectRatioCache()
 
   private let values = NSCache<NSURL, NSNumber>()
+  private let naturalValues = NSCache<NSURL, NSNumber>()
 
   private init() {
     values.countLimit = 512
+    naturalValues.countLimit = 512
   }
 
+  /// The shape of the frame for the picture, kept inside what the feed allows.
   func aspectRatio(for url: URL) -> CGFloat? {
     values.object(forKey: url as NSURL).map { CGFloat(truncating: $0) }
+  }
+
+  /// The picture's own width over height, as it reported it.
+  func naturalAspectRatio(for url: URL) -> CGFloat? {
+    naturalValues.object(forKey: url as NSURL).map { CGFloat(truncating: $0) }
   }
 
   @discardableResult
   func record(size: CGSize, for url: URL) -> CGFloat? {
     guard size.width > 0, size.height > 0 else { return nil }
-    let aspectRatio = EventMediaLayout.sanitizedAspectRatio(size.width / size.height)
+    let natural = size.width / size.height
+    guard natural.isFinite else { return nil }
+    let aspectRatio = EventMediaLayout.sanitizedAspectRatio(natural)
     values.setObject(NSNumber(value: Double(aspectRatio)), forKey: url as NSURL)
+    naturalValues.setObject(NSNumber(value: Double(natural)), forKey: url as NSURL)
     return aspectRatio
   }
+}
+
+/// The natural shape of each picture as a row last laid it out. A reference type
+/// kept in `@State` so that writing to it, from a body or from an image view that
+/// reports its size during an update, does not change the view's state.
+final class EventRenderedMediaShapes {
+  var naturalAspectRatios: [URL: CGFloat] = [:]
 }
 
 enum NIP92MediaMetadata {
@@ -4548,10 +4927,7 @@ final class EventRenderCache {
       return EventPresentationModel(
         contentFormatted: nil,
         contentWithoutImageLinks: nil,
-        eventReference: nil,
-        imageUrls: [],
-        videoUrl: nil,
-        linkPreview: nil,
+        embeds: [],
         mediaDimensions: mediaDimensions,
         inlineImage: inlineImage,
         soundCloud: soundCloudMatch?.embed
@@ -4559,10 +4935,9 @@ final class EventRenderCache {
     }
 
     let displayContent = NostrInlineText.displayContent(textContent)
-    let eventReference = NostrEventLinks.firstReference(in: displayContent)
-    let contentWithoutEventReference = NostrEventLinks.removingFirstReference(from: displayContent)
+    let parsedReferences = EventContentParser.references(in: displayContent)
     let parsedAttributed = try? AttributedString(
-      markdown: contentWithoutEventReference,
+      markdown: parsedReferences.displayContent,
       options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
     )
 
@@ -4570,10 +4945,7 @@ final class EventRenderCache {
       return EventPresentationModel(
         contentFormatted: nil,
         contentWithoutImageLinks: nil,
-        eventReference: eventReference,
-        imageUrls: [],
-        videoUrl: nil,
-        linkPreview: nil,
+        embeds: parsedReferences.embeds,
         mediaDimensions: mediaDimensions,
         inlineImage: inlineImage,
         soundCloud: soundCloudMatch?.embed
@@ -4582,9 +4954,7 @@ final class EventRenderCache {
 
     let attributed = applyingInlineActionsAndEmphasis(to: parsedAttributed)
     var contentWithoutImageLinks = AttributedString()
-    var imageUrls: [URL] = []
-    var videoUrl: URL?
-    var linkPreview: LinkPreviewDescriptor?
+    var embeds = parsedReferences.embeds
 
     for run in attributed.runs {
       let slice = attributed[run.range]
@@ -4597,17 +4967,37 @@ final class EventRenderCache {
       let absoluteURL = link.absoluteURL
       let mimeType = mediaMIMETypes[absoluteURL]
       if absoluteURL.isImageType(mimeType: mimeType) {
-        imageUrls.append(absoluteURL)
+        embeds.append(.image(absoluteURL))
         continue
       }
 
-      if videoUrl == nil, absoluteURL.isVideoType(mimeType: mimeType) {
-        videoUrl = absoluteURL
+      if !embeds.contains(where: { embed in
+        if case .video = embed { return true }
+        return false
+      }),
+        absoluteURL.isVideoType(mimeType: mimeType)
+      {
+        embeds.append(.video(absoluteURL))
         continue
       }
 
-      if linkPreview == nil, let detectedLink = LinkPreviewDescriptor.detect(url: absoluteURL) {
-        linkPreview = detectedLink
+      if !embeds.contains(where: { embed in
+        if case .youTube = embed { return true }
+        return false
+      }),
+        let youTube = YouTubeEmbed(url: absoluteURL)
+      {
+        embeds.append(.youTube(youTube))
+        continue
+      }
+
+      if !embeds.contains(where: { embed in
+        if case .link = embed { return true }
+        return false
+      }),
+        let detectedLink = LinkPreviewDescriptor.detect(url: absoluteURL)
+      {
+        embeds.append(.link(detectedLink))
         continue
       }
 
@@ -4621,10 +5011,7 @@ final class EventRenderCache {
     return EventPresentationModel(
       contentFormatted: attributed,
       contentWithoutImageLinks: contentWithoutImageLinks,
-      eventReference: eventReference,
-      imageUrls: imageUrls,
-      videoUrl: videoUrl,
-      linkPreview: linkPreview,
+      embeds: embeds,
       mediaDimensions: mediaDimensions,
       inlineImage: inlineImage,
       soundCloud: soundCloudMatch?.embed
@@ -4691,7 +5078,7 @@ private struct EventDecodedImageAttachment: View {
 
     Image(uiImage: image)
       .resizable()
-      .aspectRatio(contentMode: .fit)
+      .coveringMediaFrame()
       .blur(radius: isBlurred ? 40 : 0)
       .aspectRatio(aspectRatio, contentMode: .fit)
       .frame(maxWidth: .infinity, alignment: .leading)
@@ -5050,15 +5437,26 @@ private struct EventFullscreenVideoPlayer: UIViewRepresentable {
   }
 
   static func dismantleUIView(_ uiView: PlayerView, coordinator: Coordinator) {
+    EventVideoSessionStore.shared.setPosition(
+      EventVideoSessionStore.resumablePosition(of: coordinator.player),
+      for: coordinator.url
+    )
     coordinator.player.pause()
     uiView.playerLayer.player = nil
   }
 
+  @MainActor
   final class Coordinator {
     let player: AVPlayer
+    let url: URL
 
     init(url: URL) {
-      self.player = AVPlayer(url: url)
+      self.url = url
+      let player = RemoteVideoCache.shared.makePlayer(for: url)
+      if let position = EventVideoSessionStore.shared.position(for: url) {
+        player.seek(to: CMTime(seconds: position, preferredTimescale: 600))
+      }
+      self.player = player
     }
   }
 
@@ -5258,7 +5656,15 @@ private final class EventInlineVideoController: ObservableObject {
   private var loadedURL: URL?
   private var endObserver: NSObjectProtocol?
   private var ownsAudioSession = false
+  private let sessions = EventVideoSessionStore.shared
   var onEnded: (() -> Void)?
+
+  /// Shows the player this video was parked with when it last left the screen,
+  /// paused on the frame the viewer left it.
+  func restore(url: URL) {
+    guard player == nil, let parked = sessions.takeParkedPlayer(for: url) else { return }
+    adopt(parked, url: url)
+  }
 
   @discardableResult
   func play(url: URL) -> Bool {
@@ -5269,6 +5675,13 @@ private final class EventInlineVideoController: ObservableObject {
       player.currentTime().seconds >= duration - 0.25
     {
       player.seek(to: .zero)
+    }
+
+    // A pause mutes the player, so the viewer's sound choice is applied again
+    // whenever a video starts.
+    if isMuted, sessions.prefersSound, activateAudio() {
+      player.isMuted = false
+      isMuted = false
     }
 
     if !isMuted, !activateAudio() { return false }
@@ -5294,6 +5707,21 @@ private final class EventInlineVideoController: ObservableObject {
       isMuted = true
       releaseAudio()
     }
+
+    sessions.prefersSound = !isMuted
+  }
+
+  /// Saves where the viewer is, so another surface (full screen) continues
+  /// from the same point.
+  func recordPosition() {
+    guard let player, let loadedURL else { return }
+    sessions.setPosition(EventVideoSessionStore.resumablePosition(of: player), for: loadedURL)
+  }
+
+  /// Continues from the position another surface left behind.
+  func continueFromStoredPosition() {
+    guard let player, let loadedURL, let position = sessions.position(for: loadedURL) else { return }
+    player.seek(to: CMTime(seconds: position, preferredTimescale: 600))
   }
 
   private func activateAudio() -> Bool {
@@ -5314,13 +5742,21 @@ private final class EventInlineVideoController: ObservableObject {
     ChatMediaAudioSession.deactivate()
   }
 
-  func stop() {
+  /// The row left the screen. The player is parked rather than thrown away, so
+  /// the same video comes back on the same frame, at the same position.
+  func suspend() {
+    guard let player, let url = loadedURL else { return }
     pause()
+    let position = EventVideoSessionStore.resumablePosition(of: player)
+    detach()
+    sessions.park(player, position: position, for: url)
+  }
+
+  private func detach() {
     if let endObserver {
       NotificationCenter.default.removeObserver(endObserver)
     }
     endObserver = nil
-    player?.replaceCurrentItem(with: nil)
     player = nil
     loadedURL = nil
     isMuted = true
@@ -5328,12 +5764,25 @@ private final class EventInlineVideoController: ObservableObject {
 
   private func ensurePlayer(url: URL) -> AVPlayer {
     if let player, loadedURL == url { return player }
-    stop()
-    let player = AVPlayer(url: url)
+    suspend()
+    if let parked = sessions.takeParkedPlayer(for: url) {
+      return adopt(parked, url: url)
+    }
+
+    let player = RemoteVideoCache.shared.makePlayer(for: url)
+    if let position = sessions.position(for: url) {
+      player.seek(to: CMTime(seconds: position, preferredTimescale: 600))
+    }
+    return adopt(player, url: url)
+  }
+
+  @discardableResult
+  private func adopt(_ player: AVPlayer, url: URL) -> AVPlayer {
     player.isMuted = true
     player.actionAtItemEnd = .pause
     self.player = player
     loadedURL = url
+    isMuted = true
     endObserver = NotificationCenter.default.addObserver(
       forName: .AVPlayerItemDidPlayToEndTime,
       object: player.currentItem,
@@ -5385,6 +5834,7 @@ private struct EventVideoAttachment: View {
   @StateObject private var controller = EventInlineVideoController()
   @State private var playbackID = UUID().uuidString
   @State private var posterImage: UIImage?
+  @State private var returnsFromFullscreen = false
 
   init(
     url: URL,
@@ -5464,11 +5914,12 @@ private struct EventVideoAttachment: View {
     }
     .onAppear {
       controller.onEnded = { playback.finished(playbackID) }
+      controller.restore(url: url)
       syncPlayback()
     }
     .onDisappear {
       playback.remove(playbackID)
-      controller.stop()
+      controller.suspend()
     }
     .onChange(of: playback.playingID) { _, _ in
       syncPlayback()
@@ -5482,6 +5933,10 @@ private struct EventVideoAttachment: View {
     }
     .onChange(of: mediaPresenter.item?.id) { _, _ in
       if mediaPresenter.item == nil {
+        if returnsFromFullscreen {
+          returnsFromFullscreen = false
+          controller.continueFromStoredPosition()
+        }
         playback.fullscreenEnded()
       }
     }
@@ -5521,6 +5976,8 @@ private struct EventVideoAttachment: View {
   }
 
   private func openFullscreen() {
+    controller.recordPosition()
+    returnsFromFullscreen = true
     controller.pause()
     playback.suspendForFullscreen(playbackID)
     onOpenFullscreen()

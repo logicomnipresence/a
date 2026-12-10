@@ -480,6 +480,7 @@ struct HomeView: View {
 
   private func handleFeedDisappear() {
     viewIsVisible = false
+    isLoadingNewPosts = false
     syncFeedViewportActivity()
     mediaPrefetcher?.stop()
     mediaPrefetcher = nil
@@ -603,7 +604,9 @@ struct HomeView: View {
         ? "No recent posts match your active watchers."
         : "Add a watcher to build your My Verse feed."
     case .crew:
-      return "Follow people to build your Crew feed."
+      return crewPublicKeys.isEmpty
+        ? "Follow people to build your Crew feed."
+        : "No recent posts were returned for your Crew."
     }
   }
 
@@ -741,7 +744,7 @@ struct HomeView: View {
     }
   }
 
-  private func returnToLatest() async {
+  private func returnToLatest(showsNoNewCrewFeedback: Bool = false) async {
     guard viewIsVisible, navigation.isAtRoot else {
       logLifecycle(
         "refresh-to-latest ignored visible=\(viewIsVisible) atRoot=\(navigation.isAtRoot)"
@@ -749,7 +752,23 @@ struct HomeView: View {
       return
     }
 
-    guard await feedController.refreshToLatest() > 0 else { return }
+    let outcome = await feedController.refreshToLatest()
+    switch outcome {
+    case .updated:
+      break
+    case .upToDate:
+      guard showsNoNewCrewFeedback,
+        textNotesFilter == .crew,
+        viewIsVisible,
+        navigation.isAtRoot
+      else {
+        return
+      }
+      EfimerousManager.shared.showMessage("No new Crew posts to show.")
+      return
+    case .unavailable:
+      return
+    }
 
     prefetchWarmMedia()
     guard viewIsVisible, navigation.isAtRoot else {
@@ -834,8 +853,8 @@ struct HomeView: View {
     isLoadingNewPosts = true
     scrollToTopRequestID += 1
     pullRefresh.refresh(revealingHeader: true) {
-      await returnToLatest()
-      isLoadingNewPosts = false
+      defer { isLoadingNewPosts = false }
+      await returnToLatest(showsNoNewCrewFeedback: true)
     }
   }
 
@@ -854,7 +873,7 @@ struct HomeView: View {
     }
 
     pullRefresh.refresh {
-      await returnToLatest()
+      await returnToLatest(showsNoNewCrewFeedback: true)
     }
   }
 

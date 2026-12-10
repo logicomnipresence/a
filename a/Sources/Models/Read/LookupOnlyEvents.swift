@@ -1,0 +1,374 @@
+// a
+
+import Foundation
+import NostrKit
+
+/// Kinds the app resolves by id only, to render an embed inside another post.
+///
+/// They are not requested by feeds, profiles or threads, are never persisted
+/// and cannot be a thread's focus: a quote of one is a card, not a destination.
+/// The explicit role is "lookup-only" in `docs/architecture/event-content.md`.
+enum LookupOnlyEventKind {
+  /// NIP-88 poll.
+  static let poll = 1068
+  /// NIP-A0 voice message.
+  static let voiceMessage = 1222
+  /// NIP-A0 voice reply.
+  static let voiceReply = 1244
+
+  static let all: [Int] = [poll, voiceMessage, voiceReply]
+
+  static func contains(_ kind: Int) -> Bool {
+    all.contains(kind)
+  }
+
+  /// One relay filter object that selects the event with this id.
+  static func filterJSON(id: String) -> String? {
+    let filter: [String: Any] = ["ids": [id], "kinds": all, "limit": 1]
+    guard let data = try? JSONSerialization.data(withJSONObject: filter, options: [.sortedKeys])
+    else { return nil }
+    return String(data: data, encoding: .utf8)
+  }
+}
+
+/// A lookup-only event, parsed and ready to render. Parsing validates every
+/// tag the renderer needs; an event that fails it is "unsupported", never a
+/// differently-typed note.
+struct LookupOnlyEvent: Hashable, Sendable, Identifiable {
+  enum Content: Hashable, Sendable {
+    case poll(NostrPoll)
+    case voiceMessage(NostrVoiceMessage)
+  }
+
+  let id: String
+  let kind: Int
+  let publicKey: String
+  let createdAt: Date
+  let tags: [NostrTag]
+  let content: Content
+
+  /// Same content-warning rules as notes, so a quote cannot bypass them.
+  var contentWarning: (isSensitive: Bool, reason: String) {
+    ContentSafetyPolicy.contentWarning(from: tags)
+  }
+
+  init(
+    id: String,
+    kind: Int,
+    publicKey: String,
+    createdAt: Date,
+    tags: [NostrTag] = [],
+    content: Content
+  ) {
+    self.id = id
+    self.kind = kind
+    self.publicKey = publicKey
+    self.createdAt = createdAt
+    self.tags = tags
+    self.content = content
+  }
+
+  init?(event: Event) {
+    let kind = event.kind.integerValue
+    let tags = event.tags.map(NostrTag.init(eventTag:))
+    let id = event.id
+    let publicKey = event.publicKey.lowercased()
+
+    let content: Content
+    switch kind {
+    case LookupOnlyEventKind.poll:
+      guard let poll = NostrPoll(event: event) else { return nil }
+      content = .poll(poll)
+    case LookupOnlyEventKind.voiceMessage, LookupOnlyEventKind.voiceReply:
+      guard let message = NostrVoiceMessage(event: event) else { return nil }
+      content = .voiceMessage(message)
+    default:
+      return nil
+    }
+
+    self.init(
+      id: id,
+      kind: kind,
+      publicKey: publicKey,
+      createdAt: Date(timeIntervalSince1970: TimeInterval(event.createdAt.timestamp)),
+      tags: tags,
+      content: content
+    )
+  }
+}
+
+// MARK: - NIP-88 polls
+
+/// A NIP-88 poll (kind 1068): the content is the question, `option` tags are
+/// the choices, `polltype` is single or multiple choice, `endsAt` closes it
+/// and `relay` tags say where responses (kind 1018) belong.
+struct NostrPoll: Hashable, Sendable {
+  static let kind = LookupOnlyEventKind.poll
+  static let responseKind = 1018
+  static let maximumOptions = 20
+  static let maximumResponses = 500
+
+  struct Option: Hashable, Sendable, Identifiable {
+    let id: String
+    let label: String
+  }
+
+  let id: String
+  let publicKey: String
+  let question: String
+  let options: [Option]
+  let isMultipleChoice: Bool
+  let endsAt: Date?
+  let relayHints: [String]
+
+  init(
+    id: String,
+    publicKey: String,
+    question: String,
+    options: [Option],
+    isMultipleChoice: Bool = false,
+    endsAt: Date? = nil,
+    relayHints: [String] = []
+  ) {
+    self.id = id
+    self.publicKey = publicKey
+    self.question = question
+    self.options = options
+    self.isMultipleChoice = isMultipleChoice
+    self.endsAt = endsAt
+    self.relayHints = relayHints
+  }
+
+  /// `nil` unless this is a kind 1068 event with at least two usable options.
+  init?(event: Event) {
+    guard event.kind.integerValue == Self.kind else { return nil }
+
+    var seen = Set<String>()
+    let options = event.tags.compactMap { tag -> Option? in
+      guard tag.id == "option", tag.otherInformation.count >= 2 else { return nil }
+      let optionID = tag.otherInformation[0]
+      let label = tag.otherInformation[1].trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !optionID.isEmpty, !label.isEmpty, seen.insert(optionID).inserted else { return nil }
+      return Option(id: optionID, label: label)
+    }
+    guard options.count >= 2 else { return nil }
+
+    func value(_ name: String) -> String? {
+      event.tags.first { $0.id == name }?.otherInformation.first
+    }
+
+    self.init(
+      id: event.id,
+      publicKey: event.publicKey.lowercased(),
+      question: event.content.trimmingCharacters(in: .whitespacesAndNewlines),
+      options: Array(options.prefix(Self.maximumOptions)),
+      isMultipleChoice: value("polltype") == "multiplechoice",
+      endsAt: value("endsAt").flatMap(TimeInterval.init).map(Date.init(timeIntervalSince1970:)),
+      relayHints: event.tags.filter { $0.id == "relay" }.compactMap { $0.otherInformation.first }
+    )
+  }
+
+  func isEnded(at now: Date = Date()) -> Bool {
+    endsAt.map { $0 <= now } ?? false
+  }
+
+  /// One relay filter object that selects this poll's responses.
+  var responsesFilterJSON: String? {
+    let filter: [String: Any] = [
+      "kinds": [Self.responseKind],
+      "#e": [id],
+      "limit": Self.maximumResponses,
+    ]
+    guard let data = try? JSONSerialization.data(withJSONObject: filter, options: [.sortedKeys])
+    else { return nil }
+    return String(data: data, encoding: .utf8)
+  }
+}
+
+/// Votes counted the NIP-88 way: one response per person (their latest one
+/// that was sent before the poll ended), and only the first choice of a
+/// single-choice poll.
+struct NostrPollTally: Hashable, Sendable {
+  struct Response: Hashable, Sendable {
+    let publicKey: String
+    let createdAt: Date
+    let optionIDs: [String]
+
+    init(publicKey: String, createdAt: Date, optionIDs: [String]) {
+      self.publicKey = publicKey.lowercased()
+      self.createdAt = createdAt
+      self.optionIDs = optionIDs
+    }
+
+    /// `nil` unless `event` is a kind 1018 response that references `pollID`.
+    init?(event: Event, pollID: String) {
+      guard event.kind.integerValue == NostrPoll.responseKind,
+        event.tags.contains(where: { $0.id == "e" && $0.otherInformation.first == pollID })
+      else {
+        return nil
+      }
+      self.init(
+        publicKey: event.publicKey,
+        createdAt: Date(timeIntervalSince1970: TimeInterval(event.createdAt.timestamp)),
+        optionIDs: event.tags.filter { $0.id == "response" }.compactMap { $0.otherInformation.first }
+      )
+    }
+  }
+
+  let votesByOption: [String: Int]
+  let voterCount: Int
+  /// The choices of the viewing key, empty when it has not answered.
+  let viewerChoices: Set<String>
+
+  init(votesByOption: [String: Int], voterCount: Int, viewerChoices: Set<String>) {
+    self.votesByOption = votesByOption
+    self.voterCount = voterCount
+    self.viewerChoices = viewerChoices
+  }
+
+  init(poll: NostrPoll, responses: [Response], viewerPublicKey: String?) {
+    let validOptions = Set(poll.options.map(\.id))
+    var latest: [String: Response] = [:]
+    for response in responses {
+      if let endsAt = poll.endsAt, response.createdAt > endsAt { continue }
+      if let current = latest[response.publicKey], current.createdAt >= response.createdAt {
+        continue
+      }
+      latest[response.publicKey] = response
+    }
+
+    let viewer = viewerPublicKey?.lowercased()
+    var votes: [String: Int] = [:]
+    var viewerChoices = Set<String>()
+    var voters = 0
+    for (publicKey, response) in latest {
+      let valid = response.optionIDs.filter(validOptions.contains)
+      let choices = poll.isMultipleChoice ? Array(Set(valid)) : Array(valid.prefix(1))
+      guard !choices.isEmpty else { continue }
+      voters += 1
+      for choice in choices { votes[choice, default: 0] += 1 }
+      if publicKey == viewer { viewerChoices = Set(choices) }
+    }
+
+    self.init(votesByOption: votes, voterCount: voters, viewerChoices: viewerChoices)
+  }
+
+  init(poll: NostrPoll, events: [Event], viewerPublicKey: String?) {
+    self.init(
+      poll: poll,
+      responses: events.compactMap { Response(event: $0, pollID: poll.id) },
+      viewerPublicKey: viewerPublicKey
+    )
+  }
+
+  /// `tally` with the viewer's own vote added before relays echo it back.
+  init(merging tally: NostrPollTally?, viewerResponse: Response, poll: NostrPoll) {
+    let validOptions = Set(poll.options.map(\.id))
+    let valid = viewerResponse.optionIDs.filter(validOptions.contains)
+    let choices = poll.isMultipleChoice ? Array(Set(valid)) : Array(valid.prefix(1))
+
+    var votes = tally?.votesByOption ?? [:]
+    for choice in choices { votes[choice, default: 0] += 1 }
+    self.init(
+      votesByOption: votes,
+      voterCount: (tally?.voterCount ?? 0) + (choices.isEmpty ? 0 : 1),
+      viewerChoices: Set(choices)
+    )
+  }
+
+  /// The share of voters who picked `optionID`, 0…1.
+  func share(of optionID: String) -> Double {
+    guard voterCount > 0 else { return 0 }
+    return Double(votesByOption[optionID] ?? 0) / Double(voterCount)
+  }
+}
+
+// MARK: - NIP-A0 voice messages
+
+/// A NIP-A0 voice message: the content is the audio file's address, and an
+/// `imeta` tag may carry its waveform and duration.
+struct NostrVoiceMessage: Hashable, Sendable {
+  /// Matches the chat player's bar count.
+  static let maximumBars = 44
+
+  let url: URL
+  /// Amplitudes scaled to 0.15…1, at most `maximumBars` values. Empty when the
+  /// event carries no waveform: the file cannot be analyzed without
+  /// downloading it.
+  let samples: [Double]
+  /// Zero when the event does not say. The player learns it once audio loads.
+  let duration: TimeInterval
+  let isReply: Bool
+
+  init(url: URL, samples: [Double] = [], duration: TimeInterval = 0, isReply: Bool = false) {
+    self.url = url
+    self.samples = samples
+    self.duration = duration.isFinite ? max(0, duration) : 0
+    self.isReply = isReply
+  }
+
+  /// `nil` unless this is a kind 1222 or 1244 event whose content is one
+  /// http(s) address.
+  init?(event: Event) {
+    let kind = event.kind.integerValue
+    guard kind == LookupOnlyEventKind.voiceMessage || kind == LookupOnlyEventKind.voiceReply else {
+      return nil
+    }
+
+    let address = event.content.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !address.contains(where: \.isWhitespace),
+      let url = URL(string: address),
+      let scheme = url.scheme?.lowercased(),
+      ["http", "https"].contains(scheme),
+      url.host?.isEmpty == false
+    else {
+      return nil
+    }
+
+    let fields = Self.metadataFields(for: url, in: event.tags.map(NostrTag.init(eventTag:)))
+    let amplitudes = (fields["waveform"] ?? "")
+      .split(separator: " ")
+      .compactMap { Double($0) }
+      .filter(\.isFinite)
+
+    self.init(
+      url: url,
+      samples: Self.bars(from: amplitudes),
+      duration: fields["duration"].flatMap(TimeInterval.init) ?? 0,
+      isReply: kind == LookupOnlyEventKind.voiceReply
+    )
+  }
+
+  /// The `imeta` fields describing `url`, or the only `imeta` tag when none
+  /// names it (some clients normalize the address differently).
+  private static func metadataFields(for url: URL, in tags: [NostrTag]) -> [String: String] {
+    let candidates = tags.filter { $0.id == "imeta" }.map { tag -> [String: String] in
+      var fields: [String: String] = [:]
+      for value in tag.values {
+        let parts = value.split(separator: " ", maxSplits: 1).map(String.init)
+        if parts.count == 2 { fields[parts[0]] = parts[1] }
+      }
+      return fields
+    }
+    return candidates.first { $0["url"] == url.absoluteString }
+      ?? (candidates.count == 1 ? candidates[0] : [:])
+  }
+
+  /// Averages into at most `maximumBars` buckets and stretches the range so
+  /// quiet and loud passages stay distinguishable.
+  static func bars(from amplitudes: [Double]) -> [Double] {
+    guard !amplitudes.isEmpty else { return [] }
+
+    let count = min(maximumBars, amplitudes.count)
+    let buckets: [Double] = (0..<count).map { index in
+      let start = index * amplitudes.count / count
+      let end = max(start + 1, (index + 1) * amplitudes.count / count)
+      let slice = amplitudes[start..<end]
+      return slice.reduce(0, +) / Double(slice.count)
+    }
+    guard let low = buckets.min(), let high = buckets.max(), high > low else {
+      return buckets.map { _ in 0.6 }
+    }
+    return buckets.map { 0.15 + 0.85 * ($0 - low) / (high - low) }
+  }
+}

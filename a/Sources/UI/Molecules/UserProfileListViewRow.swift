@@ -1,6 +1,5 @@
 // a
 
-import SDWebImageSwiftUI
 import SwiftUI
 
 struct UserProfileListViewRow: View {
@@ -8,38 +7,35 @@ struct UserProfileListViewRow: View {
   let userProfile: RUserProfile
 
   var body: some View {
-    HStack(alignment: .center) {
+    HStack(spacing: 12) {
+      AvatarView(publicKey: userProfile.publicKey, url: userProfile.avatarUrl, size: 44)
 
-      // AVATAR
-      AvatarView(publicKey: userProfile.publicKey, url: userProfile.avatarUrl, size: 50)
+      VStack(alignment: .leading, spacing: 3) {
+        Text(displayName)
+          .font(.body.weight(.semibold))
+          .foregroundStyle(.primary)
+          .lineLimit(1)
 
-      // USERNAME
-      VStack(alignment: .leading, spacing: 4) {
-
-        HStack(alignment: .center) {
-          if userProfile.name.isValidName() {
-            Text(userProfile.name)
-              .font(.subheadline).bold()
-          }
-
-          // PUBKEY
-          HStack(alignment: .center, spacing: 2) {
-            Text(userProfile.publicKey.prefix(8))
-            Image(systemName: "key.horizontal")
-          }
-          .font(.caption)
-          .foregroundColor(.secondary)
-        }
-
-        if let about = userProfile.aboutFormatted {
-          Text(about)
-            .multilineTextAlignment(.leading)
-            .lineLimit(2)
-            .font(.subheadline)
+        if userProfile.name.isValidName() {
+          Text(shortPublicKey)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
         }
 
       }
     }
+    .padding(.vertical, 4)
+    .accessibilityElement(children: .combine)
+  }
+
+  private var displayName: String {
+    userProfile.name.isValidName() ? userProfile.name : shortPublicKey
+  }
+
+  private var shortPublicKey: String {
+    (bech32_pubkey(userProfile.publicKey) ?? userProfile.publicKey)
+      .accordionString(index: 10)
   }
 }
 
