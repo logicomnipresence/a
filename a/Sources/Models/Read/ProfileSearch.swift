@@ -7,6 +7,7 @@ struct ProfileSearchProfile: Identifiable, Hashable, Sendable {
   let name: String
   let about: String
   let picture: String
+  let banner: String
   let nip05: String
   let createdAt: Date
 
@@ -31,6 +32,7 @@ struct ProfileSearchProfile: Identifiable, Hashable, Sendable {
       name: cachedProfile.name,
       about: cachedProfile.about,
       picture: cachedProfile.picture,
+      banner: cachedProfile.banner,
       nip05: cachedProfile.nip05,
       createdAt: cachedProfile.createdAt
     )
@@ -41,6 +43,7 @@ struct ProfileSearchProfile: Identifiable, Hashable, Sendable {
     name: String,
     about: String,
     picture: String,
+    banner: String = "",
     nip05: String,
     createdAt: Date
   ) {
@@ -50,6 +53,7 @@ struct ProfileSearchProfile: Identifiable, Hashable, Sendable {
     self.name = Self.bounded(name, limit: 256)
     self.about = Self.bounded(about, limit: 4_096)
     self.picture = Self.bounded(picture, limit: 2_048)
+    self.banner = Self.bounded(banner, limit: 2_048)
     self.nip05 = Self.bounded(nip05.lowercased(), limit: 320)
     self.createdAt = createdAt
   }
@@ -68,6 +72,7 @@ struct ProfileSearchProfile: Identifiable, Hashable, Sendable {
       name: metadata.preferredName,
       about: metadata.about ?? "",
       picture: metadata.picture ?? "",
+      banner: metadata.normalizedBanner,
       nip05: metadata.normalizedNIP05,
       createdAt: Date(timeIntervalSince1970: TimeInterval(event.createdAt.timestamp))
     )
@@ -352,6 +357,7 @@ final class NostrProfileSearchRepository: ProfileSearchRepositoryProtocol {
         cached.name = profile.name
         cached.about = profile.about
         cached.picture = profile.picture
+        cached.banner = profile.banner
         cached.nip05 = profile.nip05
         cached.createdAt = profile.createdAt
         if nip05Changed {
@@ -364,6 +370,7 @@ final class NostrProfileSearchRepository: ProfileSearchRepositoryProtocol {
             name: profile.name,
             about: profile.about,
             picture: profile.picture,
+            banner: profile.banner,
             createdAt: profile.createdAt,
             nip05: profile.nip05
           )
@@ -395,7 +402,7 @@ private final class ProfileSearchAggregationState {
 enum ProfileMetadataBatchFetcher {
   static let maximumPublicKeys = 160
   private static let publicKeysPerRequest = 40
-  private static let maximumRelayCount = 6
+  static let maximumRelayCount = 6
   private static let requestTimeout: TimeInterval = 8
 
   static func fetch(
@@ -481,19 +488,144 @@ enum ProfileMetadataBatchFetcher {
   }
 }
 
+enum ProfileMetadataHydrationPlan {
+  static let batchSize = 40
+
+  /// Preserves first-seen order and covers every valid key. Batching limits
+  /// request size and concurrency; it never truncates the caller's list.
+  static func batches(for publicKeys: [String]) -> [[String]] {
+    var seen = Set<String>()
+    let normalized = publicKeys.compactMap { value -> String? in
+      let key = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      guard ProfileSearchProfile.isValidPublicKey(key), seen.insert(key).inserted else {
+        return nil
+      }
+      return key
+    }
+
+    return stride(from: 0, to: normalized.count, by: batchSize).map { start in
+      Array(normalized[start..<min(start + batchSize, normalized.count)])
+    }
+  }
+
+  /// The relays to ask for one author's profile: where the author publishes
+  /// first, then the relays this device already uses. The fetcher keeps only
+  /// the first few relays, so the author's own never fall behind shared ones.
+  static func relayURLs(authorWriteRelays: [URL], shared: [URL]) -> [URL] {
+    PublishedRelayListPolicy.uniqueURLs(authorWriteRelays + shared)
+  }
+
+  /// The relays every metadata batch asks. Indexers keep kind `0` for most
+  /// people, so they always take their place first and the active relays fill
+  /// the rest; a device with many active relays must not push them out of the
+  /// fetcher's bounded list.
+  static func sharedRelayURLs(active: [URL], indexers: [URL], limit: Int) -> [URL] {
+    Array(PublishedRelayListPolicy.uniqueURLs(indexers + active).prefix(max(limit, 0)))
+  }
+}
+
 @MainActor
 final class ProfileMetadataHydrator {
   static let shared = ProfileMetadataHydrator()
 
   private static let refreshInterval: TimeInterval = 60 * 10
+  /// Keys a displayed batch asks again on their own write relays when the
+  /// shared relays had nothing for them. Bounded because each one first
+  /// looks up the author's relay list.
+  static let maximumAuthorWriteRelayFallbacks = 8
   private var lastAttemptDates: [String: Date] = [:]
   private var inFlightPublicKeys = Set<String>()
 
-  func hydrate(
+  /// Hydrates an arbitrary number of profiles without applying a total cap.
+  /// Batches run serially so opening a large contact list does not create an
+  /// unbounded fan-out of relay requests.
+  func hydrateAll(
     publicKeys: [String],
     nostrData: NostrData,
     force: Bool = false
   ) async {
+    for batch in ProfileMetadataHydrationPlan.batches(for: publicKeys) {
+      guard !Task.isCancelled else { return }
+      await hydrate(publicKeys: batch, nostrData: nostrData, force: force)
+    }
+  }
+
+  /// Keeps the profiles of the keys stored on this device current. Their rows
+  /// only read the cache, and nothing else asks for a key that is not the
+  /// active one, so each is asked where it publishes (its NIP-65 write relays)
+  /// before the relays this device already uses.
+  func hydrateStoredKeys(
+    publicKeys: [String],
+    nostrData: NostrData,
+    force: Bool = false
+  ) async {
+    for batch in ProfileMetadataHydrationPlan.batches(for: publicKeys) {
+      guard !Task.isCancelled else { return }
+      await hydrate(
+        publicKeys: batch,
+        nostrData: nostrData,
+        force: force,
+        asksAuthorWriteRelays: true
+      )
+    }
+  }
+
+  /// Profiles a screen is showing right now without a name, picture, about or
+  /// NIP-05. Keys already described in the cache are skipped. The request runs
+  /// on its own task, not the view's, so a list that changes while it is out
+  /// never cancels it and leaves keys marked as asked but never answered. A key
+  /// the shared relays do not know is then asked on its own write relays.
+  func requestMissingProfiles(publicKeys: [String], nostrData: NostrData) {
+    guard nostrData.isNetworkEnabled else { return }
+    let missing = Self.publicKeysMissingDisplayMetadata(
+      publicKeys,
+      modelContainer: nostrData.modelContainer
+    )
+    guard !missing.isEmpty else { return }
+
+    Task { [weak nostrData] in
+      for batch in ProfileMetadataHydrationPlan.batches(for: missing) {
+        guard let nostrData else { return }
+        await self.hydrate(
+          publicKeys: batch,
+          nostrData: nostrData,
+          fallsBackToAuthorWriteRelays: true
+        )
+      }
+    }
+  }
+
+  /// Valid keys, in the order given, that have no cached profile or one with
+  /// nothing to display yet.
+  static func publicKeysMissingDisplayMetadata(
+    _ publicKeys: [String],
+    modelContainer: ModelContainer
+  ) -> [String] {
+    let requested = ProfileMetadataHydrationPlan.batches(for: publicKeys).flatMap { $0 }
+    guard !requested.isEmpty else { return [] }
+
+    let requestedSet = Set(requested)
+    let context = ModelContext(modelContainer)
+    let descriptor = FetchDescriptor<RUserProfile>(
+      predicate: #Predicate { requestedSet.contains($0.publicKey) }
+    )
+    let described = Set(
+      ((try? context.fetch(descriptor)) ?? [])
+        .filter(\.hasFeedDisplayMetadata)
+        .map(\.publicKey)
+    )
+    return requested.filter { !described.contains($0) }
+  }
+
+  func hydrate(
+    publicKeys: [String],
+    nostrData: NostrData,
+    force: Bool = false,
+    asksAuthorWriteRelays: Bool = false,
+    fallsBackToAuthorWriteRelays: Bool = false
+  ) async {
+    guard nostrData.isNetworkEnabled else { return }
+
     let now = Date()
     let requested = Array(
       Set(
@@ -514,17 +646,34 @@ final class ProfileMetadataHydrator {
     due.forEach { lastAttemptDates[$0] = now }
     defer { inFlightPublicKeys.subtract(due) }
 
-    let relayURLs = PublishedRelayListPolicy.uniqueURLs(
-      nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:))
-        + PublishedRelayListPolicy.indexerRelayURLs
-    )
-    let eventsByPublicKey = await ProfileMetadataBatchFetcher.fetch(
-      publicKeys: due,
-      relayURLs: relayURLs
+    let relayURLs = ProfileMetadataHydrationPlan.sharedRelayURLs(
+      active: nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:)),
+      indexers: PublishedRelayListPolicy.indexerRelayURLs,
+      limit: ProfileMetadataBatchFetcher.maximumRelayCount
     )
 
-    for event in eventsByPublicKey.values {
-      _ = nostrData.persistPublishedProfileMetadata(event)
+    if asksAuthorWriteRelays {
+      await fetchFromAuthorWriteRelays(due, sharedRelayURLs: relayURLs, nostrData: nostrData)
+    } else {
+      let eventsByPublicKey = await ProfileMetadataBatchFetcher.fetch(
+        publicKeys: due,
+        relayURLs: relayURLs
+      )
+      for event in eventsByPublicKey.values {
+        _ = nostrData.persistPublishedProfileMetadata(event)
+      }
+
+      let unanswered = due.filter { eventsByPublicKey[$0] == nil }
+      if Task.isCancelled {
+        // A cancelled batch may have been cut short; what it did not get stays due.
+        unanswered.forEach { lastAttemptDates[$0] = nil }
+      } else if fallsBackToAuthorWriteRelays, !unanswered.isEmpty {
+        await fetchFromAuthorWriteRelays(
+          Array(unanswered.prefix(Self.maximumAuthorWriteRelayFallbacks)),
+          sharedRelayURLs: relayURLs,
+          nostrData: nostrData
+        )
+      }
     }
 
     // Existing cache rows may already contain an identifier. Verification is
@@ -548,6 +697,37 @@ final class ProfileMetadataHydrator {
           forPublicKey: publicKey,
           identifier: identifier
         )
+      }
+    }
+  }
+
+  /// One key at a time, each on its own relays first, and stored as it
+  /// arrives so a slow relay of one key never holds another key's name back.
+  private func fetchFromAuthorWriteRelays(
+    _ publicKeys: [String],
+    sharedRelayURLs: [URL],
+    nostrData: NostrData
+  ) async {
+    for (index, publicKey) in publicKeys.enumerated() {
+      guard !Task.isCancelled else {
+        // Keys not asked yet stay due instead of waiting out the interval.
+        publicKeys[index...].forEach { lastAttemptDates[$0] = nil }
+        return
+      }
+      let writeRelayURLs = await AuthorOutboxLookup.writeRelayURLs(
+        for: publicKey,
+        discoveryRelayURLs: sharedRelayURLs,
+        modelContainer: nostrData.modelContainer
+      )
+      let eventsByPublicKey = await ProfileMetadataBatchFetcher.fetch(
+        publicKeys: [publicKey],
+        relayURLs: ProfileMetadataHydrationPlan.relayURLs(
+          authorWriteRelays: writeRelayURLs,
+          shared: sharedRelayURLs
+        )
+      )
+      for event in eventsByPublicKey.values {
+        _ = nostrData.persistPublishedProfileMetadata(event)
       }
     }
   }

@@ -9,6 +9,8 @@ struct NostrProfileMetadata: Codable, Sendable {
   let displayName: String?
   let about: String?
   let picture: String?
+  /// NIP-24 extra metadata: a wide picture shown at the top of the profile.
+  let banner: String?
   let nip05: String?
   let lud06: String?
   let lud16: String?
@@ -18,6 +20,7 @@ struct NostrProfileMetadata: Codable, Sendable {
     case displayName = "display_name"
     case about
     case picture
+    case banner
     case nip05
     case lud06
     case lud16
@@ -27,6 +30,10 @@ struct NostrProfileMetadata: Codable, Sendable {
     let trimmedDisplayName = displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     if !trimmedDisplayName.isEmpty { return trimmedDisplayName }
     return name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+  }
+
+  var normalizedBanner: String {
+    banner?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
   }
 
   var normalizedNIP05: String {
@@ -48,6 +55,9 @@ class RUserProfile {
   var name: String
   var about: String
   var picture: String
+  /// Added after the first release, so it carries an inline default for
+  /// SwiftData's lightweight migration. Empty until the next kind 0 arrives.
+  var banner: String = ""
   var createdAt: Date
   var nip05: String
   var nip05VerificationStatusRaw: String
@@ -61,6 +71,7 @@ class RUserProfile {
     name: String = "",
     about: String = "",
     picture: String = "",
+    banner: String = "",
     createdAt: Date = Date(),
     nip05: String = "",
     nip05VerificationStatusRaw: String = NIP05VerificationStatus.unchecked.rawValue,
@@ -73,6 +84,7 @@ class RUserProfile {
     self.name = name
     self.about = about
     self.picture = picture
+    self.banner = banner
     self.createdAt = createdAt
     self.nip05 = nip05
     self.nip05VerificationStatusRaw = nip05VerificationStatusRaw
@@ -99,6 +111,20 @@ class RUserProfile {
       return nil
     }
 
+    return url
+  }
+
+  /// The profile's banner when it is a web address. Anything else, including
+  /// `data:` and file URLs, is ignored: a banner is fetched from the network.
+  var bannerUrl: URL? {
+    let trimmedBanner = banner.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let url = URL(string: trimmedBanner),
+      let scheme = url.scheme?.lowercased(),
+      scheme == "https" || scheme == "http",
+      url.host?.isEmpty == false
+    else {
+      return nil
+    }
     return url
   }
 
@@ -156,6 +182,7 @@ extension RUserProfile {
         name: eventData.preferredName,
         about: eventData.about ?? "",
         picture: eventData.picture ?? "",
+        banner: eventData.normalizedBanner,
         createdAt: Date(timeIntervalSince1970: Double(event.createdAt.timestamp)),
         nip05: eventData.normalizedNIP05,
         lud06: eventData.normalizedLUD06,

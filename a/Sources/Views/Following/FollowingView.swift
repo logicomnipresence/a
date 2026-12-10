@@ -1,6 +1,5 @@
 // a
 
-import SDWebImageSwiftUI
 import SwiftData
 import SwiftUI
 
@@ -9,19 +8,13 @@ struct FollowingView: View {
   @EnvironmentObject var nostrData: NostrData
   @EnvironmentObject private var contentSafety: ContentSafetyStore
   let publicKey: String
-  @Query var userProfiles: [RUserProfile]
   @Query var contactLists: [RContactList]
+  @State private var rowLimit = ContactProfileListContent.pageSize
 
   init(publicKey: String) {
     self.publicKey = publicKey
 
     let profilePublicKey = publicKey
-    var profileDescriptor = FetchDescriptor<RUserProfile>(
-      predicate: #Predicate { $0.publicKey == profilePublicKey }
-    )
-    profileDescriptor.fetchLimit = 1
-    _userProfiles = Query(profileDescriptor)
-
     var contactListDescriptor = FetchDescriptor<RContactList>(
       predicate: #Predicate { $0.publicKey == profilePublicKey }
     )
@@ -33,45 +26,137 @@ struct FollowingView: View {
     self.init(publicKey: userProfile.publicKey)
   }
 
-  var userProfile: RUserProfile {
-    userProfiles.first ?? RUserProfile.createEmpty(withPublicKey: publicKey)
+  private var contactList: RContactList? {
+    contactLists.first
   }
 
-  var following: [RUserProfile] {
-    if let contactList = contactLists.first {
-      return contactList.following
-        .filter { !contentSafety.isBlocked($0.publicKey) }
-        .sorted { $0.name > $1.name }
-    }
-    return []
+  private var followingKeys: [String] {
+    (contactList?.effectiveFollowingPublicKeys ?? [])
+      .filter { !contentSafety.isBlocked($0) }
   }
 
   var body: some View {
-    List {
-
-      Section("Following") {
-
-        ForEach(following) { userProfile in
-
-          NavigationLink(value: AppNavigation.Route.profile(publicKey: userProfile.publicKey)) {
-            UserProfileListViewRow(userProfile: userProfile)
+    let keys = followingKeys
+    Group {
+      if contactList?.hasResolvedFollowing != true {
+        ContactProfileListLoadingView(title: "Loading following")
+      } else if keys.isEmpty {
+        ContentUnavailableView(
+          "No Following",
+          systemImage: "person.2",
+          description: Text("This account is not following anyone yet.")
+        )
+      } else {
+        ContactProfileListContent(
+          keys: Array(keys.prefix(rowLimit)),
+          prefetchKeys: Array(keys.dropFirst(rowLimit).prefix(ContactProfileListContent.pageSize)),
+          totalCount: keys.count,
+          onRequestNextPage: {
+            rowLimit = min(rowLimit + ContactProfileListContent.pageSize, keys.count)
           }
-          .id(userProfile.publicKey)
-        }
-
+        )
       }
-
     }
-    .listStyle(.plain)
-    .task {
+    .task(id: publicKey) {
       nostrData.fetchContactList(forPublicKey: publicKey)
     }
-    .navigationTitle("")
-    .toolbar {
-      ToolbarItem(placement: .principal) {
-        UserProfileNavigationTitle(userProfile: userProfile)
+    .navigationTitle("Following")
+    .navigationBarTitleDisplayMode(.inline)
+  }
+}
+
+struct ContactProfileListLoadingView: View {
+  let title: String
+
+  var body: some View {
+    List {
+      HStack(spacing: 10) {
+        ProgressView()
+          .controlSize(.small)
+        Text(title)
+          .foregroundStyle(.secondary)
+      }
+      .frame(maxWidth: .infinity, minHeight: 44, alignment: .center)
+      .listRowSeparator(.hidden)
+      .accessibilityElement(children: .combine)
+      .accessibilityLabel(title)
+    }
+    .listStyle(.insetGrouped)
+  }
+}
+
+struct ContactProfileListContent: View {
+  static let pageSize = 40
+
+  @EnvironmentObject private var nostrData: NostrData
+  @Query private var profiles: [RUserProfile]
+
+  let keys: [String]
+  /// The page after the visible one: its metadata is requested ahead of time
+  /// so names are already there when the rows scroll in.
+  let prefetchKeys: [String]
+  let totalCount: Int
+  let onRequestNextPage: () -> Void
+
+  init(
+    keys: [String],
+    prefetchKeys: [String] = [],
+    totalCount: Int,
+    onRequestNextPage: @escaping () -> Void
+  ) {
+    self.keys = keys
+    self.prefetchKeys = prefetchKeys
+    self.totalCount = totalCount
+    self.onRequestNextPage = onRequestNextPage
+
+    let keySet = Set(keys + prefetchKeys)
+    _profiles = Query(filter: #Predicate<RUserProfile> { keySet.contains($0.publicKey) })
+  }
+
+  var body: some View {
+    let profilesByKey = Dictionary(
+      profiles.map { ($0.publicKey, $0) },
+      uniquingKeysWith: { first, _ in first }
+    )
+
+    List {
+      ForEach(keys, id: \.self) { key in
+        NavigationLink(value: AppNavigation.Route.profile(publicKey: key)) {
+          UserProfileListViewRow(
+            userProfile: profilesByKey[key] ?? .createEmpty(withPublicKey: key)
+          )
+        }
+        .id(key)
+      }
+
+      if keys.count < totalCount {
+        HStack {
+          Spacer()
+          ProgressView()
+            .controlSize(.small)
+          Spacer()
+        }
+        .listRowSeparator(.hidden)
+        .accessibilityLabel("Loading more profiles")
+        .onAppear(perform: onRequestNextPage)
       }
     }
+    .listStyle(.insetGrouped)
+    .task(id: keys + prefetchKeys) {
+      await hydrateVisibleProfiles()
+    }
+  }
+
+  private func hydrateVisibleProfiles() async {
+    guard nostrData.isNetworkEnabled else { return }
+    let hydratedKeys = Set(
+      profiles.filter(\.hasFeedDisplayMetadata).map(\.publicKey)
+    )
+    let missingKeys = (keys + prefetchKeys).filter { !hydratedKeys.contains($0) }
+    await ProfileMetadataHydrator.shared.hydrateAll(
+      publicKeys: missingKeys,
+      nostrData: nostrData
+    )
   }
 }
 

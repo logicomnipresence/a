@@ -290,6 +290,11 @@ class NostrData: ObservableObject {
   private var contactListFetchDates: [String: Date] = [:]
   private var followerRefreshes: [String: FollowerRefreshSession] = [:]
   private var followerRefreshTimeouts: [String: DispatchWorkItem] = [:]
+  /// Partial follower sets are written at most once per interval, so a scan
+  /// that pages quickly does not rewrite and save the list on every page.
+  private var followerCandidatePublishDates: [String: Date] = [:]
+  private var followerCandidateFlushPending = Set<String>()
+  private let followerCandidatePublishInterval: TimeInterval = 1
   /// A relay that sends no followers page for this long is treated as done.
   private let followerRefreshStallTimeout: TimeInterval = 30
   private var profileTextNoteFetchDates: [String: Date] = [:]
@@ -471,7 +476,9 @@ class NostrData: ObservableObject {
     }
 
     if let existingRelay = nostrRelays.first(where: { $0.urlString == normalizedRelay }) {
-      if !existingRelay.connected {
+      // A relay waiting out its backoff reconnects on its own schedule; asking
+      // again here would cancel the wait and defeat the retry budget.
+      if !existingRelay.connected && !existingRelay.isAwaitingReconnect {
         existingRelay.connect()
       }
       return
@@ -712,18 +719,49 @@ class NostrData: ObservableObject {
     }
     armFollowerRefreshTimeout(for: ownerPublicKey, refreshID: refreshID)
 
-    // A full scan is written once it ends; meanwhile the count only grows, so
-    // a first visit shows followers arriving without a known count dropping.
-    guard session.isFullScan else { return }
+    // Publish each discovered identity set together with its count so the
+    // profile becomes useful immediately without exposing a count that opens
+    // an empty list. Completion below still reconciles the final snapshot.
+    guard !session.publicKeys.isEmpty else { return }
+    publishFollowerCandidatesThrottled(for: ownerPublicKey, refreshID: refreshID)
+  }
+
+  /// Publishes immediately when the interval has elapsed; otherwise schedules
+  /// one trailing write, so the last pages of a burst are never left unwritten.
+  private func publishFollowerCandidatesThrottled(for ownerPublicKey: String, refreshID: UUID) {
+    if let lastPublish = followerCandidatePublishDates[ownerPublicKey],
+      Date().timeIntervalSince(lastPublish) < followerCandidatePublishInterval
+    {
+      guard followerCandidateFlushPending.insert(ownerPublicKey).inserted else { return }
+      let flush = DispatchWorkItem { [weak self] in
+        guard let self else { return }
+        self.followerCandidateFlushPending.remove(ownerPublicKey)
+        guard self.followerRefreshes[ownerPublicKey]?.id == refreshID else { return }
+        self.publishFollowerCandidates(for: ownerPublicKey)
+      }
+      DispatchQueue.main.asyncAfter(
+        deadline: .now() + followerCandidatePublishInterval,
+        execute: flush
+      )
+      return
+    }
+    publishFollowerCandidates(for: ownerPublicKey)
+  }
+
+  private func publishFollowerCandidates(for ownerPublicKey: String) {
+    guard let session = followerRefreshes[ownerPublicKey], !session.publicKeys.isEmpty else {
+      return
+    }
+    followerCandidatePublishDates[ownerPublicKey] = Date()
     let context = ModelContext(modelContainer)
     let contactList = storedOrInsertedContactList(for: ownerPublicKey, in: context)
-    guard session.publicKeys.count > contactList.followedByCount else { return }
-    contactList.followedByCount = session.publicKeys.count
+    contactList.mergeFollowerCandidates(session.publicKeys, in: context)
     try? context.save()
   }
 
   private func finishFollowerRefresh(for ownerPublicKey: String, timedOut: Bool) {
     followerRefreshTimeouts.removeValue(forKey: ownerPublicKey)?.cancel()
+    followerCandidatePublishDates.removeValue(forKey: ownerPublicKey)
     guard let session = followerRefreshes.removeValue(forKey: ownerPublicKey) else { return }
 
     let context = ModelContext(modelContainer)
@@ -1792,6 +1830,7 @@ class NostrData: ObservableObject {
         existingProfile.name = publishedProfile.name
         existingProfile.about = publishedProfile.about
         existingProfile.picture = publishedProfile.picture
+        existingProfile.banner = publishedProfile.banner
         existingProfile.lud06 = publishedProfile.lud06
         existingProfile.lud16 = publishedProfile.lud16
         if existingProfile.nip05 != publishedProfile.nip05 {
@@ -1823,9 +1862,12 @@ class NostrData: ObservableObject {
     followerRefreshTimeouts.values.forEach { $0.cancel() }
     followerRefreshTimeouts.removeAll()
     followerRefreshes.removeAll()
+    followerCandidatePublishDates.removeAll()
+    followerCandidateFlushPending.removeAll()
     profileTextNoteFetchDates.removeAll()
     activityFetchDates.removeAll()
     NostrRelay.resetIngestionGate()
+    RemoteVideoCache.shared.removeAll()
     notifyHomeLiveSnapshot(homeLiveAdmission.reset(collecting: false))
 
     let context = ModelContext(modelContainer)

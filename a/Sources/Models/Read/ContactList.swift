@@ -44,6 +44,14 @@ class RContactList {
     max(followingCount, max(effectiveFollowingPublicKeys.count, following.count))
   }
 
+  /// Whether the app has a usable following snapshot. An empty list is only
+  /// authoritative after a completed refresh has been recorded.
+  var hasResolvedFollowing: Bool {
+    followingRefreshedAt != nil
+      || followingEventID != nil
+      || !effectiveFollowingPublicKeys.isEmpty
+  }
+
   /// Backward-compatible until an authoritative NIP-02 refresh migrates an
   /// older local row that only stored profile relationships.
   var effectiveFollowingPublicKeys: [String] {
@@ -127,11 +135,46 @@ class RContactList {
     max(followedByCount, followedBy.count)
   }
 
+  /// Whether the followers scan has completed, or legacy persisted follower
+  /// rows already provide usable content.
+  var hasResolvedFollowers: Bool {
+    followedByRefreshedAt != nil || !effectiveFollowedByPublicKeys.isEmpty
+  }
+
+  /// No followers scan has completed yet, so the stored keys are only a lower
+  /// bound and the count must be presented as "N+" instead of a final number.
+  var isFollowersCountPartial: Bool {
+    followedByRefreshedAt == nil && !effectiveFollowedByPublicKeys.isEmpty
+  }
+
+  /// Backward-compatible until a followers scan migrates an older local row
+  /// that only stored profile relationships.
+  var effectiveFollowedByPublicKeys: [String] {
+    if !followedByPublicKeys.isEmpty {
+      return followedByPublicKeys
+    }
+    return followedBy.map(\.publicKey)
+  }
+
   static let followerProfileLimit = 300
   static let eagerFollowingProfileLimit = 300
 
   /// Stores the outcome of a followers refresh. Survivors keep their order so
   /// the profiles already attached to the list are reused.
+  func mergeFollowerCandidates(
+    _ publicKeys: Set<String>,
+    in context: ModelContext
+  ) {
+    guard !publicKeys.isEmpty else { return }
+
+    var followers = effectiveFollowedByPublicKeys
+    var knownFollowers = Set(followers)
+    for publicKey in publicKeys.sorted() where knownFollowers.insert(publicKey).inserted {
+      followers.append(publicKey)
+    }
+    storeFollowers(followers, in: context)
+  }
+
   func applyFollowers(
     _ publicKeys: Set<String>,
     replacingKnownFollowers: Bool,
@@ -139,20 +182,25 @@ class RContactList {
     isFullScan: Bool,
     in context: ModelContext
   ) {
+    let persistedFollowers = effectiveFollowedByPublicKeys
     var followers = replacingKnownFollowers
-      ? followedByPublicKeys.filter(publicKeys.contains)
-      : followedByPublicKeys
+      ? persistedFollowers.filter(publicKeys.contains)
+      : persistedFollowers
     var knownFollowers = Set(followers)
     for publicKey in publicKeys.sorted() where knownFollowers.insert(publicKey).inserted {
       followers.append(publicKey)
     }
 
-    followedByPublicKeys = followers
-    followedByCount = followers.count
+    storeFollowers(followers, in: context)
     followedByRefreshedAt = refreshedAt
     if isFullScan {
       followedByFullScanAt = refreshedAt
     }
+  }
+
+  private func storeFollowers(_ followers: [String], in context: ModelContext) {
+    followedByPublicKeys = followers
+    followedByCount = followers.count
 
     let profileKeys = Array(followers.prefix(Self.followerProfileLimit))
     guard followedBy.map(\.publicKey) != profileKeys else { return }
@@ -345,7 +393,7 @@ final class NIP02FollowListCoordinator {
     let key = refreshKey(publicKey: publicKey, relayURLs: relayURLs)
     if let task = refreshTasks[key] {
       let result = await task.value
-      persist(result.snapshot, for: publicKey, in: modelContainer)
+      persist(result, for: publicKey, in: modelContainer)
       return result
     }
 
@@ -356,7 +404,7 @@ final class NIP02FollowListCoordinator {
     let result = await task.value
     refreshTasks[key] = nil
 
-    persist(result.snapshot, for: publicKey, in: modelContainer)
+    persist(result, for: publicKey, in: modelContainer)
     return result
   }
 
@@ -475,14 +523,19 @@ final class NIP02FollowListCoordinator {
   }
 
   private func persist(
-    _ snapshot: NIP02FollowListSnapshot?,
+    _ result: NIP02FollowListFetchResult,
     for publicKey: String,
     in modelContainer: ModelContainer
   ) {
-    guard let snapshot else { return }
+    guard result.snapshot != nil || result.didCompleteAllRelays else { return }
     let context = ModelContext(modelContainer)
     let list = storedOrInsertedContactList(for: publicKey, in: context)
-    _ = list.applyFollowingSnapshot(snapshot, refreshedAt: Date(), in: context)
+    let refreshedAt = Date()
+    if let snapshot = result.snapshot {
+      _ = list.applyFollowingSnapshot(snapshot, refreshedAt: refreshedAt, in: context)
+    } else {
+      list.followingRefreshedAt = refreshedAt
+    }
     try? context.save()
   }
 

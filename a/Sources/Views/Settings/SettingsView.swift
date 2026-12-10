@@ -162,7 +162,7 @@ struct SettingsView: View {
           showWipeDataConfirmation = true
         } label: {
           HStack {
-            Label("Wipe Local Data", systemImage: "trash")
+            DestructiveLabel("Wipe Local Data", systemImage: "trash")
             Spacer()
             if isWipingLocalData {
               ProgressView()

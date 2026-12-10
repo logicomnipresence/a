@@ -266,7 +266,7 @@ final class LinkPreviewTests: XCTestCase {
     XCTAssertEqual(dimensions[validURL], EventMediaDimensions(width: 900, height: 1200))
   }
 
-  func testMediaLayoutBoundsUntrustedExtremeDimensionsWithoutCroppingPolicy() {
+  func testMediaLayoutBoundsUntrustedExtremeDimensions() {
     XCTAssertEqual(EventMediaDimensions(width: 1, height: 10_000).aspectRatio, 2.0 / 5.0)
     XCTAssertEqual(EventMediaDimensions(width: 10_000, height: 1).aspectRatio, 5.0 / 2.0)
     XCTAssertEqual(
@@ -289,6 +289,25 @@ final class LinkPreviewTests: XCTestCase {
       16.0 / 9.0,
       accuracy: 0.0001
     )
+  }
+
+  func testMediaAspectRatioCacheKeepsThePictureOwnShapeBesideTheFrameShape() throws {
+    let wide = try XCTUnwrap(URL(string: "https://cdn.example.com/panorama.webp?\(UUID())"))
+    let unseen = try XCTUnwrap(URL(string: "https://cdn.example.com/unseen.webp?\(UUID())"))
+
+    EventMediaAspectRatioCache.shared.record(size: CGSize(width: 4_000, height: 1_000), for: wide)
+
+    // The frame stays inside what the feed allows; the picture is still drawn at
+    // its own shape inside it, so a cropped panorama is never stretched.
+    XCTAssertEqual(
+      try XCTUnwrap(EventMediaAspectRatioCache.shared.aspectRatio(for: wide)), 5.0 / 2.0,
+      accuracy: 0.0001)
+    XCTAssertEqual(
+      try XCTUnwrap(EventMediaAspectRatioCache.shared.naturalAspectRatio(for: wide)), 4.0,
+      accuracy: 0.0001)
+    XCTAssertNil(EventMediaAspectRatioCache.shared.naturalAspectRatio(for: unseen))
+    XCTAssertNil(EventMediaAspectRatioCache.shared.record(size: .zero, for: unseen))
+    XCTAssertNil(EventMediaAspectRatioCache.shared.naturalAspectRatio(for: unseen))
   }
 
   func testEventReferenceIsExtractedFromPostContentAndRemovedFromVisibleText() throws {
@@ -321,6 +340,70 @@ final class LinkPreviewTests: XCTestCase {
     let visibleText = (presentation.contentWithoutImageLinks ?? presentation.contentFormatted)
       .map { String($0.characters) } ?? ""
     XCTAssertTrue(visibleText.isEmpty)
+  }
+
+  func testEveryDistinctEventReferenceBecomesATypedEmbed() {
+    let first = NostrEventReference(id: String(repeating: "d", count: 64))
+    let second = NostrEventReference(id: String(repeating: "e", count: 64))
+    let presentation = EventRenderCache.shared.rendered(
+      id: UUID().uuidString,
+      content: "First \(first.canonicalLink) second \(second.canonicalLink) again \(first.canonicalLink)"
+    )
+
+    XCTAssertEqual(presentation.eventReferences, [first, second])
+    let visibleText = (presentation.contentWithoutImageLinks ?? presentation.contentFormatted)
+      .map { String($0.characters) } ?? ""
+    XCTAssertFalse(visibleText.contains("note1"))
+  }
+
+  func testEventReferencePresentationCapKeepsOverflowReferenceVisible() {
+    let references = (0..<4).map { index in
+      NostrEventReference(id: String(repeating: String(index + 1), count: 64))
+    }
+    let content = references.map(\.canonicalLink).joined(separator: " ")
+    let presentation = EventRenderCache.shared.rendered(
+      id: UUID().uuidString,
+      content: content
+    )
+
+    XCTAssertEqual(
+      presentation.eventReferences,
+      Array(references.prefix(EventContentParser.maximumEventReferences))
+    )
+    let visibleText = (presentation.contentWithoutImageLinks ?? presentation.contentFormatted)
+      .map { String($0.characters) } ?? ""
+    XCTAssertTrue(visibleText.contains(references[3].canonicalLink))
+  }
+
+  func testYouTubeLinksProduceTypedEmbedsWithStartTimeAndShape() throws {
+    let regularURL = try XCTUnwrap(
+      URL(string: "https://music.youtube.com/watch?v=dQw4w9WgXcQ&t=1m30s")
+    )
+    let regular = try XCTUnwrap(YouTubeEmbed(url: regularURL))
+    XCTAssertEqual(regular.videoID, "dQw4w9WgXcQ")
+    XCTAssertEqual(regular.startSeconds, 90)
+    XCTAssertFalse(regular.isShort)
+    XCTAssertTrue(regular.playerURL.absoluteString.contains("start=90"))
+
+    let shortURL = try XCTUnwrap(
+      URL(string: "https://youtube.com/shorts/dQw4w9WgXcQ")
+    )
+    let short = try XCTUnwrap(YouTubeEmbed(url: shortURL))
+    XCTAssertTrue(short.isShort)
+    XCTAssertLessThan(short.aspectRatio, 1)
+    XCTAssertNil(YouTubeEmbed(url: try XCTUnwrap(URL(string: "https://notyoutube.com/watch?v=dQw4w9WgXcQ"))))
+  }
+
+  func testEventPresentationUsesYouTubeEmbedInsteadOfGenericLinkPreview() throws {
+    let url = "https://youtu.be/dQw4w9WgXcQ?t=42"
+    let presentation = EventRenderCache.shared.rendered(
+      id: UUID().uuidString,
+      content: "Watch \(url)"
+    )
+
+    XCTAssertEqual(presentation.youTube?.videoID, "dQw4w9WgXcQ")
+    XCTAssertEqual(presentation.youTube?.startSeconds, 42)
+    XCTAssertNil(presentation.linkPreview)
   }
 
   func testQuotePostIncludesNIP18QTagWithoutBecomingAReply() {

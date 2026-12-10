@@ -82,6 +82,9 @@ struct aApp: App {
     removeCachedPublicKeyEncodings()
     ImageCache.default.clearMemoryCache()
     SDImageCache.shared.clearMemory()
+    Task { @MainActor in
+      EventVideoSessionStore.shared.releaseParkedPlayers()
+    }
     nostrData.handleMemoryWarning()
   }
 }

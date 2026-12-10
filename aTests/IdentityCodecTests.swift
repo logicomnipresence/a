@@ -301,6 +301,24 @@ final class IdentityCodecTests: XCTestCase {
     XCTAssertTrue(eventReference.canonicalLink.hasPrefix("nostr:nevent1"))
   }
 
+  func testDisplayNamesAllowSpacesPunctuationAndEmoji() {
+    for name in ["Leo Wandersleb", "Jack 🌱", "fiatjaf", "Dr. Nostr", "日本語"] {
+      XCTAssertTrue(name.isValidName(), name)
+    }
+    for name in ["", "   ", "\u{200B}\u{200D}", "\n\t"] {
+      XCTAssertFalse(name.isValidName(), name.debugDescription)
+    }
+  }
+
+  func testTypedUsernamesStayWordCharactersWithoutSpaces() {
+    for username in ["leo_w", "leo-w", "leo+w", "LeoW42"] {
+      XCTAssertTrue(username.isValidUsername(), username)
+    }
+    for username in ["", "Leo Wandersleb", "leo.w", "leo🌱"] {
+      XCTAssertFalse(username.isValidUsername(), username.debugDescription)
+    }
+  }
+
   func testKeyInputAcceptsUppercaseButNotMixedCaseNIP19() {
     XCTAssertEqual(
       PublicKeyIdentity.publicKeyHex(from: publicKeyNpub.uppercased()),
@@ -309,5 +327,25 @@ final class IdentityCodecTests: XCTestCase {
 
     let mixedCase = "N" + String(publicKeyNpub.dropFirst())
     XCTAssertNil(PublicKeyIdentity.publicKeyHex(from: mixedCase))
+  }
+
+  func testReferenceParserExtractsDistinctReferencesButNotTokensInsideWebURLs() throws {
+    let first = NostrEventReference(id: String(repeating: "a", count: 64))
+    let second = NostrEventReference(id: String(repeating: "c", count: 64))
+    let firstToken = first.canonicalLink
+    let secondToken = second.canonicalLink
+    let content = "One \(firstToken) two \(secondToken) again \(firstToken) https://example.com/?next=\(secondToken)"
+
+    let parsed = EventContentParser.references(in: content)
+    let extracted = parsed.embeds.compactMap { embed -> NostrEventReference? in
+      guard case .event(let reference) = embed else { return nil }
+      return reference
+    }
+
+    XCTAssertEqual(extracted, [first, second])
+    XCTAssertFalse(parsed.displayContent.contains(firstToken))
+    XCTAssertTrue(
+      parsed.displayContent.contains("https://example.com/?next=\(secondToken)")
+    )
   }
 }

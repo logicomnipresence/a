@@ -259,6 +259,18 @@ struct RootView: View {
         )
       }
     }
+    .task(
+      id: "\(scenePhase == .active)|\(nostrData.isNetworkEnabled)|\(keyManager.storedKeys.joined(separator: ","))"
+    ) {
+      // At launch, on returning to the app, when the network comes back and
+      // when a key is added: the sidebar lists every stored key, not only the
+      // active one.
+      guard scenePhase == .active else { return }
+      await ProfileMetadataHydrator.shared.hydrateStoredKeys(
+        publicKeys: keyManager.storedPublicKeyHexes,
+        nostrData: nostrData
+      )
+    }
     .onChange(of: storedRelays.activeRelayAddresses) { _, _ in
       activateMessagingInbox(forceRefresh: true)
     }
@@ -438,7 +450,7 @@ extension RootView {
     return SidebarStoredKeyRow(
       publicKey: publicKey,
       publicKeyHex: keyManager.publicKeyHex(for: key) ?? "",
-      keyKind: keyManager.keyKindDescription(for: key),
+      keyAccess: keyManager.keyAccessDescription(for: key),
       isSelected: keyManager.selectedKey == key,
       isAuthenticating: authenticatingSidebarKey == key,
       selectionColor: coordinator.accentColorSwitcher
@@ -560,7 +572,7 @@ private struct SidebarStoredKeyRow: View {
   @Query private var userProfiles: [RUserProfile]
 
   let publicKey: String
-  let keyKind: String
+  let keyAccess: String
   let isSelected: Bool
   let isAuthenticating: Bool
   let selectionColor: Color
@@ -568,13 +580,13 @@ private struct SidebarStoredKeyRow: View {
   init(
     publicKey: String,
     publicKeyHex: String,
-    keyKind: String,
+    keyAccess: String,
     isSelected: Bool,
     isAuthenticating: Bool,
     selectionColor: Color
   ) {
     self.publicKey = publicKey
-    self.keyKind = keyKind
+    self.keyAccess = keyAccess
     self.isSelected = isSelected
     self.isAuthenticating = isAuthenticating
     self.selectionColor = selectionColor
@@ -607,10 +619,10 @@ private struct SidebarStoredKeyRow: View {
               .accessibilityLabel("Verified NIP-05")
           }
         }
-        Text(publicKey.accordionString(index: 8))
-          .font(.caption)
-          .foregroundColor(.secondary)
-          .lineLimit(1)
+        StoredKeyCaption(
+          access: keyAccess,
+          npub: publicKey.accordionString(index: 8)
+        )
       }
 
       Spacer()
@@ -634,8 +646,10 @@ private struct SidebarStoredKeyRow: View {
     userProfiles.first
   }
 
+  /// Who the key is. Whether it can sign is a separate fact, shown below, so it
+  /// stays visible for a named key too.
   private var displayName: String {
-    guard let name = userProfile?.name, name.isValidName() else { return keyKind }
+    guard let name = userProfile?.name, name.isValidName() else { return "Anonymous" }
     return name
   }
 

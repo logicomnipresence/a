@@ -294,6 +294,30 @@ final class MediaUploadProviderTests: XCTestCase {
     XCTAssertEqual(metadata.lud16, "alice@example.com")
   }
 
+  func testProfileMetadataRepublishesTheBannerItCannotEdit() throws {
+    let draft = NIP01.profileMetadata(
+      name: "alice",
+      about: "hello",
+      picture: "https://cdn.example.com/avatar.jpg",
+      banner: " https://cdn.example.com/banner.jpg ",
+      nip05: "alice@example.com"
+    )
+    let metadata = try JSONDecoder().decode(
+      NostrProfileMetadata.self,
+      from: XCTUnwrap(draft.content.data(using: .utf8))
+    )
+
+    XCTAssertEqual(draft.kind, .setMetadata)
+    XCTAssertEqual(metadata.banner, "https://cdn.example.com/banner.jpg")
+    XCTAssertEqual(metadata.picture, "https://cdn.example.com/avatar.jpg")
+  }
+
+  func testProfileMetadataWithoutABannerPublishesNoBannerKey() {
+    let draft = NIP01.profileMetadata(name: "alice", about: "", picture: nil, banner: "  ")
+
+    XCTAssertFalse(draft.content.contains("banner"))
+  }
+
   func testProfileImagePreparationUsesTheSmallerAvatarBudget() async throws {
     let sourceURL = FileManager.default.temporaryDirectory
       .appendingPathComponent(UUID().uuidString)
@@ -336,6 +360,110 @@ final class MediaUploadProviderTests: XCTestCase {
       prepared.uploadFile.byteCount,
       MediaUploadPolicy.maximumProfileImageByteCount
     )
+  }
+
+  func testProfileBannerKeepsMorePixelsThanAnAvatarWithinTheSameByteBudget() {
+    XCTAssertGreaterThan(
+      ProfileImageSlot.banner.optimizedLongEdge,
+      ProfileImageSlot.photo.optimizedLongEdge
+    )
+    XCTAssertEqual(
+      ProfileImageSlot.banner.maximumByteCount,
+      ProfileImageSlot.photo.maximumByteCount
+    )
+    // A banner spans the screen: enough pixels for a 3x display of it.
+    XCTAssertGreaterThanOrEqual(ProfileImageSlot.banner.optimizedLongEdge, 1_200)
+  }
+
+  func testProfileBannerPreparationUsesTheBannerEdgeAndBudget() async throws {
+    let sourceURL = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString)
+      .appendingPathExtension("jpg")
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    let image = UIGraphicsImageRenderer(size: CGSize(width: 4_096, height: 1_024), format: format)
+      .image { context in
+        UIColor.systemIndigo.setFill()
+        context.fill(CGRect(x: 0, y: 0, width: 4_096, height: 1_024))
+      }
+    try XCTUnwrap(image.jpegData(compressionQuality: 1)).write(to: sourceURL)
+    defer { try? FileManager.default.removeItem(at: sourceURL) }
+
+    let attachment = try ComposerAttachment(sourceURL: sourceURL, suggestedContentType: .jpeg)
+    let prepared = try await ComposerAttachmentProcessor.prepare(
+      attachment,
+      fullQuality: false,
+      maximumByteCount: ProfileImageSlot.banner.maximumByteCount,
+      optimizedImageLongEdge: ProfileImageSlot.banner.optimizedLongEdge
+    )
+    defer {
+      if let disposableURL = prepared.disposableURL {
+        ComposerAttachmentFileStore.remove(disposableURL)
+      }
+    }
+
+    let source = try XCTUnwrap(
+      CGImageSourceCreateWithURL(prepared.uploadFile.fileURL as CFURL, nil)
+    )
+    let properties = try XCTUnwrap(
+      CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+    )
+    let width = properties[kCGImagePropertyPixelWidth] as? Int ?? 0
+    let height = properties[kCGImagePropertyPixelHeight] as? Int ?? 0
+
+    XCTAssertLessThanOrEqual(max(width, height), ProfileImageSlot.banner.optimizedLongEdge)
+    XCTAssertGreaterThan(width, ProfileImageSlot.photo.optimizedLongEdge)
+    XCTAssertLessThanOrEqual(
+      prepared.uploadFile.byteCount,
+      ProfileImageSlot.banner.maximumByteCount
+    )
+  }
+
+  func testProfileImagePreviewIsDecodedNoLargerThanRequested() throws {
+    let sourceURL = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString)
+      .appendingPathExtension("jpg")
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    let image = UIGraphicsImageRenderer(size: CGSize(width: 3_000, height: 1_000), format: format)
+      .image { context in
+        UIColor.systemOrange.setFill()
+        context.fill(CGRect(x: 0, y: 0, width: 3_000, height: 1_000))
+      }
+    try XCTUnwrap(image.jpegData(compressionQuality: 0.8)).write(to: sourceURL)
+    defer { try? FileManager.default.removeItem(at: sourceURL) }
+
+    let preview = try XCTUnwrap(
+      ProfileImagePreview.decode(contentsOf: sourceURL, maximumPixelSize: 1_200)
+    )
+    let pixelWidth = preview.size.width * preview.scale
+    XCTAssertLessThanOrEqual(pixelWidth, 1_200)
+    XCTAssertEqual(preview.size.width / preview.size.height, 3, accuracy: 0.05)
+    XCTAssertNil(
+      ProfileImagePreview.decode(
+        contentsOf: sourceURL.appendingPathExtension("missing"),
+        maximumPixelSize: 1_200
+      )
+    )
+  }
+
+  func testProfileImageDraftReadsThePublishedAddress() {
+    var draft = ProfileImageDraft()
+    XCTAssertFalse(draft.hasImage)
+    XCTAssertNil(draft.url)
+
+    draft.address = "  https://cdn.example.com/banner.jpg \n"
+    XCTAssertEqual(draft.normalizedAddress, "https://cdn.example.com/banner.jpg")
+    XCTAssertEqual(draft.url?.absoluteString, "https://cdn.example.com/banner.jpg")
+    XCTAssertTrue(draft.hasImage)
+
+    // An address with no scheme is kept to publish unchanged but never loaded.
+    draft.address = "cdn.example.com/banner.jpg"
+    XCTAssertNil(draft.url)
+    XCTAssertTrue(draft.hasImage)
+
+    draft.address = "   "
+    XCTAssertFalse(draft.hasImage)
   }
 
   private func customProvider(id: String) -> FileCloudProvider {

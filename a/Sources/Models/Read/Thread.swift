@@ -219,6 +219,23 @@ struct ThreadItem: Identifiable, Hashable, Sendable {
     parent == nil
   }
 
+  /// The thread of the note this one answers, or nil for a root. A parent that
+  /// is the root itself opens as a plain root thread; any other parent keeps
+  /// this item's root and protocol so its own screen resolves the same
+  /// conversation.
+  var parentTarget: ThreadTarget? {
+    guard let parent else { return nil }
+    if parent.canonicalKey == root.canonicalKey {
+      return ThreadTarget(focused: parent)
+    }
+    return ThreadTarget(
+      focused: parent,
+      root: root,
+      commentProtocol: commentProtocol,
+      participantPublicKeys: participantPublicKeys
+    )
+  }
+
   init(
     id: String,
     reference: ThreadReference,
@@ -299,6 +316,82 @@ struct ThreadItem: Identifiable, Hashable, Sendable {
       sensitiveContentReason: textNote.sensitiveContentReason,
       rawEventJSON: nil
     )
+  }
+}
+
+/// What a feed row says about the conversation its note belongs to: the note it
+/// answers, as a thread to open, and that note's author. It is read from the
+/// note's own tags by the rules the thread screen uses, so showing it never
+/// fetches anything.
+struct ThreadReplyContext: Hashable, Sendable {
+  /// The note being answered.
+  let target: ThreadTarget
+  /// Its author, when the tags name a valid one.
+  let parentAuthorPublicKey: String?
+
+  /// Nil for a note that answers nothing.
+  init?(tags: [NostrTag]) {
+    let references = NIP10ThreadStrategy().references(in: tags)
+    guard let parent = references.parent else { return nil }
+
+    if let root = references.root, root.canonicalKey != parent.canonicalKey {
+      target = ThreadTarget(focused: parent, root: root, commentProtocol: .nip10)
+    } else {
+      target = ThreadTarget(focused: parent)
+    }
+    parentAuthorPublicKey = Self.normalizedPublicKey(parent.publicKey)
+  }
+
+  private static func normalizedPublicKey(_ value: String?) -> String? {
+    guard let value, value.count == 64 else { return nil }
+    let lowered = value.lowercased()
+    return lowered.allSatisfy(\.isHexDigit) ? lowered : nil
+  }
+}
+
+/// A reply that is already cached, reduced to what a summary of the replies under
+/// a comment needs.
+struct ThreadReplyStub: Hashable, Sendable {
+  let id: String
+  let publicKey: String
+  let createdAt: Date
+}
+
+/// A cached reply together with the key of the note it answers.
+struct ThreadStoredReply: Hashable, Sendable {
+  let parentKey: String
+  let reply: ThreadReplyStub
+}
+
+/// How many replies a comment has already received and who wrote the latest
+/// ones. It is computed only from events that are cached; building it never
+/// fetches, so it does not preload the replies of replies.
+struct ThreadReplySummary: Hashable, Sendable {
+  static let maximumParticipants = 3
+
+  let replyCount: Int
+  /// Distinct authors, the one who replied most recently first.
+  let participantPublicKeys: [String]
+
+  init?(replies: [ThreadReplyStub]) {
+    var knownIDs = Set<String>()
+    let unique = replies.filter { knownIDs.insert($0.id).inserted }
+    guard !unique.isEmpty else { return nil }
+
+    let newestFirst = unique.sorted { lhs, rhs in
+      lhs.createdAt == rhs.createdAt ? lhs.id > rhs.id : lhs.createdAt > rhs.createdAt
+    }
+    var knownAuthors = Set<String>()
+    var authors: [String] = []
+    for reply in newestFirst {
+      let author = reply.publicKey.lowercased()
+      guard knownAuthors.insert(author).inserted else { continue }
+      authors.append(author)
+      if authors.count == Self.maximumParticipants { break }
+    }
+
+    self.replyCount = unique.count
+    self.participantPublicKeys = authors
   }
 }
 
@@ -427,15 +520,9 @@ struct NIP10ThreadStrategy: ThreadProtocolStrategy {
       publicKey: event.publicKey,
       relayHints: []
     )
-    let eventTags = tags.filter {
-      $0.id.lowercased() == "e" && marker(in: $0) != "mention"
-    }
-    let markedRoot = eventTags.first { marker(in: $0) == "root" }
-    let markedReply = eventTags.first { marker(in: $0) == "reply" }
-    let rootTag = markedRoot ?? eventTags.first
-    let replyTag = markedReply ?? (eventTags.count > 1 ? eventTags.last : rootTag)
-    let root = rootTag.flatMap { eventReference(from: $0, kind: 1) } ?? reference
-    let parent = replyTag.flatMap { eventReference(from: $0, kind: 1) }
+    let threadReferences = self.references(in: tags)
+    let root = threadReferences.root ?? reference
+    let parent = threadReferences.parent
     let warning = ThreadProtocolStrategies.contentWarning(from: tags)
 
     return ThreadItem(
@@ -504,6 +591,23 @@ struct NIP10ThreadStrategy: ThreadProtocolStrategy {
       replyRelayHint: parentRelays.first,
       participantPublicKeys: target.participantPublicKeys,
       parseProfileMentions: parseProfileMentions
+    )
+  }
+
+  /// The root and the parent a note's `e` tags name, by NIP-10: marked tags
+  /// first, positional ones for older clients, mentions never. A note that
+  /// answers nothing has neither.
+  func references(in tags: [NostrTag]) -> (root: ThreadReference?, parent: ThreadReference?) {
+    let eventTags = tags.filter {
+      $0.id.lowercased() == "e" && marker(in: $0) != "mention"
+    }
+    let markedRoot = eventTags.first { marker(in: $0) == "root" }
+    let markedReply = eventTags.first { marker(in: $0) == "reply" }
+    let rootTag = markedRoot ?? eventTags.first
+    let replyTag = markedReply ?? (eventTags.count > 1 ? eventTags.last : rootTag)
+    return (
+      root: rootTag.flatMap { eventReference(from: $0, kind: 1) },
+      parent: replyTag.flatMap { eventReference(from: $0, kind: 1) }
     )
   }
 
@@ -787,6 +891,8 @@ final class ThreadRequest {
 protocol ThreadRepositoryProtocol: AnyObject {
   func cachedFocusedItem(for target: ThreadTarget) -> ThreadItem?
   func cachedReplies(for target: ThreadTarget, limit: Int) -> [ThreadItem]
+  /// One batched read of what is already cached under each reply. Never fetches.
+  func cachedReplySummaries(for replies: [ThreadItem]) -> [String: ThreadReplySummary]
   @MainActor func persistPublishedEvent(_ event: Event) -> ThreadItem?
 
   @discardableResult
@@ -813,6 +919,7 @@ struct ThreadProcessedRelayPage {
 
 final class NostrThreadRepository: ThreadRepositoryProtocol {
   private static let maximumCachedThreadEvents = 1_000
+  private static let maximumSummarizedReplies = 600
   private let nostrData: NostrData
   private let rawPageSize = 40
   private let maximumScansPerPage = 3
@@ -865,6 +972,73 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
         .sorted(by: Self.oldestItemFirst)
         .suffix(max(1, limit))
     )
+  }
+
+  func cachedReplySummaries(for replies: [ThreadItem]) -> [String: ThreadReplySummary] {
+    guard !replies.isEmpty else { return [:] }
+
+    let context = ModelContext(nostrData.modelContainer)
+    let parentKeys = Set(replies.map { $0.reference.canonicalKey })
+    var stored: [ThreadStoredReply] = []
+
+    var eventDescriptor = FetchDescriptor<RThreadEvent>(
+      predicate: #Predicate { parentKeys.contains($0.parentKey) },
+      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+    )
+    eventDescriptor.fetchLimit = Self.maximumSummarizedReplies
+    for event in (try? context.fetch(eventDescriptor)) ?? [] {
+      guard let item = event.threadItem() else { continue }
+      stored.append(
+        ThreadStoredReply(
+          parentKey: event.parentKey,
+          reply: ThreadReplyStub(id: item.id, publicKey: item.publicKey, createdAt: item.createdAt)
+        )
+      )
+    }
+
+    let noteParentIDs = Set(
+      replies
+        .filter { $0.commentProtocol == .nip10 }
+        .compactMap { $0.reference.eventID }
+    )
+    if !noteParentIDs.isEmpty {
+      var noteDescriptor = FetchDescriptor<RTextNote>(
+        predicate: #Predicate { noteParentIDs.contains($0.replyEventId) },
+        sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+      )
+      noteDescriptor.fetchLimit = Self.maximumSummarizedReplies
+      for note in (try? context.fetch(noteDescriptor)) ?? [] {
+        stored.append(
+          ThreadStoredReply(
+            parentKey: "e:\(note.replyEventId)",
+            reply: ThreadReplyStub(
+              id: note.eventId,
+              publicKey: note.publicKey,
+              createdAt: note.createdAt
+            )
+          )
+        )
+      }
+    }
+
+    return Self.replySummaries(for: replies, stored: stored)
+  }
+
+  /// Groups cached replies under the comment they answer. Comments nobody has
+  /// answered, as far as the cache knows, get no entry.
+  static func replySummaries(
+    for replies: [ThreadItem],
+    stored: [ThreadStoredReply]
+  ) -> [String: ThreadReplySummary] {
+    let grouped = Dictionary(grouping: stored) { $0.parentKey }
+    var summaries: [String: ThreadReplySummary] = [:]
+    for reply in replies {
+      let group = grouped[reply.reference.canonicalKey] ?? []
+      if let summary = ThreadReplySummary(replies: group.map(\.reply)) {
+        summaries[reply.id] = summary
+      }
+    }
+    return summaries
   }
 
   @MainActor func persistPublishedEvent(_ event: Event) -> ThreadItem? {
@@ -1197,7 +1371,17 @@ final class ThreadController: ObservableObject {
   @Published private(set) var isLoadingOlderReplies = false
   @Published private(set) var hasReachedReplyEnd = false
   @Published private(set) var errorMessage: String?
+  /// The notes this one answers, oldest first: at most `maximumAncestors`
+  /// of them, resolved from the cache first.
+  @Published private(set) var ancestors: [ThreadItem] = []
+  /// Where "show earlier" leads: the note above the oldest ancestor shown, or
+  /// above the focused note while none could be resolved. Nil for a root.
+  @Published private(set) var earlierTarget: ThreadTarget?
+  @Published private(set) var isLoadingAncestors = false
+  /// For each visible reply, what is already cached under it, by reply ID.
+  @Published private(set) var replySummaries: [String: ThreadReplySummary] = [:]
 
+  static let maximumAncestors = 3
   let pageSize = 10
   private var cursor: ThreadCursor?
   private var visibleIDs = Set<String>()
@@ -1207,6 +1391,9 @@ final class ThreadController: ObservableObject {
   private var isFetchingInitialReplies = false
   private var focusedRequest: ThreadRequest?
   private var replyRequest: ThreadRequest?
+  private var ancestorRequest: ThreadRequest?
+  private var ancestorGeneration = 0
+  private var ancestorsResolvedFor: String?
   private var repository: ThreadRepositoryProtocol?
   private var didStart = false
 
@@ -1225,6 +1412,9 @@ final class ThreadController: ObservableObject {
       if focusedItem == nil {
         loadFocusedItemIfNeeded(force: true)
       }
+      if let focusedItem {
+        resolveAncestors(from: focusedItem)
+      }
       if directReplies.isEmpty {
         loadInitialReplies(force: true)
       }
@@ -1236,6 +1426,7 @@ final class ThreadController: ObservableObject {
     focusedItem = repository.cachedFocusedItem(for: target)
     if let focusedItem {
       _ = refineTarget(using: focusedItem)
+      resolveAncestors(from: focusedItem)
     }
 
     appendInitial(repository.cachedReplies(for: target, limit: pageSize))
@@ -1303,8 +1494,15 @@ final class ThreadController: ObservableObject {
   func cancel() {
     focusedRequest?.cancel()
     replyRequest?.cancel()
+    ancestorRequest?.cancel()
     focusedRequest = nil
     replyRequest = nil
+    ancestorRequest = nil
+    ancestorGeneration += 1
+    if isLoadingAncestors {
+      isLoadingAncestors = false
+      ancestorsResolvedFor = nil
+    }
     isLoadingFocusedItem = false
     isLoadingInitialReplies = false
     isLoadingOlderReplies = false
@@ -1327,6 +1525,7 @@ final class ThreadController: ObservableObject {
         case .success(let item):
           if let item {
             self.focusedItem = item
+            self.resolveAncestors(from: item)
             if self.refineTarget(using: item) {
               self.replyRequest?.cancel()
               self.replyRequest = nil
@@ -1379,6 +1578,7 @@ final class ThreadController: ObservableObject {
         prepareOlderReplies(page.items)
       }
       updateReplyEndState()
+      refreshReplySummaries()
     case .failure(let error):
       errorMessage = error.localizedDescription
     }
@@ -1405,6 +1605,7 @@ final class ThreadController: ObservableObject {
 
     visibleIDs.formUnion(additions.map(\.id))
     directReplies.append(contentsOf: additions)
+    refreshReplySummaries()
   }
 
   private func prepareOlderReplies(_ items: [ThreadItem]) {
@@ -1442,6 +1643,7 @@ final class ThreadController: ObservableObject {
 
     if presentedCount > 0 {
       directReplies = replies
+      refreshReplySummaries()
     }
     updateReplyEndState()
     return presentedCount > 0
@@ -1460,10 +1662,110 @@ final class ThreadController: ObservableObject {
     bufferedReplyIDs.removeAll()
     didReachReplyRepositoryEnd = false
     hasReachedReplyEnd = false
+    replySummaries = [:]
   }
 
   private func updateReplyEndState() {
     hasReachedReplyEnd = didReachReplyRepositoryEnd && olderReplyBuffer.isEmpty
+  }
+
+  /// Replies persisted while the page was being fetched are descendants of the
+  /// visible replies; reading them back is what lets a comment say how many
+  /// replies it already has. The read never reaches the network.
+  private func refreshReplySummaries() {
+    guard let repository else { return }
+    let summaries = repository.cachedReplySummaries(for: directReplies)
+    if summaries != replySummaries {
+      replySummaries = summaries
+    }
+  }
+
+  /// Walks up from the focused note through the cache. Only the one parent the
+  /// cache lacks is asked of the relays, and the walk continues from it.
+  private func resolveAncestors(from item: ThreadItem, force: Bool = false) {
+    guard let repository, force || ancestorsResolvedFor != item.id else { return }
+
+    ancestorsResolvedFor = item.id
+    ancestorRequest?.cancel()
+    ancestorRequest = nil
+    ancestorGeneration += 1
+    extendAncestors(
+      from: item,
+      resolved: [],
+      generation: ancestorGeneration,
+      repository: repository
+    )
+  }
+
+  private func extendAncestors(
+    from focused: ThreadItem,
+    resolved: [ThreadItem],
+    generation: Int,
+    repository: ThreadRepositoryProtocol
+  ) {
+    var chain = resolved
+    var oldest = chain.last ?? focused
+
+    while chain.count < Self.maximumAncestors,
+      let parentTarget = oldest.parentTarget,
+      let cached = repository.cachedFocusedItem(for: parentTarget),
+      Self.isNewAncestor(cached, focused: focused, chain: chain)
+    {
+      chain.append(cached)
+      oldest = cached
+    }
+
+    publishAncestors(chain, oldest: oldest)
+
+    guard chain.count < Self.maximumAncestors,
+      let parentTarget = oldest.parentTarget,
+      parentTarget.focused.eventID != nil
+    else {
+      isLoadingAncestors = false
+      return
+    }
+
+    let resolvedChain = chain
+    isLoadingAncestors = true
+    ancestorRequest = repository.fetchFocusedItem(for: parentTarget) { [weak self] result in
+      DispatchQueue.main.async {
+        guard let self, self.ancestorGeneration == generation else { return }
+        self.ancestorRequest = nil
+        guard case .success(let fetched?) = result,
+          Self.isNewAncestor(fetched, focused: focused, chain: resolvedChain)
+        else {
+          self.isLoadingAncestors = false
+          return
+        }
+        self.extendAncestors(
+          from: focused,
+          resolved: resolvedChain + [fetched],
+          generation: generation,
+          repository: repository
+        )
+      }
+    }
+  }
+
+  private func publishAncestors(_ chain: [ThreadItem], oldest: ThreadItem) {
+    let ordered = Array(chain.reversed())
+    if ancestors != ordered {
+      ancestors = ordered
+    }
+    let earlier = oldest.parentTarget
+    if earlierTarget != earlier {
+      earlierTarget = earlier
+    }
+  }
+
+  /// A parent that points back at the focused note or at an ancestor already
+  /// found would otherwise repeat forever.
+  private static func isNewAncestor(
+    _ candidate: ThreadItem,
+    focused: ThreadItem,
+    chain: [ThreadItem]
+  ) -> Bool {
+    candidate.id != focused.id && !chain.contains { $0.id == candidate.id }
   }
 
   private static func newestReplyFirst(_ lhs: ThreadItem, _ rhs: ThreadItem) -> Bool {

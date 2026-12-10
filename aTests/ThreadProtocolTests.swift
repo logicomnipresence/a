@@ -481,6 +481,158 @@ final class ThreadControllerTests: XCTestCase {
     XCTAssertEqual(repository.cancelCount, 2)
   }
 
+  func testControllerResolvesCachedAncestorsOldestFirstWithoutAskingRelays() {
+    let chain = makeThreadChain(["root", "a", "b", "focused"])
+    let repository = ThreadRepositorySpy()
+    chain.forEach { repository.cachedItems[$0.id] = $0 }
+    let controller = ThreadController(target: chain[3].target)
+
+    controller.start(repository: repository)
+
+    XCTAssertEqual(controller.ancestors.map(\.id), ["root", "a", "b"])
+    XCTAssertNil(controller.earlierTarget)
+    XCTAssertFalse(controller.isLoadingAncestors)
+    XCTAssertTrue(repository.focusedFetchTargets.isEmpty)
+  }
+
+  func testControllerShowsOnlyTheNearestAncestorsAndLeadsToTheNoteAboveThem() {
+    let chain = makeThreadChain(["root", "a", "b", "c", "d", "focused"])
+    let repository = ThreadRepositorySpy()
+    chain.forEach { repository.cachedItems[$0.id] = $0 }
+    let controller = ThreadController(target: chain[5].target)
+
+    controller.start(repository: repository)
+
+    XCTAssertEqual(controller.ancestors.map(\.id), ["b", "c", "d"])
+    XCTAssertEqual(controller.earlierTarget?.focused.eventID, "a")
+    XCTAssertEqual(controller.earlierTarget?.root.eventID, "root")
+    XCTAssertFalse(controller.isLoadingAncestors)
+    XCTAssertTrue(repository.focusedFetchTargets.isEmpty)
+  }
+
+  func testControllerAsksRelaysOnlyForTheParentTheCacheLacksAndKeepsWalkingUp() async {
+    let chain = makeThreadChain(["root", "a", "focused"])
+    let repository = ThreadRepositorySpy()
+    repository.cachedItems["root"] = chain[0]
+    repository.cachedItems["focused"] = chain[2]
+    let controller = ThreadController(target: chain[2].target)
+
+    controller.start(repository: repository)
+
+    XCTAssertTrue(controller.isLoadingAncestors)
+    XCTAssertTrue(controller.ancestors.isEmpty)
+    XCTAssertEqual(repository.focusedFetchTargets.map { $0.focused.eventID }, ["a"])
+
+    repository.completeFocused(with: chain[1])
+    await settle()
+
+    XCTAssertEqual(controller.ancestors.map(\.id), ["root", "a"])
+    XCTAssertNil(controller.earlierTarget)
+    XCTAssertFalse(controller.isLoadingAncestors)
+    XCTAssertEqual(repository.focusedFetchTargets.count, 1)
+  }
+
+  func testControllerLeadsToTheUnresolvedParentWhenRelaysDoNotReturnIt() async {
+    let chain = makeThreadChain(["root", "a", "focused"])
+    let repository = ThreadRepositorySpy()
+    repository.cachedItems["focused"] = chain[2]
+    let controller = ThreadController(target: chain[2].target)
+
+    controller.start(repository: repository)
+    repository.completeFocused(with: nil)
+    await settle()
+
+    XCTAssertTrue(controller.ancestors.isEmpty)
+    XCTAssertFalse(controller.isLoadingAncestors)
+    XCTAssertEqual(controller.earlierTarget?.focused.eventID, "a")
+  }
+
+  func testControllerDoesNotLoopOnAParentThatPointsBackAtTheFocusedNote() async {
+    let reference = ThreadReference.event(id: "loop", kind: 1, publicKey: "author", relayHints: [])
+    let looping = ThreadItem(
+      id: "loop",
+      reference: reference,
+      root: ThreadReference.event(id: "root", kind: 1, publicKey: "author", relayHints: []),
+      parent: reference,
+      commentProtocol: .nip10,
+      publicKey: "author",
+      kind: 1,
+      createdAt: Date(timeIntervalSince1970: 1),
+      content: "loop",
+      tags: [],
+      participantPublicKeys: [],
+      isSensitiveContent: false,
+      sensitiveContentReason: "",
+      rawEventJSON: nil
+    )
+    let repository = ThreadRepositorySpy()
+    repository.cachedItems["loop"] = looping
+    let controller = ThreadController(target: looping.target)
+
+    controller.start(repository: repository)
+    repository.completeFocused(with: looping)
+    await settle()
+
+    XCTAssertTrue(controller.ancestors.isEmpty)
+    XCTAssertFalse(controller.isLoadingAncestors)
+    XCTAssertEqual(repository.focusedFetchTargets.count, 1)
+  }
+
+  func testControllerDropsAnAncestorLookupThatFinishesAfterCancellationAndResumesOnReturn() async {
+    let chain = makeThreadChain(["root", "a", "focused"])
+    let repository = ThreadRepositorySpy()
+    repository.cachedItems["root"] = chain[0]
+    repository.cachedItems["focused"] = chain[2]
+    let controller = ThreadController(target: chain[2].target)
+
+    controller.start(repository: repository)
+    controller.cancel()
+    XCTAssertFalse(controller.isLoadingAncestors)
+    XCTAssertEqual(repository.cancelCount, 2)
+
+    repository.completeFocused(with: chain[1])
+    await settle()
+    XCTAssertTrue(controller.ancestors.isEmpty)
+
+    controller.start(repository: repository)
+    XCTAssertTrue(controller.isLoadingAncestors)
+    XCTAssertEqual(repository.focusedFetchTargets.map { $0.focused.eventID }, ["a", "a"])
+  }
+
+  func testControllerPublishesCachedReplySummariesForVisibleReplies() async {
+    let target = ThreadTarget(
+      focused: .event(id: "root", kind: 1, publicKey: "author", relayHints: [])
+    )
+    let repository = ThreadRepositorySpy()
+    let summary = ThreadReplySummary(
+      replies: [
+        ThreadReplyStub(id: "deep", publicKey: "bb", createdAt: Date(timeIntervalSince1970: 5))
+      ]
+    )
+    repository.summaries = ["first": summary!]
+    let controller = ThreadController(target: target)
+
+    controller.start(repository: repository)
+    XCTAssertTrue(controller.replySummaries.isEmpty)
+
+    repository.completeReplies(
+      with: ThreadPage(
+        items: [makeItem(id: "first", createdAt: 30, target: target)],
+        cursor: ThreadCursor(until: 29),
+        exhausted: true
+      )
+    )
+    await settle()
+
+    XCTAssertEqual(controller.replySummaries["first"]?.replyCount, 1)
+    XCTAssertEqual(controller.replySummaries["first"]?.participantPublicKeys, ["bb"])
+  }
+
+  private func settle() async {
+    await Task.yield()
+    await Task.yield()
+  }
+
   private func makeItem(
     id: String,
     createdAt timestamp: TimeInterval = 1,
@@ -511,13 +663,213 @@ final class ThreadControllerTests: XCTestCase {
   }
 }
 
+/// A conversation from its root down to the last id, each note answering the one
+/// before it. Every note shares the root, as NIP-10 replies do.
+private func makeThreadChain(_ ids: [String]) -> [ThreadItem] {
+  func reference(_ id: String) -> ThreadReference {
+    .event(id: id, kind: 1, publicKey: "author", relayHints: [])
+  }
+
+  return ids.enumerated().map { index, id in
+    ThreadItem(
+      id: id,
+      reference: reference(id),
+      root: reference(ids[0]),
+      parent: index == 0 ? nil : reference(ids[index - 1]),
+      commentProtocol: .nip10,
+      publicKey: "author",
+      kind: 1,
+      createdAt: Date(timeIntervalSince1970: TimeInterval(index)),
+      content: id,
+      tags: [],
+      participantPublicKeys: [],
+      isSensitiveContent: false,
+      sensitiveContentReason: "",
+      rawEventJSON: nil
+    )
+  }
+}
+
+final class ThreadConversationContextTests: XCTestCase {
+  func testRootHasNoParentTarget() {
+    XCTAssertNil(makeThreadChain(["root"])[0].parentTarget)
+  }
+
+  func testParentOfADirectReplyOpensAsThePlainRootThread() {
+    let reply = makeThreadChain(["root", "reply"])[1]
+
+    let target = reply.parentTarget
+
+    XCTAssertEqual(target?.focused.canonicalKey, "e:root")
+    XCTAssertEqual(target?.root.canonicalKey, "e:root")
+    XCTAssertEqual(target?.commentProtocol, .nip10)
+  }
+
+  func testParentOfANestedReplyKeepsTheRootAndProtocol() {
+    let reply = makeThreadChain(["root", "a", "b"])[2]
+
+    let target = reply.parentTarget
+
+    XCTAssertEqual(target?.focused.canonicalKey, "e:a")
+    XCTAssertEqual(target?.root.canonicalKey, "e:root")
+    XCTAssertEqual(target?.commentProtocol, .nip10)
+  }
+
+  func testNoteWithoutReplyTagsHasNoReplyContext() {
+    XCTAssertNil(ThreadReplyContext(tags: []))
+    XCTAssertNil(
+      ThreadReplyContext(
+        tags: [NostrTag(id: "p", values: [String(repeating: "a", count: 64)])]
+      )
+    )
+  }
+
+  func testMentionedNoteIsNotAReplyContext() {
+    XCTAssertNil(
+      ThreadReplyContext(tags: [NostrTag(id: "e", values: ["quoted", "", "mention"])])
+    )
+  }
+
+  func testDirectReplyContextPointsAtTheRootAndNamesItsAuthor() {
+    let author = String(repeating: "a", count: 64)
+
+    let context = ThreadReplyContext(
+      tags: [NostrTag(id: "e", values: ["root", "", "root", author])]
+    )
+
+    XCTAssertEqual(context?.target.focused.canonicalKey, "e:root")
+    XCTAssertEqual(context?.target.root.canonicalKey, "e:root")
+    XCTAssertEqual(context?.parentAuthorPublicKey, author)
+  }
+
+  func testNestedReplyContextPointsAtTheParentAndKeepsTheRoot() {
+    let rootAuthor = String(repeating: "b", count: 64)
+    let parentAuthor = String(repeating: "c", count: 64)
+
+    let context = ThreadReplyContext(
+      tags: [
+        NostrTag(id: "e", values: ["root", "", "root", rootAuthor]),
+        NostrTag(id: "e", values: ["parent", "", "reply", parentAuthor]),
+      ]
+    )
+
+    XCTAssertEqual(context?.target.focused.canonicalKey, "e:parent")
+    XCTAssertEqual(context?.target.root.canonicalKey, "e:root")
+    XCTAssertEqual(context?.target.commentProtocol, .nip10)
+    XCTAssertEqual(context?.parentAuthorPublicKey, parentAuthor)
+  }
+
+  func testPositionalTagsOfOlderClientsAnswerTheLastNote() {
+    let context = ThreadReplyContext(
+      tags: [
+        NostrTag(id: "e", values: ["first"]),
+        NostrTag(id: "e", values: ["second"]),
+      ]
+    )
+
+    XCTAssertEqual(context?.target.focused.canonicalKey, "e:second")
+    XCTAssertEqual(context?.target.root.canonicalKey, "e:first")
+    XCTAssertNil(context?.parentAuthorPublicKey)
+  }
+
+  func testReplyContextAuthorIsNormalizedOrDropped() {
+    let upper = String(repeating: "AB", count: 32)
+
+    XCTAssertEqual(
+      ThreadReplyContext(tags: [NostrTag(id: "e", values: ["root", "", "root", upper])])?
+        .parentAuthorPublicKey,
+      upper.lowercased()
+    )
+    XCTAssertNil(
+      ThreadReplyContext(tags: [NostrTag(id: "e", values: ["root", "", "root", "abc"])])?
+        .parentAuthorPublicKey
+    )
+    XCTAssertNil(
+      ThreadReplyContext(tags: [NostrTag(id: "e", values: ["root", "", "root", "not hex!"])])?
+        .parentAuthorPublicKey
+    )
+  }
+
+  func testSummaryCountsUniqueRepliesAndListsTheNewestAuthorsFirst() {
+    let summary = ThreadReplySummary(
+      replies: [
+        ThreadReplyStub(id: "1", publicKey: "AA", createdAt: Date(timeIntervalSince1970: 10)),
+        ThreadReplyStub(id: "2", publicKey: "bb", createdAt: Date(timeIntervalSince1970: 30)),
+        ThreadReplyStub(id: "3", publicKey: "aa", createdAt: Date(timeIntervalSince1970: 20)),
+        ThreadReplyStub(id: "2", publicKey: "bb", createdAt: Date(timeIntervalSince1970: 30)),
+      ]
+    )
+
+    XCTAssertEqual(summary?.replyCount, 3)
+    XCTAssertEqual(summary?.participantPublicKeys, ["bb", "aa"])
+  }
+
+  func testSummaryNamesAtMostTheThreeMostRecentDistinctAuthors() {
+    let authors = ["a1", "b2", "c3", "d4", "e5"]
+    let summary = ThreadReplySummary(
+      replies: authors.enumerated().map { index, author in
+        ThreadReplyStub(
+          id: "reply-\(index)",
+          publicKey: author,
+          createdAt: Date(timeIntervalSince1970: TimeInterval(index))
+        )
+      }
+    )
+
+    XCTAssertEqual(summary?.replyCount, 5)
+    XCTAssertEqual(summary?.participantPublicKeys, ["e5", "d4", "c3"])
+  }
+
+  func testSummaryIsAbsentWhenNothingIsCachedUnderTheReply() {
+    XCTAssertNil(ThreadReplySummary(replies: []))
+  }
+
+  func testRepositoryGroupsCachedRepliesUnderTheCommentTheyAnswer() {
+    let comments = makeThreadChain(["root", "first", "second"]).dropFirst().map { $0 }
+    let stored = [
+      ThreadStoredReply(
+        parentKey: "e:first",
+        reply: ThreadReplyStub(id: "x", publicKey: "aa", createdAt: Date(timeIntervalSince1970: 5))
+      ),
+      ThreadStoredReply(
+        parentKey: "e:first",
+        reply: ThreadReplyStub(id: "y", publicKey: "bb", createdAt: Date(timeIntervalSince1970: 6))
+      ),
+      ThreadStoredReply(
+        parentKey: "e:first",
+        reply: ThreadReplyStub(id: "x", publicKey: "aa", createdAt: Date(timeIntervalSince1970: 5))
+      ),
+      ThreadStoredReply(
+        parentKey: "e:elsewhere",
+        reply: ThreadReplyStub(id: "z", publicKey: "cc", createdAt: Date(timeIntervalSince1970: 7))
+      ),
+    ]
+
+    let summaries = NostrThreadRepository.replySummaries(for: comments, stored: stored)
+
+    XCTAssertEqual(Set(summaries.keys), ["first"])
+    XCTAssertEqual(summaries["first"]?.replyCount, 2)
+    XCTAssertEqual(summaries["first"]?.participantPublicKeys, ["bb", "aa"])
+  }
+}
+
 private final class ThreadRepositorySpy: ThreadRepositoryProtocol {
   private(set) var replyFetchCount = 0
   private(set) var cancelCount = 0
+  private(set) var focusedFetchTargets: [ThreadTarget] = []
+  /// What the cache holds, by event ID.
+  var cachedItems: [String: ThreadItem] = [:]
+  var summaries: [String: ThreadReplySummary] = [:]
   private var replyCompletions: [(Result<ThreadPage<ThreadItem>, Error>) -> Void] = []
+  private var focusedCompletions: [(Result<ThreadItem?, Error>) -> Void] = []
 
-  func cachedFocusedItem(for target: ThreadTarget) -> ThreadItem? { nil }
+  func cachedFocusedItem(for target: ThreadTarget) -> ThreadItem? {
+    target.focused.eventID.flatMap { cachedItems[$0] }
+  }
   func cachedReplies(for target: ThreadTarget, limit: Int) -> [ThreadItem] { [] }
+  func cachedReplySummaries(for replies: [ThreadItem]) -> [String: ThreadReplySummary] {
+    summaries
+  }
 
   @MainActor
   func persistPublishedEvent(_ event: Event) -> ThreadItem? { nil }
@@ -526,7 +878,9 @@ private final class ThreadRepositorySpy: ThreadRepositoryProtocol {
     for target: ThreadTarget,
     completion: @escaping (Result<ThreadItem?, Error>) -> Void
   ) -> ThreadRequest {
-    ThreadRequest { [weak self] in self?.cancelCount += 1 }
+    focusedFetchTargets.append(target)
+    focusedCompletions.append(completion)
+    return ThreadRequest { [weak self] in self?.cancelCount += 1 }
   }
 
   func fetchReplyPage(
@@ -542,6 +896,10 @@ private final class ThreadRepositorySpy: ThreadRepositoryProtocol {
 
   func completeReplies(with page: ThreadPage<ThreadItem>) {
     replyCompletions.removeFirst()(.success(page))
+  }
+
+  func completeFocused(with item: ThreadItem?) {
+    focusedCompletions.removeFirst()(.success(item))
   }
 }
 
