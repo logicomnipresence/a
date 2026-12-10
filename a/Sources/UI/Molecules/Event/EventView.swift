@@ -23,6 +23,9 @@ struct EventViewModel: Identifiable, Hashable {
   let profileAvatarURL: URL?
   let repost: FeedRepost?
   let threadTarget: ThreadTarget
+  /// Set only for rows that show it, the feed and profile lists; thread
+  /// screens already show the conversation itself.
+  let replyContext: ThreadReplyContext?
 
   func contentPresentation(hideGeneralWarnings: Bool) -> ContentPresentationDecision {
     ContentSafetyPolicy.presentationDecision(
@@ -45,7 +48,8 @@ struct EventViewModel: Identifiable, Hashable {
     profileName: String? = nil,
     profileAvatarURL: URL? = nil,
     repost: FeedRepost? = nil,
-    threadTarget: ThreadTarget? = nil
+    threadTarget: ThreadTarget? = nil,
+    replyContext: ThreadReplyContext? = nil
   ) {
     self.id = id
     self.pubkey = pubkey
@@ -65,6 +69,7 @@ struct EventViewModel: Identifiable, Hashable {
       relayHints: []
     )
     self.threadTarget = threadTarget ?? ThreadTarget(focused: reference)
+    self.replyContext = replyContext
   }
 
   init(feedItem: FeedItem) {
@@ -77,7 +82,8 @@ struct EventViewModel: Identifiable, Hashable {
       kind: 1,
       isSensitiveContent: feedItem.isSensitiveContent,
       sensitiveContentReason: feedItem.sensitiveContentReason,
-      repost: feedItem.repost
+      repost: feedItem.repost,
+      replyContext: ThreadReplyContext(tags: feedItem.tags)
     )
   }
 
@@ -107,7 +113,14 @@ enum EventViewLayout {
 }
 
 enum EventCardLayoutMetrics {
+  /// The column the author's avatar sits in, to the left of the content.
+  static let avatarColumnWidth: CGFloat = 48
+  static let avatarSize: CGFloat = 44
   static let avatarContentSpacing: CGFloat = 2
+
+  /// Where the content column starts: the author's name and the post's text
+  /// begin here, and so does the repost line above them.
+  static var contentLeadingInset: CGFloat { avatarColumnWidth + avatarContentSpacing }
 }
 
 private enum EventPublicationTime {
@@ -229,10 +242,14 @@ private struct EventCardSurface<ActionsMenu: View, Content: View>: View {
         Circle()
           .fill(Color.primary.opacity(0.001))
 
-        AvatarView(publicKey: event.pubkey, url: profileAvatarURL, size: 44)
+        AvatarView(
+          publicKey: event.pubkey,
+          url: profileAvatarURL,
+          size: EventCardLayoutMetrics.avatarSize
+        )
           .allowsHitTesting(false)
       }
-      .frame(width: 48, height: 48)
+      .frame(width: EventCardLayoutMetrics.avatarColumnWidth, height: 48)
       .contentShape(Circle())
     }
     .buttonStyle(.plain)
@@ -302,8 +319,16 @@ private struct EventCardSurface<ActionsMenu: View, Content: View>: View {
     }
   }
 
+  /// One line above the card, on the content column's left edge, the one the
+  /// author's name and the text share: the repost mark, the reposter's avatar,
+  /// then who reposted.
   private func repostLegendContent(_ repost: FeedRepost) -> some View {
     HStack(alignment: .center, spacing: 6) {
+      Image(systemName: "arrow.2.squarepath")
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(.secondary)
+        .accessibilityHidden(true)
+
       AvatarView(publicKey: repost.publicKey, url: reposterAvatarURL, size: 18)
 
       HStack(alignment: .center, spacing: 5) {
@@ -327,7 +352,7 @@ private struct EventCardSurface<ActionsMenu: View, Content: View>: View {
           .lineLimit(1)
       }
     }
-    .padding(.leading, 60)
+    .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
     .contentShape(Rectangle())
   }
 
@@ -464,6 +489,8 @@ struct FeedEventSupplement: Hashable {
   let isCommentedBySelectedKey: Bool
   let isRepostedBySelectedKey: Bool
   let isZappedBySelectedKey: Bool
+  /// The author of the note this one answers, when the row says so.
+  var replyParentProfile: FeedProfileSnapshot? = nil
 }
 
 struct ZapSenderSummary: Hashable, Identifiable {
@@ -557,6 +584,36 @@ struct FeedEventView: View, Equatable {
     self.presentation = EventRenderCache.shared.rendered(for: event)
   }
 
+  /// "Replying to <name>" for a note that answers another. It names the author
+  /// of the note being answered and opens that conversation; the parent's text
+  /// is never fetched for the feed.
+  @ViewBuilder
+  private var replyContextLine: some View {
+    if let context = event.replyContext {
+      Button {
+        navigation.push(.thread(target: context.target))
+      } label: {
+        Label(replyContextTitle(for: context), systemImage: "arrow.turn.up.left")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+          .lineLimit(1)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .accessibilityHint("Opens the conversation")
+    }
+  }
+
+  private func replyContextTitle(for context: ThreadReplyContext) -> String {
+    guard let publicKey = context.parentAuthorPublicKey else { return "Replying to a note" }
+    if let name = supplement?.replyParentProfile?.name, name.isValidName() {
+      return "Replying to \(name)"
+    }
+    let label = (bech32_pubkey(publicKey) ?? publicKey).accordionString(index: 10)
+    return "Replying to \(label)"
+  }
+
   static func == (lhs: FeedEventView, rhs: FeedEventView) -> Bool {
     lhs.event == rhs.event
       && lhs.supplement == rhs.supplement
@@ -582,6 +639,7 @@ struct FeedEventView: View, Equatable {
         eventActionsMenu
       },
       content: {
+        replyContextLine
         eventContentAndActions
       }
     )
@@ -1788,6 +1846,9 @@ struct EventView: View {
   // LAUNCH OBJECTS TO OBSERVE
   let event: EventViewModel
   var onInteractionRequiresKey: (() -> Void)?
+  /// What the comment button does instead of opening this note's thread, for a
+  /// screen that already is that thread and has its own place to reply.
+  private let onComment: (() -> Void)?
   private let layout: EventViewLayout
   private let presentation: EventPresentationModel
   @Query private var reactions: [RReaction]
@@ -1824,22 +1885,26 @@ struct EventView: View {
   init(
     threadItem: ThreadItem,
     layout: EventViewLayout = .standard,
-    onInteractionRequiresKey: (() -> Void)? = nil
+    onInteractionRequiresKey: (() -> Void)? = nil,
+    onComment: (() -> Void)? = nil
   ) {
     self.init(
       event: EventViewModel(threadItem: threadItem),
       onInteractionRequiresKey: onInteractionRequiresKey,
-      layout: layout
+      layout: layout,
+      onComment: onComment
     )
   }
 
   private init(
     event: EventViewModel,
     onInteractionRequiresKey: (() -> Void)? = nil,
-    layout: EventViewLayout = .standard
+    layout: EventViewLayout = .standard,
+    onComment: (() -> Void)? = nil
   ) {
     self.event = event
     self.onInteractionRequiresKey = onInteractionRequiresKey
+    self.onComment = onComment
     self.layout = layout
     self.presentation = EventRenderCache.shared.rendered(for: event)
 
@@ -2283,7 +2348,11 @@ struct EventView: View {
   @ViewBuilder
   private var commentControl: some View {
     Button {
-      navigation.push(.thread(target: event.threadTarget))
+      if let onComment {
+        onComment()
+      } else {
+        navigation.push(.thread(target: event.threadTarget))
+      }
     } label: {
       EventCountIconLabel(
         systemImage: "bubble.left",
@@ -2296,6 +2365,7 @@ struct EventView: View {
     .buttonStyle(.plain)
     .accessibilityLabel(isCommentedByCurrentUser ? "Commented" : "Comments")
     .accessibilityValue("\(commentCount) comments")
+    .accessibilityHint(onComment == nil ? "Opens the thread" : "Writes a reply")
   }
 
   @ViewBuilder
@@ -4254,6 +4324,8 @@ private struct EventEmbeddedReferences: View {
         EventReferencePreview(reference: reference, sourceEventID: sourceEventID)
       case .article(let reference):
         ArticleReferencePreview(reference: reference)
+      case .address(let reference):
+        AddressableReferencePreview(reference: reference)
       case .youTube, .image, .video, .link:
         EmptyView()
       }
@@ -4598,12 +4670,12 @@ struct EventPresentationModel {
   /// Compatibility for callers that intentionally render only one reference.
   var eventReference: NostrEventReference? { eventReferences.first }
 
-  /// The embeds that render as a card of their own (a quoted event or an
-  /// article), in the order the parser found them.
+  /// The embeds that render as a card of their own (a quoted event, an
+  /// article or another addressable event), in the order the parser found them.
   var referenceEmbeds: [EventContentEmbed] {
     embeds.filter {
       switch $0 {
-      case .event, .article: return true
+      case .event, .article, .address: return true
       case .youTube, .image, .video, .link: return false
       }
     }

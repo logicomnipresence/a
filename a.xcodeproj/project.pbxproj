@@ -208,7 +208,6 @@
 		14CDB26F2A046378003D6787 /* RegisterView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 14CDB1CC2A046377003D6787 /* RegisterView.swift */; };
 		14CDB2712A046378003D6787 /* ProfileView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 14CDB1CF2A046377003D6787 /* ProfileView.swift */; };
 		14CDB2722A046378003D6787 /* ProfileDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 14CDB1D02A046377003D6787 /* ProfileDetailView.swift */; };
-		14CDB2742A046378003D6787 /* WalletListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 14CDB1D32A046377003D6787 /* WalletListView.swift */; };
 		14CDB2762A046378003D6787 /* FollowingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 14CDB1D62A046377003D6787 /* FollowingView.swift */; };
 		14CDB2772A046378003D6787 /* NotificationsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 14CDB1D72A046377003D6787 /* NotificationsView.swift */; };
 		14CDB2782A046378003D6787 /* KeyManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 14CDB1D92A046377003D6787 /* KeyManager.swift */; };
@@ -512,7 +511,6 @@
 		14CDB1CC2A046377003D6787 /* RegisterView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = RegisterView.swift; sourceTree = "<group>"; };
 		14CDB1CF2A046377003D6787 /* ProfileView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ProfileView.swift; sourceTree = "<group>"; };
 		14CDB1D02A046377003D6787 /* ProfileDetailView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ProfileDetailView.swift; sourceTree = "<group>"; };
-		14CDB1D32A046377003D6787 /* WalletListView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = WalletListView.swift; sourceTree = "<group>"; };
 		14CDB1D62A046377003D6787 /* FollowingView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = FollowingView.swift; sourceTree = "<group>"; };
 		14CDB1D72A046377003D6787 /* NotificationsView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = NotificationsView.swift; sourceTree = "<group>"; };
 		14CDB1D92A046377003D6787 /* KeyManager.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = KeyManager.swift; sourceTree = "<group>"; };
@@ -1080,7 +1078,6 @@
 					14CDB1BE2A046377003D6787 /* Chat */,
 					14CDB1C92A046377003D6787 /* Register */,
 				14CDB1CE2A046377003D6787 /* Profile */,
-				14CDB1D22A046377003D6787 /* Wallet */,
 				14CDB1D52A046377003D6787 /* Following */,
 				14CDB1C32A046377003D6787 /* RelayManager */,
 				14CDB1192A045BE9003D6787 /* KeyManager */,
@@ -1179,14 +1176,6 @@
 				14CDB1D02A046377003D6787 /* ProfileDetailView.swift */,
 			);
 			path = Profile;
-			sourceTree = "<group>";
-		};
-		14CDB1D22A046377003D6787 /* Wallet */ = {
-			isa = PBXGroup;
-			children = (
-				14CDB1D32A046377003D6787 /* WalletListView.swift */,
-			);
-			path = Wallet;
 			sourceTree = "<group>";
 		};
 		14CDB1D52A046377003D6787 /* Following */ = {
@@ -1708,7 +1697,6 @@
 				14CDB2722A046378003D6787 /* ProfileDetailView.swift in Sources */,
 				14CDB1E62A046377003D6787 /* EmbededVideoView.swift in Sources */,
 				A20C4E022F20A100007FF8F2 /* SoundCloudPlayer.swift in Sources */,
-				14CDB2742A046378003D6787 /* WalletListView.swift in Sources */,
 				14CDB25D2A046378003D6787 /* FollowersView.swift in Sources */,
 				14CDB1F12A046377003D6787 /* AvatarView.swift in Sources */,
 				14CDB10C2A04059F003D6787 /* HexCoding.swift in Sources */,

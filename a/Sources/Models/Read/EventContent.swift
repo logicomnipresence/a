@@ -10,6 +10,9 @@ enum EventContentEmbed: Hashable, Sendable {
   case event(NostrEventReference)
   /// A NIP-23 long-form article (`naddr`), shown as a card.
   case article(NostrAddressReference)
+  /// Any other replaceable or addressable event (`naddr`): an app, a listing, a
+  /// live event, ... shown as a generic summary card.
+  case address(NostrAddressReference)
   case youTube(YouTubeEmbed)
   case image(URL)
   case video(URL)
@@ -43,11 +46,13 @@ enum EventContentParser {
   static let maximumEventReferences = 3
   /// Same budget for article cards, counted separately from event cards.
   static let maximumArticleReferences = 3
+  /// And for the generic address cards.
+  static let maximumAddressReferences = 3
 
   /// Extracts NIP-19 references that deserve their own card and removes only
   /// those extracted tokens from visible text. Tokens inside ordinary web URLs
-  /// remain part of the URL. Event cards come first, then article cards, each
-  /// in source order.
+  /// remain part of the URL. Event cards come first, then article cards, then
+  /// address cards, each in source order.
   static func references(in content: String) -> ParsedEventReferences {
     let eventReferences = NostrEventLinks.references(
       in: content,
@@ -59,12 +64,19 @@ enum EventContentParser {
       in: withoutEvents,
       limit: maximumArticleReferences
     )
-    let displayContent = NostrAddressLinks.removing(articleReferences, from: withoutEvents)
+    let withoutArticles = NostrAddressLinks.removing(articleReferences, from: withoutEvents)
+
+    let addressReferences = NostrAddressLinks.summaryReferences(
+      in: withoutArticles,
+      limit: maximumAddressReferences
+    )
+    let displayContent = NostrAddressLinks.removing(addressReferences, from: withoutArticles)
 
     return ParsedEventReferences(
       displayContent: displayContent,
       embeds: eventReferences.map(EventContentEmbed.event)
         + articleReferences.map(EventContentEmbed.article)
+        + addressReferences.map(EventContentEmbed.address)
     )
   }
 }

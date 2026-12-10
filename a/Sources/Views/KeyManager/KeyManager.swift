@@ -216,6 +216,11 @@ class KeyManager: ObservableObject {
     cachedSelectedPrivateKeyHex
   }
 
+  /// The public key of every key stored on this device.
+  var storedPublicKeyHexes: [String] {
+    storedKeys.compactMap { publicKeyHex(for: $0) }
+  }
+
   func publicKeyHex(for key: String) -> String? {
     if key == selectedKey {
       return selectedPublicKeyHex
@@ -269,6 +274,23 @@ class KeyManager: ObservableObject {
     switch decoded {
     case .pub:
       return "Public Key"
+    case .sec:
+      return "Private Key"
+    }
+  }
+
+  /// What a stored key lets the person do, for lists that already show a name
+  /// next to it: a private key signs, a public key only reads.
+  func keyAccessDescription(for key: String) -> String {
+    guard let normalized = normalizedKey(key),
+      let decoded = decode_bech32_key(normalized)
+    else {
+      return "Invalid key"
+    }
+
+    switch decoded {
+    case .pub:
+      return "Read-only"
     case .sec:
       return "Private Key"
     }

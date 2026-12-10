@@ -36,13 +36,42 @@ Logical depth is unlimited. Rendering is deliberately not recursive: each naviga
 
 Each `ThreadView` contains:
 
-1. The focused event at the top, rendered as a complete event card.
-2. A subtle divider or thread connector.
-3. The focused event's direct replies, each rendered with the standard event content and action bar.
-4. A bottom composer whose placeholder is `Reply to <name>`.
-5. A bottom pagination skeleton while an older reply page is loading.
+1. When the focused event answers another note, the conversation above it (see below).
+2. The focused event, rendered as a complete event card.
+3. A subtle divider or thread connector.
+4. The focused event's direct replies, each rendered with the standard event content and action bar, and, when the cache already holds replies under it, a reply summary row.
+5. A bottom composer whose placeholder is `Reply to <name>`.
+6. A bottom pagination skeleton while an older reply page is loading.
 
 The screen title is `Post` for a root note and `Reply` for a reply. The hierarchy is communicated by navigation and content, not by deeply indented cards.
+
+#### Conversation above
+
+A reply shows the notes it answers as compact context, so a reader sees what is being answered without leaving the screen:
+
+- At most three ancestors, oldest first, each as an avatar, a name and up to three lines of text. They are context rows, not event cards: opening one pushes that note's own thread, where it has the full card and its actions.
+- A thin connector line in the avatar column joins each ancestor to the next row and to the focused event. Nothing is indented; every row keeps the same left edge and width as the replies.
+- When the conversation goes on above the oldest ancestor shown (the cap was reached, or the parent could not be resolved), a `Show Earlier Notes` row sits on top and pushes the thread of the note above. Logical depth stays one pushed screen per event.
+- Ancestors are resolved from the cache first. Relays are asked only for the single parent the cache lacks, one hop at a time, and the walk stops at three, at a root, or at a parent that points back into the chain.
+- While a parent is being looked up a skeleton holds its place, so the focused event does not jump when the ancestors arrive.
+- Hidden notes and blocked authors appear as a neutral placeholder, and sensitive notes show a label instead of their text.
+
+#### Reply summaries
+
+A reply that already has replies in the cache shows one row under its action bar: up to three avatars of the latest distinct repliers and `N replies`, aligned with the content column. Opening it pushes that reply's thread.
+
+- The summary reads persisted descendants only, in one batched read for all visible replies. It never subscribes, fetches or prefetches, so it does not preload replies of replies.
+- For a root post the descendants arrive with the page itself, because replies at any depth carry the root tag; deeper threads show a summary only for what the cache already holds. The row can therefore undercount, like the comment counter, and a reply with nothing cached shows no row.
+- The row is the only place the interaction between comments is shown. There is no inline expansion and no preview of the replies' text.
+
+#### Reply context in feeds
+
+A note in the feed or on a profile that answers another note carries one line above its text: `Replying to <name>`, with the name of the parent's author and a small turn arrow. Opening it pushes the parent's thread, which shows its own conversation above.
+
+- The context is read from the note's own `e` tags by the same NIP-10 rules as the thread screen (`NIP10ThreadStrategy.references(in:)`): marked tags first, positional tags for older clients, mentions never. A note that answers nothing shows no line.
+- It never fetches the parent. The parent's author comes from the tag; its profile is batched with the other visible profiles of the row list, and an uncached author shows a shortened `npub` until it arrives. A tag without a valid author reads `Replying to a note`.
+- The parent's text is deliberately not shown in the feed. A card like a quoted repost would mean the author chose to cite that note, and would cost one parent lookup per row. A text preview would be a separate decision.
+- Thread screens do not show the line: the conversation above and the focused note already are the context.
 
 ### Counts and ordering
 
@@ -54,7 +83,7 @@ The screen title is `Post` for a root note and `Reply` for a reply. The hierarch
 ### Event actions
 
 - Like: existing NIP-25 behavior and optimistic animation.
-- Comments: push the selected event's thread.
+- Comments: push the selected event's thread. On the focused event of its own screen the button focuses the reply composer instead, so the same thread is never pushed on top of itself.
 - Repost: existing repost behavior, valid for `kind:1` replies as well as root posts.
 - Share: existing NIP-21 link and DM share flow.
 - Report and sensitive-content behavior remain available from the event menu.
@@ -231,7 +260,7 @@ This avoids both false `No more replies` states and uncontrolled relay consumpti
 - Refresh from active relays after presenting cached content.
 - Cache pages by parent event ID with a short freshness timestamp to avoid duplicate fetches when navigating back.
 - Deduplicate optimistic, cached, and relay-confirmed items by event ID.
-- Do not preload replies of replies. Fetch a child thread only after the user opens it.
+- Do not preload replies of replies. Fetch a child thread only after the user opens it. Reply summaries and ancestors read only what is already cached, apart from the single parent lookup described under Conversation above.
 
 ## 7. Controller Ownership
 
@@ -246,6 +275,9 @@ final class ThreadController: ObservableObject {
   @Published private(set) var isLoadingInitialReplies = false
   @Published private(set) var isLoadingOlderReplies = false
   @Published private(set) var hasReachedReplyEnd = false
+  @Published private(set) var ancestors: [ThreadItem] = []
+  @Published private(set) var earlierTarget: ThreadTarget?
+  @Published private(set) var replySummaries: [String: ThreadReplySummary] = [:]
   @Published private(set) var error: ThreadError?
 }
 ```
@@ -253,6 +285,8 @@ final class ThreadController: ObservableObject {
 Responsibilities:
 
 - Resolve the focused event from cache or relays.
+- Resolve up to three ancestors, cache first, and expose where `Show Earlier Notes` leads.
+- Publish a `ThreadReplySummary` for each visible reply that has cached replies.
 - Load the first 10 direct replies.
 - Append older pages with stable ordering and event-ID dedupe.
 - Insert a newly published reply optimistically.
@@ -367,7 +401,7 @@ Entry points to unify:
 - Do not subscribe to every descendant or recursively prefetch.
 - Keep parsed text/media presentation in `EventRenderCache` keyed by event ID.
 - Keep media lazy and honor the existing attachment/sensitive-content download policy.
-- Batch reaction, repost, profile, and reply-count lookups for the visible thread instead of adding several unconstrained queries per row.
+- Batch reaction, repost, profile, and reply-count lookups for the visible thread instead of adding several unconstrained queries per row. Reply summaries are that batch for reply counts and repliers: one read of the persisted descendants of every visible reply, never a subscription.
 - Measure before adding a hard visible-item window. If needed, cap retained reply IDs rather than retaining SwiftData objects or media players.
 
 ## 13. Observability
@@ -476,6 +510,13 @@ Exit criterion: no duplicate subscriptions, no indefinite skeletons, no invalida
 - A confirmed optimistic reply does not duplicate.
 - A rejected optimistic reply exposes retry without disappearing silently.
 - NIP-10 and NIP-22 pages share dedupe, cancellation, pagination, and cache reconciliation behavior.
+- Cached ancestors resolve oldest first without asking relays; only the nearest three are kept and the note above them is where `Show Earlier Notes` leads.
+- A parent missing from the cache is the only one requested, the walk then continues from it, and a parent the relays cannot return leaves `Show Earlier Notes` in its place.
+- A parent that points back at the focused note or at an ancestor already found does not loop.
+- An ancestor lookup that finishes after cancellation is discarded and resumes when the screen returns.
+- A parent that is the root opens as a plain root thread; any other parent keeps its root and protocol.
+- Reply summaries count unique cached replies, name at most three distinct authors with the latest first, and are absent when nothing is cached.
+- A note's reply context follows NIP-10 marked tags, positional tags and mentions exactly as the thread parser does, points at the parent with the root kept, and drops a parent author that is not a valid public key.
 
 ### Publishing tests
 
@@ -514,7 +555,7 @@ Exit criterion: no duplicate subscriptions, no indefinite skeletons, no invalida
 ## 17. Explicitly Out of Scope
 
 - Unsupported external identifier types that cannot be validated through NIP-73 semantics.
-- A full-tree indentation view.
+- A full-tree indentation view. Indentation was weighed against the references: X reverted its 2020 branching-and-indented layout after users found it harder to read and join, Instagram limits itself to a single level of short comments, and Threads has only just started indenting. This client keeps one flat column, shows who answered whom with the connector line and the reply summary row, and reaches depth by pushing a thread. A bounded single indented level would be a deliberate change to this contract and to `AGENTS.md`.
 - Loading every descendant to calculate subtree totals.
 - Moderation ranking or `Top`/`Newest` sorting controls.
 - Editing or deleting already-published Nostr replies.

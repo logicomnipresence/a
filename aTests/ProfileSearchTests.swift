@@ -113,6 +113,20 @@ final class ProfileSearchTests: XCTestCase {
     XCTAssertEqual(batches.flatMap { $0 }, publicKeys)
   }
 
+  func testMetadataRelaysAskAnAuthorsOwnRelaysBeforeSharedOnes() {
+    let own = (1...4).compactMap { URL(string: "wss://own\($0).example.com") }
+    let shared =
+      [URL(string: "wss://own2.example.com")!]
+      + (1...5).compactMap { URL(string: "wss://shared\($0).example.com") }
+
+    let relays = ProfileMetadataHydrationPlan.relayURLs(authorWriteRelays: own, shared: shared)
+
+    XCTAssertEqual(Array(relays.prefix(4)), own)
+    XCTAssertEqual(relays.count, 9)
+    XCTAssertEqual(
+      ProfileMetadataHydrationPlan.relayURLs(authorWriteRelays: [], shared: shared), shared)
+  }
+
   func testTextSearchDropsResultsThatDoNotMatchMetadata() throws {
     let unrelatedEvent = try metadataEvent(
       id: "3",

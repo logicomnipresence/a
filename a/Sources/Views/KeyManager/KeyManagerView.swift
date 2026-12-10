@@ -38,9 +38,9 @@ struct KeyManagerView: View {
             .onDelete(perform: deleteKeys)
           }
         } header: {
-          Text("Wallets")
+          Text("Stored Keys")
         } footer: {
-          Text("Open a wallet to view details or make it active. Swipe left or use Edit to delete.")
+          Text("Open a key to view details or make it active. Swipe left or use Edit to delete.")
         }
 
         if !keyManager.storedKeys.isEmpty {
@@ -62,6 +62,12 @@ struct KeyManagerView: View {
         }
       }
     }
+    .task {
+      await refreshProfiles(force: false)
+    }
+    .refreshable {
+      await refreshProfiles(force: true)
+    }
     .alert(isPresented: $showDeleteAllKeysAlert) {
       Alert(
         title: Text("Delete All Keys?"),
@@ -78,6 +84,44 @@ struct KeyManagerView: View {
   private func deleteKeys(at offsets: IndexSet) {
     let keysToDelete = offsets.map { keyManager.storedKeys[$0] }
     keysToDelete.forEach { keyManager.deleteKey($0) }
+  }
+
+  /// Names and pictures of the stored keys. The rows read the cache, so this
+  /// is what makes a key that is not active show its published profile.
+  private func refreshProfiles(force: Bool) async {
+    await ProfileMetadataHydrator.shared.hydrateStoredKeys(
+      publicKeys: keyManager.storedPublicKeyHexes,
+      nostrData: nostrData,
+      force: force
+    )
+  }
+}
+
+/// The line under a stored key's name: what the key can do, then its npub.
+/// They are different kinds of fact, so they differ in weight and typeface and
+/// a dot sits between them; the access reads at a glance and never truncates
+/// before the npub does.
+struct StoredKeyCaption: View {
+  let access: String
+  let npub: String
+
+  var body: some View {
+    HStack(spacing: 6) {
+      Text(access)
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(.secondary)
+        .layoutPriority(1)
+
+      Text("·")
+        .font(.caption)
+        .foregroundStyle(.tertiary)
+        .accessibilityHidden(true)
+
+      Text(npub)
+        .font(.caption.monospaced())
+        .foregroundStyle(.secondary)
+    }
+    .lineLimit(1)
   }
 }
 
@@ -154,14 +198,10 @@ private struct StoredKeyRow: View {
               .accessibilityLabel("Verified NIP-05")
           }
         }
-        HStack(spacing: 4) {
-          Text(keyManager.keyKindDescription(for: key))
-          Text(publicKey.accordionString(index: 10))
-            .font(.caption.monospaced())
-        }
-        .font(.caption)
-        .foregroundColor(.secondary)
-        .lineLimit(1)
+        StoredKeyCaption(
+          access: keyManager.keyAccessDescription(for: key),
+          npub: publicKey.accordionString(index: 8)
+        )
       }
 
       Spacer()
@@ -280,7 +320,7 @@ struct KeyDetailView: View {
               }
             }
 
-            Text(keyManager.keyKindDescription(for: key))
+            Text(keyManager.keyAccessDescription(for: key))
               .font(.subheadline)
               .foregroundColor(.secondary)
           }
@@ -363,7 +403,7 @@ struct KeyDetailView: View {
         .disabled(isSelected || isSelectingKey)
       }
     }
-    .navigationTitle("Wallet")
+    .navigationTitle("Key")
     .navigationBarTitleDisplayMode(.inline)
     .task(id: nip05VerificationTaskID) {
       await verifyNIP05IfNeeded()

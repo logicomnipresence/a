@@ -1,4 +1,5 @@
 import NostrKit
+import SwiftData
 import SwiftUI
 import UIKit
 
@@ -15,6 +16,7 @@ struct ThreadView: View {
   @StateObject private var eventPresenter = FeedEventPresenter()
   @State private var repository: NostrThreadRepository?
   @State private var draftText = ""
+  @FocusState private var isComposerFocused: Bool
   @State private var isPosting = false
   @State private var publishError: String?
   @State private var failedEvent: PostEventContent?
@@ -30,23 +32,34 @@ struct ThreadView: View {
 
   var body: some View {
     FeedCollectionView(
-      header: focusState,
-      rows: visibleReplies,
+      header: headerState,
+      rows: replyRows,
       footer: repliesFooter,
       rowSpacing: 16,
       contentInsets: NSDirectionalEdgeInsets(top: 12, leading: 0, bottom: 24, trailing: 0),
       headerContent: { state in
         VStack(alignment: .leading, spacing: 16) {
-          focusedSection(state)
+          VStack(alignment: .leading, spacing: 0) {
+            if case .item = state.focus {
+              conversationAbove(state.conversation)
+            }
+            focusedSection(state.focus)
+          }
           Divider()
         }
         .feedCellEnvironment(cellEnvironment)
       },
-      rowContent: { reply in
+      rowContent: { row in
         VStack(alignment: .leading, spacing: 16) {
-          EventView(threadItem: reply)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 16)
+          VStack(alignment: .leading, spacing: 8) {
+            EventView(threadItem: row.item)
+              .frame(maxWidth: .infinity, alignment: .leading)
+
+            if let summary = row.summary {
+              ThreadReplySummaryRow(summary: summary, target: row.item.target)
+            }
+          }
+          .padding(.horizontal, 16)
           Divider()
         }
         .feedCellEnvironment(cellEnvironment)
@@ -99,6 +112,23 @@ struct ThreadView: View {
     )
   }
 
+  private var headerState: ThreadHeaderState {
+    ThreadHeaderState(
+      focus: focusState,
+      conversation: ThreadConversationState(
+        ancestors: controller.ancestors,
+        earlierTarget: controller.earlierTarget,
+        isLoading: controller.isLoadingAncestors
+      )
+    )
+  }
+
+  private var replyRows: [ThreadReplyRow] {
+    visibleReplies.map { reply in
+      ThreadReplyRow(item: reply, summary: controller.replySummaries[reply.id])
+    }
+  }
+
   private var focusState: ThreadFocusState {
     if let focusedItem = controller.focusedItem {
       if contentSafety.isBlocked(focusedItem.publicKey) {
@@ -137,6 +167,22 @@ struct ThreadView: View {
     return controller.canLoadOlderReplies ? .more : .end
   }
 
+  /// The notes the focused one answers, nearest last, joined to it by a line in
+  /// the avatar column. Everything stays in one flat column: depth is reached
+  /// by pushing the earlier note's own thread, never by indenting.
+  @ViewBuilder
+  private func conversationAbove(_ conversation: ThreadConversationState) -> some View {
+    if conversation.isLoading {
+      ThreadAncestorSkeleton()
+    } else if let earlierTarget = conversation.earlierTarget {
+      ThreadEarlierRow(target: earlierTarget)
+    }
+
+    ForEach(conversation.ancestors) { ancestor in
+      ThreadAncestorRow(item: ancestor)
+    }
+  }
+
   @ViewBuilder
   private func focusedSection(_ state: ThreadFocusState) -> some View {
     switch state {
@@ -167,9 +213,15 @@ struct ThreadView: View {
       .frame(maxWidth: .infinity)
       .padding(.horizontal, 16)
     case .item(let focusedItem):
-      EventView(threadItem: focusedItem, layout: .threadFocus)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 16)
+      // This screen already is the focused note's thread, so its comment
+      // button writes a reply here instead of opening the same thread again.
+      EventView(
+        threadItem: focusedItem,
+        layout: .threadFocus,
+        onComment: { isComposerFocused = true }
+      )
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .padding(.horizontal, 16)
     case .loading:
       ThreadEventSkeleton(count: 1)
     case .external(let query):
@@ -325,6 +377,7 @@ struct ThreadView: View {
 
         HStack(alignment: .bottom, spacing: 10) {
           TextField(composerPlaceholder, text: $draftText, axis: .vertical)
+            .focused($isComposerFocused)
             .textFieldStyle(.plain)
             .textInputAutocapitalization(.sentences)
             .lineLimit(1...5)
@@ -701,6 +754,27 @@ private enum ThreadFocusState: Equatable {
   case unavailable(canRetry: Bool)
 }
 
+/// Everything the header cell reads: the focused note and the notes above it.
+private struct ThreadHeaderState: Equatable {
+  let focus: ThreadFocusState
+  let conversation: ThreadConversationState
+}
+
+private struct ThreadConversationState: Equatable {
+  let ancestors: [ThreadItem]
+  let earlierTarget: ThreadTarget?
+  let isLoading: Bool
+}
+
+/// A reply and what its cell shows beneath it, so the cell is reconfigured
+/// when either one changes.
+private struct ThreadReplyRow: Identifiable, Equatable {
+  let item: ThreadItem
+  let summary: ThreadReplySummary?
+
+  var id: String { item.id }
+}
+
 private enum ThreadRepliesFooter: Equatable {
   case loadingInitial
   case noRelays
@@ -743,5 +817,239 @@ private struct ThreadEventSkeleton: View {
 
       Divider()
     }
+  }
+}
+
+/// The thin line in the avatar column that ties a note to the one below it.
+private struct ThreadConnectorLine: View {
+  var body: some View {
+    Capsule()
+      .fill(Color(uiColor: .separator))
+      .frame(width: 2)
+      .frame(maxHeight: .infinity)
+      .accessibilityHidden(true)
+  }
+}
+
+/// A note above the focused one, as compact context: who wrote it and the start
+/// of what they said. Opening it pushes that note's own thread, where it has the
+/// full card and its actions.
+private struct ThreadAncestorRow: View {
+  @EnvironmentObject private var navigation: AppNavigation
+  @EnvironmentObject private var contentSafety: ContentSafetyStore
+  @Query private var profiles: [RUserProfile]
+
+  private let item: ThreadItem
+
+  init(item: ThreadItem) {
+    self.item = item
+    let publicKey = item.publicKey
+    var descriptor = FetchDescriptor<RUserProfile>(
+      predicate: #Predicate { $0.publicKey == publicKey }
+    )
+    descriptor.fetchLimit = 1
+    _profiles = Query(descriptor)
+  }
+
+  var body: some View {
+    Button {
+      navigation.push(.thread(target: item.target))
+    } label: {
+      HStack(alignment: .top, spacing: EventCardLayoutMetrics.avatarContentSpacing) {
+        VStack(spacing: 0) {
+          AvatarView(
+            publicKey: item.publicKey,
+            url: profiles.first?.avatarUrl,
+            size: EventCardLayoutMetrics.avatarSize
+          )
+          .frame(
+            width: EventCardLayoutMetrics.avatarColumnWidth,
+            height: EventCardLayoutMetrics.avatarColumnWidth
+          )
+
+          ThreadConnectorLine()
+        }
+        .frame(width: EventCardLayoutMetrics.avatarColumnWidth)
+
+        VStack(alignment: .leading, spacing: 2) {
+          Text(displayName)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+
+          Text(preview)
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+            .lineLimit(3)
+            .multilineTextAlignment(.leading)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.bottom, 12)
+      }
+      .padding(.horizontal, 16)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityElement(children: .combine)
+    .accessibilityHint("Opens this note's thread")
+  }
+
+  private var isHidden: Bool {
+    contentSafety.shouldHide(eventID: item.id, authorPublicKey: item.publicKey)
+  }
+
+  private var displayName: String {
+    guard !isHidden else { return "Hidden note" }
+    if let name = profiles.first?.name, name.isValidName() {
+      return name
+    }
+    return "Anonymous"
+  }
+
+  private var preview: String {
+    guard !isHidden else { return "You hid this on this device." }
+    guard !item.isSensitiveContent else { return "Sensitive content" }
+
+    let presentation = EventRenderCache.shared.rendered(
+      id: item.id,
+      content: item.content,
+      tags: item.tags
+    )
+    if let formatted = presentation.contentWithoutImageLinks ?? presentation.contentFormatted {
+      let text = String(formatted.characters).trimmingCharacters(in: .whitespacesAndNewlines)
+      if !text.isEmpty { return text }
+    }
+    return "Media"
+  }
+}
+
+/// Stands where the notes above are still being looked up, so the focused note
+/// does not jump when they arrive.
+private struct ThreadAncestorSkeleton: View {
+  var body: some View {
+    HStack(alignment: .top, spacing: EventCardLayoutMetrics.avatarContentSpacing) {
+      VStack(spacing: 0) {
+        Circle()
+          .fill(SkeletonTone.strong)
+          .frame(
+            width: EventCardLayoutMetrics.avatarSize,
+            height: EventCardLayoutMetrics.avatarSize
+          )
+          .frame(
+            width: EventCardLayoutMetrics.avatarColumnWidth,
+            height: EventCardLayoutMetrics.avatarColumnWidth
+          )
+
+        ThreadConnectorLine()
+      }
+      .frame(width: EventCardLayoutMetrics.avatarColumnWidth)
+
+      VStack(alignment: .leading, spacing: 10) {
+        Capsule()
+          .fill(SkeletonTone.strong)
+          .frame(width: 132, height: 14)
+
+        Capsule()
+          .fill(SkeletonTone.medium)
+          .frame(maxWidth: .infinity, minHeight: 13, maxHeight: 13)
+      }
+      .padding(.top, 6)
+      .padding(.bottom, 12)
+    }
+    .skeletonShimmer()
+    .padding(.horizontal, 16)
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel("Loading")
+  }
+}
+
+/// Leads to the note above the oldest one shown, when the conversation goes on.
+private struct ThreadEarlierRow: View {
+  @EnvironmentObject private var navigation: AppNavigation
+
+  let target: ThreadTarget
+
+  var body: some View {
+    Button {
+      navigation.push(.thread(target: target))
+    } label: {
+      HStack(alignment: .top, spacing: EventCardLayoutMetrics.avatarContentSpacing) {
+        ThreadConnectorLine()
+          .frame(width: EventCardLayoutMetrics.avatarColumnWidth)
+
+        Text("Show Earlier Notes")
+          .font(.subheadline.weight(.semibold))
+          .foregroundStyle(.tint)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(.vertical, 10)
+      }
+      .padding(.horizontal, 16)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityHint("Opens the earlier part of this conversation")
+  }
+}
+
+/// How many replies a reply already has and who wrote the latest ones, taken
+/// from what is cached. It opens that reply's own thread, so the hierarchy is
+/// reached by navigation instead of by nesting the cards.
+private struct ThreadReplySummaryRow: View {
+  private static let avatarSize: CGFloat = 20
+
+  @EnvironmentObject private var navigation: AppNavigation
+  @Query private var profiles: [RUserProfile]
+
+  private let summary: ThreadReplySummary
+  private let target: ThreadTarget
+
+  init(summary: ThreadReplySummary, target: ThreadTarget) {
+    self.summary = summary
+    self.target = target
+    let publicKeys = Set(summary.participantPublicKeys)
+    _profiles = Query(
+      FetchDescriptor<RUserProfile>(
+        predicate: #Predicate { publicKeys.contains($0.publicKey) }
+      )
+    )
+  }
+
+  var body: some View {
+    Button {
+      navigation.push(.thread(target: target))
+    } label: {
+      HStack(spacing: 8) {
+        HStack(spacing: -6) {
+          ForEach(summary.participantPublicKeys, id: \.self) { publicKey in
+            AvatarView(
+              publicKey: publicKey,
+              url: profiles.first { $0.publicKey == publicKey }?.avatarUrl,
+              size: Self.avatarSize,
+              animatesFallbackEyes: false
+            )
+            .overlay(Circle().stroke(Color(uiColor: .systemBackground), lineWidth: 2))
+          }
+        }
+
+        Text(countLabel)
+          .font(.footnote.weight(.semibold))
+
+        Image(systemName: "chevron.right")
+          .font(.caption2.weight(.bold))
+      }
+      .foregroundStyle(.tint)
+      .frame(minHeight: 32, alignment: .leading)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(countLabel)
+    .accessibilityHint("Opens the replies")
+    .accessibilityAddTraits(.isButton)
+  }
+
+  private var countLabel: String {
+    summary.replyCount == 1 ? "1 reply" : "\(summary.replyCount) replies"
   }
 }

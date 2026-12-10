@@ -1855,6 +1855,15 @@ final class FeedEventSupplementStore: ObservableObject {
       }
     )
     let mentionPublicKeys = Set(mentionPublicKeysByItemID.values.joined())
+    let replyParentPublicKeysByItemID: [String: String] = Dictionary(
+      uniqueKeysWithValues: visibleItems.compactMap { item -> (String, String)? in
+        guard let publicKey = ThreadReplyContext(tags: item.tags)?.parentAuthorPublicKey else {
+          return nil
+        }
+        return (item.id, publicKey)
+      }
+    )
+    let replyParentPublicKeys = Set(replyParentPublicKeysByItemID.values)
     let targetEventIDs = Set(visibleItems.map(\.eventId))
     let parentKeys = Set(visibleItems.map { "e:\($0.eventId)" })
     let zapReceiptsByEventID = fetchZapReceipts(
@@ -1871,6 +1880,7 @@ final class FeedEventSupplementStore: ObservableObject {
         .union(reposterPublicKeys)
         .union(zapperPublicKeys)
         .union(mentionPublicKeys)
+        .union(replyParentPublicKeys)
     )
 
     let profilesByPublicKey = fetchProfiles(
@@ -1952,7 +1962,10 @@ final class FeedEventSupplementStore: ObservableObject {
         isZappedBySelectedKey: selectedPublicKeyHex.map { publicKey in
           let key = publicKey.lowercased()
           return zapReceipts.contains { !$0.isAnonymous && $0.senderPublicKey.lowercased() == key }
-        } ?? false
+        } ?? false,
+        replyParentProfile: replyParentPublicKeysByItemID[item.id]
+          .flatMap { profilesByPublicKey[$0] }
+          .map(FeedProfileSnapshot.init)
       )
     }
 

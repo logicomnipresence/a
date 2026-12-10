@@ -1338,6 +1338,70 @@ final class FeedCollectionScrollingTests: XCTestCase {
   }
 }
 
+final class RelayReconnectBackoffTests: XCTestCase {
+  func testDelaysGrowByTheStepAndStopAtTheRetryBudget() {
+    var backoff = RelayReconnectBackoff(maximumRetries: 3, delayStep: 1.5, maximumDelay: 10)
+
+    let first = backoff.nextDelay()
+    let second = backoff.nextDelay()
+    let third = backoff.nextDelay()
+    let exhausted = backoff.nextDelay()
+
+    XCTAssertEqual(first, 1.5)
+    XCTAssertEqual(second, 3.0)
+    XCTAssertEqual(third, 4.5)
+    XCTAssertNil(exhausted)
+    XCTAssertEqual(backoff.retryCount, 3)
+  }
+
+  func testDelayNeverExceedsTheMaximum() {
+    var backoff = RelayReconnectBackoff(maximumRetries: 4, delayStep: 4, maximumDelay: 10)
+
+    var delays: [TimeInterval] = []
+    while let delay = backoff.nextDelay() {
+      delays.append(delay)
+    }
+
+    XCTAssertEqual(delays, [4, 8, 10, 10])
+  }
+
+  /// nostr.mom and relay.orangepill.dev open the socket and then fail on the
+  /// first frame. Opening is not a reset, so the cycle must end.
+  func testRelayThatKeepsFailingAfterOpeningRunsOutOfRetries() {
+    var backoff = RelayReconnectBackoff(maximumRetries: 5)
+
+    var attempts = 0
+    while backoff.nextDelay() != nil {
+      attempts += 1
+    }
+
+    XCTAssertEqual(attempts, 5)
+  }
+
+  func testCarryingTrafficRefillsTheBudget() {
+    var backoff = RelayReconnectBackoff(maximumRetries: 2)
+    _ = backoff.nextDelay()
+    _ = backoff.nextDelay()
+    let exhausted = backoff.nextDelay()
+    XCTAssertNil(exhausted)
+
+    backoff.recordHealthyConnection()
+
+    XCTAssertEqual(backoff.retryCount, 0)
+    let afterRecovery = backoff.nextDelay()
+    XCTAssertEqual(afterRecovery, 1.5)
+  }
+
+  func testExplicitDisconnectResetsTheBudget() {
+    var backoff = RelayReconnectBackoff(maximumRetries: 1)
+    _ = backoff.nextDelay()
+
+    backoff.reset()
+
+    XCTAssertEqual(backoff.retryCount, 0)
+  }
+}
+
 private extension UIView {
   func firstFeedSubview<View: UIView>(ofType type: View.Type) -> View? {
     for subview in subviews {

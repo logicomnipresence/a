@@ -1,4 +1,6 @@
 import Foundation
+import ImageIO
+import Kingfisher
 import NostrKit
 import PhotosUI
 import SwiftData
@@ -10,6 +12,99 @@ private struct ProfileEditorAlert: Identifiable {
   let id = UUID()
   let title: String
   let message: String
+}
+
+/// The two pictures a profile publishes: its photo (`picture`) and its banner
+/// (`banner`, NIP-24). Both are picked, uploaded and removed the same way.
+enum ProfileImageSlot: Hashable, Sendable {
+  case photo
+  case banner
+
+  var title: String {
+    switch self {
+    case .photo: return "Photo"
+    case .banner: return "Banner"
+    }
+  }
+
+  /// Both share the avatar's byte budget; a banner keeps more pixels.
+  var maximumByteCount: Int64 { MediaUploadPolicy.maximumProfileImageByteCount }
+
+  var optimizedLongEdge: Int {
+    switch self {
+    case .photo: return MediaUploadPolicy.optimizedProfileImageLongEdge
+    case .banner: return MediaUploadPolicy.optimizedProfileBannerLongEdge
+    }
+  }
+
+  /// A picked picture's attachment keeps a 320 px thumbnail, enough for an
+  /// avatar. A banner is previewed across the whole row, so it is decoded larger.
+  var previewPixelSize: Int? {
+    switch self {
+    case .photo: return nil
+    case .banner: return 1_200
+    }
+  }
+}
+
+/// What the editor holds for one picture: the address the profile publishes
+/// today, or a picked picture that is uploaded when the profile is saved.
+struct ProfileImageDraft {
+  var address = ""
+  var attachment: ComposerAttachment?
+  var preview: UIImage?
+  var pickerItem: PhotosPickerItem?
+  var isImporting = false
+  var importTask: Task<Void, Never>?
+
+  var normalizedAddress: String {
+    address.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  /// A picture to show or replace: a picked one, or a published address.
+  var hasImage: Bool {
+    attachment != nil || !normalizedAddress.isEmpty
+  }
+
+  var url: URL? {
+    guard !normalizedAddress.isEmpty, let url = URL(string: normalizedAddress), url.scheme != nil
+    else {
+      return nil
+    }
+    return url
+  }
+
+  /// The picked picture, as large as its slot decoded it.
+  var previewImage: UIImage? {
+    if let preview { return preview }
+    return attachment?.thumbnailData.flatMap { UIImage(data: $0) }
+  }
+}
+
+private struct ImportedProfileImage: Sendable {
+  let attachment: ComposerAttachment
+  let preview: UIImage?
+}
+
+enum ProfileImagePreview {
+  /// The picture at `url`, decoded no larger than `maximumPixelSize`.
+  static func decode(contentsOf url: URL, maximumPixelSize: Int) -> UIImage? {
+    guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+      let image = CGImageSourceCreateThumbnailAtIndex(
+        source,
+        0,
+        [
+          kCGImageSourceCreateThumbnailFromImageAlways: true,
+          kCGImageSourceCreateThumbnailWithTransform: true,
+          kCGImageSourceShouldCacheImmediately: true,
+          kCGImageSourceThumbnailMaxPixelSize: maximumPixelSize,
+        ] as CFDictionary
+      )
+    else {
+      return nil
+    }
+    return UIImage(cgImage: image)
+  }
 }
 
 struct EditProfileView: View {
@@ -26,11 +121,9 @@ struct EditProfileView: View {
   @State private var usernameInput = ""
   @State private var aboutInput = ""
   @State private var nip05Input = ""
-  @State private var pictureInput = ""
-  @State private var selectedPhotoItem: PhotosPickerItem?
-  @State private var selectedPhotoAttachment: ComposerAttachment?
+  @State private var photo = ProfileImageDraft()
+  @State private var banner = ProfileImageDraft()
   @State private var isSaving = false
-  @State private var isImportingPhoto = false
   @State private var isCheckingNIP05 = false
   @State private var didEditFields = false
   @State private var saveStatus: String?
@@ -38,7 +131,6 @@ struct EditProfileView: View {
   @State private var nip05CheckStatus: NIP05VerificationStatus?
   @State private var nip05CheckURL: URL?
   @State private var nip05CheckTask: Task<Void, Never>?
-  @State private var photoImportTask: Task<Void, Never>?
 
   init(publicKey: String) {
     self.publicKey = publicKey
@@ -58,29 +150,53 @@ struct EditProfileView: View {
   var body: some View {
     Form {
       Section {
+        PhotosPicker(
+          selection: $banner.pickerItem,
+          matching: .images,
+          preferredItemEncoding: .current
+        ) {
+          bannerPickerLabel
+        }
+        .buttonStyle(.plain)
+        .disabled(isSaving || banner.isImporting)
+        .listRowInsets(EdgeInsets())
+
+        if banner.hasImage {
+          Button(role: .destructive) {
+            removeImage(.banner)
+          } label: {
+            DestructiveLabel("Remove Banner", systemImage: "trash")
+          }
+          .disabled(isSaving || banner.isImporting)
+        }
+      } footer: {
+        bannerFooter
+      }
+
+      Section {
         HStack {
           Spacer()
 
           PhotosPicker(
-            selection: $selectedPhotoItem,
+            selection: $photo.pickerItem,
             matching: .images,
             preferredItemEncoding: .current
           ) {
             profilePhotoPickerLabel
           }
           .buttonStyle(.plain)
-          .disabled(isSaving || isImportingPhoto)
+          .disabled(isSaving || photo.isImporting)
 
           Spacer()
         }
 
-        if hasProfilePhoto {
+        if photo.hasImage {
           Button(role: .destructive) {
-            removeProfilePhoto()
+            removeImage(.photo)
           } label: {
-            Label("Remove Photo", systemImage: "trash")
+            DestructiveLabel("Remove Photo", systemImage: "trash")
           }
-          .disabled(isSaving || isImportingPhoto)
+          .disabled(isSaving || photo.isImporting)
         }
       } footer: {
         profilePhotoFooter
@@ -148,20 +264,19 @@ struct EditProfileView: View {
     .onChange(of: userProfile.createdAt) { _, _ in
       seedFieldsIfNeeded()
     }
-    .onChange(of: selectedPhotoItem) { _, item in
-      guard let item else { return }
-
-      photoImportTask?.cancel()
-      photoImportTask = Task {
-        await importProfilePhoto(item)
-      }
+    .onChange(of: photo.pickerItem) { _, item in
+      startImport(item, for: .photo)
+    }
+    .onChange(of: banner.pickerItem) { _, item in
+      startImport(item, for: .banner)
     }
     .onDisappear {
       nip05CheckTask?.cancel()
-      photoImportTask?.cancel()
-      cleanupSelectedPhoto()
+      photo.importTask?.cancel()
+      banner.importTask?.cancel()
+      cleanupImages()
     }
-    .interactiveDismissDisabled(isSaving || isImportingPhoto)
+    .interactiveDismissDisabled(isSaving || isImportingImage)
     .alert(item: $profileAlert) { alert in
       Alert(
         title: Text(alert.title),
@@ -229,16 +344,12 @@ struct EditProfileView: View {
     return "_@\(trimmed)"
   }
 
-  private var normalizedPicture: String {
-    pictureInput.trimmingCharacters(in: .whitespacesAndNewlines)
-  }
-
   private var parsedNIP05: NIP05? {
     NIP05.parse(normalizedNIP05)
   }
 
   private var usernameIsValid: Bool {
-    normalizedUsername.isEmpty || normalizedUsername.isValidName()
+    normalizedUsername.isEmpty || normalizedUsername.isValidUsername()
   }
 
   private var nip05IsValid: Bool {
@@ -249,8 +360,10 @@ struct EditProfileView: View {
     normalizedUsername != userProfile.name
       || normalizedAbout != userProfile.about
       || normalizedNIP05 != userProfile.nip05
-      || normalizedPicture != userProfile.picture
-      || selectedPhotoAttachment != nil
+      || photo.normalizedAddress != userProfile.picture
+      || photo.attachment != nil
+      || banner.normalizedAddress != userProfile.banner
+      || banner.attachment != nil
   }
 
   private var selectedSigningPublicKey: String? {
@@ -264,19 +377,77 @@ struct EditProfileView: View {
 
   private var canSave: Bool {
     usernameIsValid && nip05IsValid && hasChanges && canSignCurrentProfile && !isSaving
-      && !isImportingPhoto
+      && !isImportingImage
   }
 
-  private var hasProfilePhoto: Bool {
-    selectedPhotoAttachment != nil || !normalizedPicture.isEmpty
+  private var isImportingImage: Bool {
+    photo.isImporting || banner.isImporting
   }
 
-  private var currentPictureURL: URL? {
-    guard !normalizedPicture.isEmpty, let url = URL(string: normalizedPicture), url.scheme != nil
-    else {
-      return nil
+  /// The camera mark both picture pickers wear in their corner.
+  private var cameraBadge: some View {
+    Image(systemName: "camera.fill")
+      .font(.system(size: 14, weight: .semibold))
+      .foregroundStyle(.primary)
+      .frame(width: 32, height: 32)
+      .background(.regularMaterial, in: Circle())
+      .overlay {
+        Circle()
+          .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
+      }
+  }
+
+  private var bannerPickerLabel: some View {
+    ZStack(alignment: .bottomTrailing) {
+      bannerPreview
+
+      cameraBadge
+        .padding(10)
     }
-    return url
+    .contentShape(Rectangle())
+    .accessibilityElement(children: .combine)
+    .accessibilityLabel(banner.hasImage ? "Change Banner" : "Add Banner")
+  }
+
+  /// The banner as the profile shows it: the same 3:1 frame, the picture
+  /// covering it, so what is cropped here is what is cropped there.
+  private var bannerPreview: some View {
+    Rectangle()
+      .fill(Color.secondary.opacity(0.12))
+      .aspectRatio(ProfileBannerImage.aspectRatio, contentMode: .fit)
+      .overlay { bannerPreviewContent }
+      .clipped()
+  }
+
+  @ViewBuilder
+  private var bannerPreviewContent: some View {
+    ZStack {
+      if let image = banner.previewImage {
+        Image(uiImage: image)
+          .resizable()
+          .coveringMediaFrame()
+      } else if let url = banner.url {
+        KFImage(url)
+          .setProcessor(ProfileBannerImage.processor)
+          .resizable()
+          .cancelOnDisappear(true)
+          .coveringMediaFrame()
+      } else {
+        VStack(spacing: 6) {
+          Image(systemName: "photo.badge.plus")
+            .font(.title2)
+          Text("Add Banner")
+            .font(.subheadline)
+        }
+        .foregroundStyle(.tint)
+      }
+
+      if banner.isImporting {
+        Color.black.opacity(0.22)
+        ProgressView()
+          .tint(.white)
+      }
+    }
   }
 
   private var profilePhotoPickerLabel: some View {
@@ -284,33 +455,23 @@ struct EditProfileView: View {
       ZStack(alignment: .bottomTrailing) {
         profilePhotoPreview
 
-        Image(systemName: "camera.fill")
-          .font(.system(size: 14, weight: .semibold))
-          .foregroundStyle(.primary)
-          .frame(width: 32, height: 32)
-          .background(.regularMaterial, in: Circle())
-          .overlay {
-            Circle()
-              .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
-          }
+        cameraBadge
       }
 
-      Text(hasProfilePhoto ? "Change Photo" : "Add Photo")
+      Text(photo.hasImage ? "Change Photo" : "Add Photo")
         .font(.subheadline)
         .foregroundStyle(.tint)
     }
     .contentShape(Rectangle())
     .accessibilityElement(children: .combine)
-    .accessibilityLabel(hasProfilePhoto ? "Change Profile Photo" : "Add Profile Photo")
+    .accessibilityLabel(photo.hasImage ? "Change Profile Photo" : "Add Profile Photo")
   }
 
   @ViewBuilder
   private var profilePhotoPreview: some View {
     ZStack {
-      if let selectedPhotoAttachment {
-        if let thumbnailData = selectedPhotoAttachment.thumbnailData,
-          let image = UIImage(data: thumbnailData)
-        {
+      if photo.attachment != nil {
+        if let image = photo.previewImage {
           Image(uiImage: image)
             .resizable()
             .scaledToFill()
@@ -324,13 +485,13 @@ struct EditProfileView: View {
       } else {
         AvatarView(
           publicKey: publicKey,
-          url: currentPictureURL,
+          url: photo.url,
           size: 96,
           animatesFallbackEyes: false
         )
       }
 
-      if isImportingPhoto {
+      if photo.isImporting {
         Color.black.opacity(0.22)
         ProgressView()
           .tint(.white)
@@ -344,12 +505,26 @@ struct EditProfileView: View {
   private var profilePhotoFooter: some View {
     if let saveStatus {
       Text(saveStatus)
-    } else if selectedPhotoAttachment != nil {
-      if let provider = fileCloudProviders.selectedProvider {
-        Text("Upload service: \(provider.title)")
-      } else {
-        Text("Select a media upload service in Settings before saving.")
-      }
+    } else if photo.attachment != nil {
+      uploadServiceFooter
+    }
+  }
+
+  @ViewBuilder
+  private var bannerFooter: some View {
+    if banner.attachment != nil {
+      uploadServiceFooter
+    } else {
+      Text("A wide picture across the top of your profile.")
+    }
+  }
+
+  @ViewBuilder
+  private var uploadServiceFooter: some View {
+    if let provider = fileCloudProviders.selectedProvider {
+      Text("Upload service: \(provider.title)")
+    } else {
+      Text("Select a media upload service in Settings before saving.")
     }
   }
 
@@ -414,7 +589,8 @@ struct EditProfileView: View {
     usernameInput = userProfile.name
     aboutInput = userProfile.about
     nip05Input = userProfile.nip05
-    pictureInput = userProfile.picture
+    photo.address = userProfile.picture
+    banner.address = userProfile.banner
   }
 
   @MainActor
@@ -437,14 +613,14 @@ struct EditProfileView: View {
       let name = normalizedUsername
       let about = normalizedAbout
       let nip05 = normalizedNIP05
-      let picture = try await resolvedPicture(privateKeyHex: privateKeyHex)
+      let picture = try await resolvedAddress(for: .photo, privateKeyHex: privateKeyHex)
+      let bannerAddress = try await resolvedAddress(for: .banner, privateKeyHex: privateKeyHex)
       saveStatus = "Publishing"
       let draft = NIP01.profileMetadata(
         name: name,
         about: about,
         picture: picture,
-        // Not editable here, but republishing must not erase it everywhere else.
-        banner: userProfile.banner,
+        banner: bannerAddress,
         nip05: nip05,
         lud06: userProfile.lud06,
         lud16: userProfile.lud16
@@ -464,9 +640,18 @@ struct EditProfileView: View {
     }
   }
 
+  /// The address to publish for `slot`: the one already published, or the
+  /// address a picked picture gets once it is prepared and uploaded. An
+  /// upload is remembered, so saving again after a failed publish does not
+  /// upload the same picture twice.
   @MainActor
-  private func resolvedPicture(privateKeyHex: String) async throws -> String {
-    guard var attachment = selectedPhotoAttachment else { return normalizedPicture }
+  private func resolvedAddress(
+    for slot: ProfileImageSlot,
+    privateKeyHex: String
+  ) async throws -> String {
+    guard var attachment = imageDraft(slot).attachment else {
+      return imageDraft(slot).normalizedAddress
+    }
     if let uploaded = attachment.uploadResult {
       return uploaded.url.absoluteString
     }
@@ -479,12 +664,12 @@ struct EditProfileView: View {
     }
 
     let attemptID = MediaUploadDebug.makeAttemptID()
-    saveStatus = "Preparing Photo"
+    saveStatus = "Preparing \(slot.title)"
     let prepared = try await ComposerAttachmentProcessor.prepare(
       attachment,
       fullQuality: false,
-      maximumByteCount: MediaUploadPolicy.maximumProfileImageByteCount,
-      optimizedImageLongEdge: MediaUploadPolicy.optimizedProfileImageLongEdge
+      maximumByteCount: slot.maximumByteCount,
+      optimizedImageLongEdge: slot.optimizedLongEdge
     )
     defer {
       if let disposableURL = prepared.disposableURL {
@@ -492,7 +677,7 @@ struct EditProfileView: View {
       }
     }
 
-    saveStatus = "Uploading Photo"
+    saveStatus = "Uploading \(slot.title)"
     let uploaded = try await FileCloudUploader.upload(
       prepared.uploadFile,
       using: provider,
@@ -500,7 +685,7 @@ struct EditProfileView: View {
       attemptID: attemptID
     )
     attachment.uploadResult = uploaded
-    selectedPhotoAttachment = attachment
+    updateImage(slot) { $0.attachment = attachment }
     return uploaded.url.absoluteString
   }
 
@@ -563,18 +748,48 @@ struct EditProfileView: View {
     }
 
     didEditFields = false
-    cleanupSelectedPhoto()
+    cleanupImages()
     dismiss()
   }
 
+  private func imageDraft(_ slot: ProfileImageSlot) -> ProfileImageDraft {
+    switch slot {
+    case .photo: return photo
+    case .banner: return banner
+    }
+  }
+
+  private func updateImage(
+    _ slot: ProfileImageSlot,
+    _ change: (inout ProfileImageDraft) -> Void
+  ) {
+    switch slot {
+    case .photo: change(&photo)
+    case .banner: change(&banner)
+    }
+  }
+
   @MainActor
-  private func importProfilePhoto(_ item: PhotosPickerItem) async {
-    isImportingPhoto = true
+  private func startImport(_ item: PhotosPickerItem?, for slot: ProfileImageSlot) {
+    guard let item else { return }
+
+    imageDraft(slot).importTask?.cancel()
+    let task = Task {
+      await importImage(item, for: slot)
+    }
+    updateImage(slot) { $0.importTask = task }
+  }
+
+  @MainActor
+  private func importImage(_ item: PhotosPickerItem, for slot: ProfileImageSlot) async {
+    updateImage(slot) { $0.isImporting = true }
     var importedURL: URL?
     defer {
-      isImportingPhoto = false
-      selectedPhotoItem = nil
-      photoImportTask = nil
+      updateImage(slot) {
+        $0.isImporting = false
+        $0.pickerItem = nil
+        $0.importTask = nil
+      }
     }
 
     do {
@@ -583,26 +798,33 @@ struct EditProfileView: View {
           type: ComposerTransferredFile.self
         )
       else {
-        throw ComposerAttachmentError.couldNotPrepare("Photo")
+        throw ComposerAttachmentError.couldNotPrepare(slot.title)
       }
       importedURL = transferredFile.url
       try Task.checkCancellation()
 
       let suggestedType = item.supportedContentTypes.first { $0.conforms(to: .image) }
-      let attachment = try await Task.detached(priority: .userInitiated) {
-        try ComposerAttachment(
+      let imported = try await Task.detached(priority: .userInitiated) {
+        let attachment = try ComposerAttachment(
           sourceURL: transferredFile.url,
           suggestedContentType: suggestedType
         )
+        let preview = slot.previewPixelSize.flatMap {
+          ProfileImagePreview.decode(contentsOf: transferredFile.url, maximumPixelSize: $0)
+        }
+        return ImportedProfileImage(attachment: attachment, preview: preview)
       }.value
       try Task.checkCancellation()
 
-      guard attachment.kind == .image else {
-        throw ComposerAttachmentError.couldNotPrepare("Photo")
+      guard imported.attachment.kind == .image else {
+        throw ComposerAttachmentError.couldNotPrepare(slot.title)
       }
 
-      cleanupSelectedPhoto()
-      selectedPhotoAttachment = attachment
+      cleanupImage(slot)
+      updateImage(slot) {
+        $0.attachment = imported.attachment
+        $0.preview = imported.preview
+      }
       didEditFields = true
       importedURL = nil
     } catch is CancellationError {
@@ -613,22 +835,33 @@ struct EditProfileView: View {
       if let importedURL {
         ComposerAttachmentFileStore.remove(importedURL)
       }
-      presentAlert(title: "Couldn't Add Photo", message: userFacingMessage(for: error))
+      presentAlert(title: "Couldn't Add \(slot.title)", message: userFacingMessage(for: error))
     }
   }
 
+  /// Drops both a picked picture and the published address of `slot`, so the
+  /// profile publishes none.
   @MainActor
-  private func removeProfilePhoto() {
-    cleanupSelectedPhoto()
-    pictureInput = ""
+  private func removeImage(_ slot: ProfileImageSlot) {
+    cleanupImage(slot)
+    updateImage(slot) { $0.address = "" }
     didEditFields = true
   }
 
   @MainActor
-  private func cleanupSelectedPhoto() {
-    guard let attachment = selectedPhotoAttachment else { return }
+  private func cleanupImage(_ slot: ProfileImageSlot) {
+    guard let attachment = imageDraft(slot).attachment else { return }
     ComposerAttachmentFileStore.remove(attachment.sourceURL)
-    selectedPhotoAttachment = nil
+    updateImage(slot) {
+      $0.attachment = nil
+      $0.preview = nil
+    }
+  }
+
+  @MainActor
+  private func cleanupImages() {
+    cleanupImage(.photo)
+    cleanupImage(.banner)
   }
 
   private func userFacingMessage(for error: Error) -> String {

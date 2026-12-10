@@ -301,6 +301,24 @@ final class IdentityCodecTests: XCTestCase {
     XCTAssertTrue(eventReference.canonicalLink.hasPrefix("nostr:nevent1"))
   }
 
+  func testDisplayNamesAllowSpacesPunctuationAndEmoji() {
+    for name in ["Leo Wandersleb", "Jack 🌱", "fiatjaf", "Dr. Nostr", "日本語"] {
+      XCTAssertTrue(name.isValidName(), name)
+    }
+    for name in ["", "   ", "\u{200B}\u{200D}", "\n\t"] {
+      XCTAssertFalse(name.isValidName(), name.debugDescription)
+    }
+  }
+
+  func testTypedUsernamesStayWordCharactersWithoutSpaces() {
+    for username in ["leo_w", "leo-w", "leo+w", "LeoW42"] {
+      XCTAssertTrue(username.isValidUsername(), username)
+    }
+    for username in ["", "Leo Wandersleb", "leo.w", "leo🌱"] {
+      XCTAssertFalse(username.isValidUsername(), username.debugDescription)
+    }
+  }
+
   func testKeyInputAcceptsUppercaseButNotMixedCaseNIP19() {
     XCTAssertEqual(
       PublicKeyIdentity.publicKeyHex(from: publicKeyNpub.uppercased()),

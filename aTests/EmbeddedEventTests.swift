@@ -181,6 +181,146 @@ final class EmbeddedEventTests: XCTestCase {
     XCTAssertNil(NostrArticle(event: try event(kind: 30024, publicKey: alice)))
   }
 
+  // MARK: Other addressable events
+
+  func testOnlyAddressableKindsGetASummaryCard() throws {
+    func reference(kind: Int) throws -> NostrAddressReference {
+      try XCTUnwrap(
+        NostrAddressReference(rawValue: try naddr(kind: kind, publicKey: alice, identifier: "x"))
+      )
+    }
+
+    XCTAssertTrue(try reference(kind: 35129).usesSummaryCard)
+    XCTAssertTrue(try reference(kind: 31990).usesSummaryCard)
+    XCTAssertTrue(try reference(kind: 30024).usesSummaryCard)
+    XCTAssertTrue(try reference(kind: 10002).usesSummaryCard, "Replaceable kinds are addressable")
+    // Articles have their own card; the other kinds cannot be named by an naddr.
+    XCTAssertFalse(try reference(kind: 30023).usesSummaryCard)
+    XCTAssertFalse(try reference(kind: 1).usesSummaryCard)
+    XCTAssertFalse(try reference(kind: 9_999).usesSummaryCard)
+    XCTAssertFalse(try reference(kind: 40_000).usesSummaryCard)
+  }
+
+  func testSummaryLinksSkipArticlesAndRepeatsAndAreOrderedAndLimited() throws {
+    let app = try naddr(kind: 35129, publicKey: alice, identifier: "app")
+    let article = try naddr(kind: 30023, publicKey: alice, identifier: "post")
+    let live = try naddr(kind: 30311, publicKey: bob, identifier: "stream")
+    let listing = try naddr(kind: 30402, publicKey: carol, identifier: "thing")
+    let note = try naddr(kind: 1, publicKey: alice, identifier: "x")
+    let content = "nostr:\(app) \(article) nostr:\(live) \(app) \(note) \(listing)"
+
+    XCTAssertEqual(
+      NostrAddressLinks.summaryReferences(in: content, limit: 10).map(\.identifier),
+      ["app", "stream", "thing"]
+    )
+    XCTAssertEqual(
+      NostrAddressLinks.summaryReferences(in: content, limit: 2).map(\.identifier),
+      ["app", "stream"]
+    )
+  }
+
+  func testParserMakesAddressCardsAfterArticlesAndRemovesOnlyThoseTokens() throws {
+    let article = try naddr(kind: 30023, publicKey: alice, identifier: "post")
+    let app = try naddr(kind: 35129, publicKey: bob, identifier: "letter-forge")
+    let malformed = try naddr(kind: 1, publicKey: alice, identifier: "x")
+    let content = "Built a tool nostr:\(app) from \(article) not \(malformed)"
+
+    let parsed = EventContentParser.references(in: content)
+    XCTAssertEqual(parsed.embeds.count, 2)
+    guard case .article = parsed.embeds[0], case .address(let reference) = parsed.embeds[1] else {
+      return XCTFail("The article comes first, then the address card")
+    }
+    XCTAssertEqual(reference.kind, 35129)
+    XCTAssertEqual(reference.identifier, "letter-forge")
+    XCTAssertFalse(parsed.displayContent.contains(app))
+    XCTAssertFalse(parsed.displayContent.contains(article))
+    XCTAssertTrue(parsed.displayContent.contains(malformed), "A malformed address stays text")
+    XCTAssertTrue(parsed.displayContent.contains("Built a tool"))
+  }
+
+  func testSummaryReadsAnAppListingWithABlossomIcon() throws {
+    let hash = "623b11a62c3ccc837925a9c7a187dfd3d1b987e5715d92beb44d77e85830092c"
+    let summary = NostrAddressableSummary(
+      event: try event(
+        kind: 35129,
+        publicKey: alice,
+        createdAt: 1_700_000_000,
+        tags: [
+          ["d", "letter-forge"], ["title", "Letter Forge"], ["icon", hash, "image/png"],
+          ["server", "https://cdn.example.com"],
+        ],
+        content: "Write and design self-folding letters, then print them"
+      )
+    )
+    XCTAssertEqual(summary.kindLabel, "App")
+    XCTAssertEqual(summary.systemImage, "app.badge")
+    XCTAssertEqual(summary.title, "Letter Forge")
+    XCTAssertEqual(summary.summary, "Write and design self-folding letters, then print them")
+    XCTAssertEqual(summary.imageURL?.absoluteString, "https://cdn.example.com/\(hash)")
+    XCTAssertEqual(summary.publicKey, alice)
+    XCTAssertEqual(summary.updatedAt, Date(timeIntervalSince1970: 1_700_000_000))
+  }
+
+  func testSummaryReadsKindZeroStyleJSONOfAHandler() throws {
+    let summary = NostrAddressableSummary(
+      event: try event(
+        kind: 31990,
+        publicKey: alice,
+        tags: [["d", "app"]],
+        content:
+          #"{"name":"Cool App","about":"Does things","picture":"https://example.com/p.png"}"#
+      )
+    )
+    XCTAssertEqual(summary.title, "Cool App")
+    XCTAssertEqual(summary.summary, "Does things")
+    XCTAssertEqual(summary.imageURL?.absoluteString, "https://example.com/p.png")
+  }
+
+  func testSummaryFallsBackToAltIdentifierAndAGenericLabel() throws {
+    let withAlt = NostrAddressableSummary(
+      event: try event(kind: 37777, publicKey: alice, tags: [["d", "x"], ["alt", "A custom thing"]])
+    )
+    XCTAssertEqual(withAlt.kindLabel, "Event")
+    XCTAssertEqual(withAlt.title, "A custom thing")
+
+    let identifierOnly = NostrAddressableSummary(
+      event: try event(kind: 37777, publicKey: alice, tags: [["d", "just-an-id"]])
+    )
+    XCTAssertEqual(identifierOnly.title, "just-an-id")
+
+    let bare = NostrAddressableSummary(event: try event(kind: 10002, publicKey: alice))
+    XCTAssertEqual(bare.title, "Untitled")
+    XCTAssertEqual(bare.summary, "")
+    XCTAssertNil(bare.imageURL)
+  }
+
+  func testSummaryNeverShowsOpaqueContentOrNonWebPictures() throws {
+    let ciphertext = String(repeating: "Zm9vYmFy", count: 20)
+    let summary = NostrAddressableSummary(
+      event: try event(
+        kind: 30000,
+        publicKey: alice,
+        tags: [["d", "list"], ["image", "javascript:alert(1)"], ["thumb", "file:///etc/passwd"]],
+        content: ciphertext
+      )
+    )
+    XCTAssertEqual(summary.summary, "")
+    XCTAssertNil(summary.imageURL)
+  }
+
+  func testSummaryBoundsLongText() throws {
+    let long = String(repeating: "word ", count: 200)
+    let summary = NostrAddressableSummary(
+      event: try event(
+        kind: 30402,
+        publicKey: alice,
+        tags: [["d", "x"], ["title", String(repeating: "t", count: 500)], ["summary", long]]
+      )
+    )
+    XCTAssertEqual(summary.title.count, NostrAddressableSummary.maximumTitleLength)
+    XCTAssertEqual(summary.summary.count, NostrAddressableSummary.maximumSummaryLength)
+  }
+
   // MARK: Lookup-only events
 
   func testOnlyPollsAndVoiceMessagesAreLookupOnly() {

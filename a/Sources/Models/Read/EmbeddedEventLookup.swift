@@ -4,8 +4,9 @@ import Foundation
 import NostrKit
 import SwiftData
 
-/// Resolves what an embed needs and the feed does not request: an article
-/// (`naddr`), a lookup-only event (poll, voice message) and a poll's responses.
+/// Resolves what an embed needs and the feed does not request: an article or
+/// another addressable event (`naddr`), a lookup-only event (poll, voice
+/// message) and a poll's responses.
 ///
 /// Each lookup is a one-shot query per relay, from the reference's hints, the
 /// author's published write relays and this device's relays, in that order. A
@@ -23,6 +24,7 @@ enum EmbeddedEventLookup {
   }
 
   private static let articles: NSCache<NSString, Box<NostrArticle>> = bounded(200)
+  private static let addressables: NSCache<NSString, Box<NostrAddressableSummary>> = bounded(200)
   private static let lookupOnlyEvents: NSCache<NSString, Box<LookupOnlyEvent>> = bounded(200)
 
   private static func bounded<Value>(_ limit: Int) -> NSCache<NSString, Box<Value>> {
@@ -46,7 +48,58 @@ enum EmbeddedEventLookup {
     modelContainer: ModelContainer
   ) async -> NostrArticle? {
     if let cached = cachedArticle(for: reference) { return cached }
-    guard reference.isArticle, let filterJSON = reference.filterJSON else { return nil }
+    guard reference.isArticle else { return nil }
+
+    let newest = await newestEvent(
+      for: reference,
+      activeRelayURLs: activeRelayURLs,
+      modelContainer: modelContainer
+    )
+    guard let article = newest.flatMap(NostrArticle.init(event:)) else { return nil }
+    articles.setObject(Box(article), forKey: reference.coordinate as NSString)
+    return article
+  }
+
+  // MARK: Other addressable events
+
+  static func cachedAddressable(for reference: NostrAddressReference) -> NostrAddressableSummary? {
+    addressables.object(forKey: reference.coordinate as NSString)?.value
+  }
+
+  /// What the generic card shows for the newest version of an addressable
+  /// event that has no card of its own. The event is only read to draw the
+  /// card: it is never stored and never enters a feed.
+  static func addressable(
+    for reference: NostrAddressReference,
+    activeRelayURLs: [URL],
+    modelContainer: ModelContainer
+  ) async -> NostrAddressableSummary? {
+    if let cached = cachedAddressable(for: reference) { return cached }
+    guard reference.usesSummaryCard else { return nil }
+
+    guard
+      let newest = await newestEvent(
+        for: reference,
+        activeRelayURLs: activeRelayURLs,
+        modelContainer: modelContainer
+      )
+    else {
+      return nil
+    }
+    let summary = NostrAddressableSummary(event: newest)
+    addressables.setObject(Box(summary), forKey: reference.coordinate as NSString)
+    return summary
+  }
+
+  /// The newest version of an addressable event that the asked relays return.
+  /// Replaceable events are selected after every relay has answered or timed
+  /// out, so a slow relay holding a newer version is not skipped.
+  private static func newestEvent(
+    for reference: NostrAddressReference,
+    activeRelayURLs: [URL],
+    modelContainer: ModelContainer
+  ) async -> Event? {
+    guard let filterJSON = reference.filterJSON else { return nil }
 
     let relays = await relayURLs(
       hints: reference.relayHints,
@@ -56,13 +109,8 @@ enum EmbeddedEventLookup {
     )
     let events = await query(filterJSON: filterJSON, relays: relays, stopsAtFirstEvent: false)
 
-    let newest =
-      events
-      .filter(reference.matches)
-      .max(by: { $0.createdAt.timestamp < $1.createdAt.timestamp })
-    guard let article = newest.flatMap(NostrArticle.init(event:)) else { return nil }
-    articles.setObject(Box(article), forKey: reference.coordinate as NSString)
-    return article
+    let versions = events.filter(reference.matches)
+    return versions.max(by: { $0.createdAt.timestamp < $1.createdAt.timestamp })
   }
 
   // MARK: Lookup-only events

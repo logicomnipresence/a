@@ -538,6 +538,8 @@ struct ProfileDetailView: View {
     )
   }
 
+  /// The banner runs edge to edge above the padded details. Only a profile
+  /// that published one gets it; the rest of the header is unchanged.
   @ViewBuilder
   private func profileHeader(
     username: String,
@@ -545,15 +547,30 @@ struct ProfileDetailView: View {
     bannerUrl: URL?,
     publicKey: String
   ) -> some View {
-    VStack(alignment: .leading, spacing: 18) {
-      // Above everything else and clear of the avatar. Only a profile that
-      // published a banner gets one; the rest of the header is unchanged.
+    VStack(alignment: .leading, spacing: 0) {
       if let bannerUrl {
         // A new address is a new picture: start from its own state.
         ProfileBannerView(url: bannerUrl)
           .id(bannerUrl)
       }
 
+      profileHeaderDetails(
+        username: username,
+        avatarUrl: avatarUrl,
+        hasBanner: bannerUrl != nil,
+        publicKey: publicKey
+      )
+    }
+  }
+
+  @ViewBuilder
+  private func profileHeaderDetails(
+    username: String,
+    avatarUrl: URL?,
+    hasBanner: Bool,
+    publicKey: String
+  ) -> some View {
+    VStack(alignment: .leading, spacing: 18) {
       HStack(alignment: .top, spacing: 16) {
         VStack(alignment: .leading, spacing: 5) {
           Text(username)
@@ -583,7 +600,7 @@ struct ProfileDetailView: View {
       profileActionSection
     }
     .padding(.horizontal, 16)
-    .padding(.top, 12)
+    .padding(.top, hasBanner ? 18 : 12)
     .padding(.bottom, 16)
   }
 
@@ -1313,9 +1330,10 @@ enum ProfileBannerImage {
   /// networks, so the header has its final height before the file arrives and
   /// the picture is cropped to fit instead of leaving bars.
   static let aspectRatio: CGFloat = 3
-  static let cornerRadius: CGFloat = 14
 
-  static let processor = DownsamplingImageProcessor(size: CGSize(width: 640, height: 214))
+  /// The banner spans the whole screen, so it is decoded for a full-width,
+  /// 3x display (about 1,200 pixels) instead of the narrower inset it had.
+  static let processor = DownsamplingImageProcessor(size: CGSize(width: 1_200, height: 400))
 
   /// The decoded banner when Kingfisher already holds it in memory.
   static func memoryCachedImage(for url: URL) -> UIImage? {
@@ -1350,9 +1368,7 @@ private struct ProfileBannerView: View {
       .skeletonShimmer(isActive: memoryImage == nil && !didLoad && !didFail)
       .aspectRatio(ProfileBannerImage.aspectRatio, contentMode: .fit)
       .overlay { banner }
-      .clipShape(
-        RoundedRectangle(cornerRadius: ProfileBannerImage.cornerRadius, style: .continuous)
-      )
+      .clipped()
       .accessibilityHidden(true)
   }
 

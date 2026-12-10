@@ -227,6 +227,9 @@ enum MediaUploadPolicy {
   static let optimizedImageLongEdge = 2_560
   static let maximumProfileImageByteCount: Int64 = 5 * 1_024 * 1_024
   static let optimizedProfileImageLongEdge = 1_024
+  /// A banner is a wide strip shown across the whole screen, so it keeps more
+  /// pixels than an avatar. It shares the avatar's byte budget.
+  static let optimizedProfileBannerLongEdge = 2_048
 
   static func maximumSourceByteCount(for kind: MediaUploadContentKind) -> Int64 {
     switch kind {

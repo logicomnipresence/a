@@ -476,7 +476,9 @@ class NostrData: ObservableObject {
     }
 
     if let existingRelay = nostrRelays.first(where: { $0.urlString == normalizedRelay }) {
-      if !existingRelay.connected {
+      // A relay waiting out its backoff reconnects on its own schedule; asking
+      // again here would cancel the wait and defeat the retry budget.
+      if !existingRelay.connected && !existingRelay.isAwaitingReconnect {
         existingRelay.connect()
       }
       return

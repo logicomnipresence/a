@@ -11,6 +11,16 @@
   cursor range has been skipped.
 - Empty completed pages are successful `upToDate` results, not failures.
 
+## Relay connections
+
+- A relay's retry budget refills only after its connection has carried traffic
+  (a received frame or an answered ping). A socket that opens and then fails on
+  the first frame does not refill it, so a relay that cannot be used runs out
+  of retries instead of cycling connect, open and fail forever.
+- Asking the relays to connect (`bootstrapConfiguredRelays`) never cancels a
+  retry that is already scheduled; the scheduled attempt is the next connection.
+  While a relay waits out its backoff it is not a participant of new requests.
+
 ## Pagination
 
 - Advancing a cursor must not create gaps across relays with different latency.
@@ -51,6 +61,17 @@
   a batch or connection limit must never become a total identity limit.
 - Rows keep public-key identity while metadata arrives so names and avatars can
   update without dropping contacts or changing navigation targets.
+- The keys stored on this device (Keys list and sidebar) read the cache only, so
+  their kind `0` is refreshed explicitly: at launch, on returning to the app,
+  when the network comes back, when a key is added, on opening Keys and on
+  pull to refresh. Each key is asked on its own NIP-65 write relays first, then
+  on the active and indexer relays, one key at a time and stored as it arrives.
+  A refresh respects the network toggle and a ten-minute interval per key; a
+  cancelled refresh leaves the keys it did not reach due.
+- A profile name is free text. `String.isValidName()` only rejects empty, blank
+  and invisible-only names, so "Leo Wandersleb" or "Jack 🌱" are shown as
+  written. `String.isValidUsername()` is the stricter rule for the handle typed
+  in the profile editor and is never used to judge a published name.
 - A followers count is a lower bound until a scan completes
   (`followedByRefreshedAt` is set). The UI shows it as "N+" and a running scan
   never lowers or zeroes a stored count. Partial follower writes are throttled
@@ -58,6 +79,8 @@
 
 ## Required regression scenarios
 
+- A relay that opens its socket and fails before delivering a frame exhausts
+  its retries; opening alone never refills the budget.
 - A slow relay responds after a fast relay without losing intermediate events.
 - More relay URLs than the concurrency limit still cover every author.
 - A slower relay with the newest replaceable event wins.

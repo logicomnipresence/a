@@ -1,13 +1,16 @@
 // a
 
+import Kingfisher
 import SwiftData
 import SwiftUI
 import UIKit
 
 // Renderers for the embeds that are not notes: an article card (NIP-23), a
-// poll with its results (NIP-88) and a voice message (NIP-A0). They render the
-// typed values of `NostrArticle`, `NostrPoll` and `NostrVoiceMessage`; relay
-// lookups and tag parsing live below, in `EmbeddedEventLookup` and the models.
+// generic card for any other addressable event, a poll with its results
+// (NIP-88) and a voice message (NIP-A0). They render the typed values of
+// `NostrArticle`, `NostrAddressableSummary`, `NostrPoll` and `NostrVoiceMessage`;
+// relay lookups and tag parsing live below, in `EmbeddedEventLookup` and the
+// models.
 
 // MARK: - Author
 
@@ -175,7 +178,7 @@ struct ArticleCard<Author: View>: View {
           .font(.footnote)
           .foregroundStyle(.secondary)
         Spacer(minLength: 8)
-        Text(Self.dateText(article.publishedAt))
+        Text(article.publishedAt.embedCardText)
           .font(.footnote)
           .foregroundStyle(.secondary)
       }
@@ -210,12 +213,15 @@ struct ArticleCard<Author: View>: View {
     .accessibilityElement(children: .combine)
     .accessibilityAddTraits(.isLink)
   }
+}
 
-  private static func dateText(_ date: Date) -> String {
-    let sameYear = Calendar.current.isDate(date, equalTo: Date(), toGranularity: .year)
+private extension Date {
+  /// "Mar 4", with the year when it is not this one.
+  var embedCardText: String {
+    let sameYear = Calendar.current.isDate(self, equalTo: Date(), toGranularity: .year)
     return sameYear
-      ? date.formatted(.dateTime.month(.abbreviated).day())
-      : date.formatted(.dateTime.month(.abbreviated).day().year())
+      ? formatted(.dateTime.month(.abbreviated).day())
+      : formatted(.dateTime.month(.abbreviated).day().year())
   }
 }
 
@@ -225,6 +231,190 @@ struct ArticleUnavailableCard: View {
       Label("Article", systemImage: "doc.text")
         .font(.footnote.weight(.semibold))
       Text("Article details aren't on your relays. Open it on the web.")
+        .font(.subheadline)
+        .foregroundStyle(.secondary)
+    }
+    .accessibilityElement(children: .combine)
+    .accessibilityAddTraits(.isLink)
+  }
+}
+
+// MARK: - Addressable event
+
+/// A linked replaceable or addressable event with no card of its own (an app,
+/// a listing, a live event, ...) as a generic summary card. The app has no
+/// reader for these kinds, so the card opens the event's public page.
+struct AddressableReferencePreview: View {
+  private enum Phase: Equatable {
+    case loading
+    case resolved(NostrAddressableSummary)
+    case notFound
+  }
+
+  let reference: NostrAddressReference
+
+  @EnvironmentObject private var nostrData: NostrData
+  @EnvironmentObject private var coordinator: Coordinator
+  @Environment(\.openURL) private var openURL
+
+  @State private var phase: Phase
+
+  init(reference: NostrAddressReference) {
+    self.reference = reference
+    _phase = State(
+      initialValue: EmbeddedEventLookup.cachedAddressable(for: reference).map(Phase.resolved)
+        ?? .loading
+    )
+  }
+
+  var body: some View {
+    Button {
+      if let url = reference.webURL {
+        openURL(url)
+      }
+    } label: {
+      Group {
+        switch phase {
+        case .loading:
+          MentionedNoteSkeleton(accessibilityLabel: "Loading linked event")
+        case .resolved(let summary):
+          AddressableCard(
+            summary: summary,
+            loadsImage: coordinator.selectedAttachmentLoadingMode == .automatically
+          ) {
+            EmbeddedAuthorLabel(publicKey: reference.publicKey)
+          }
+        case .notFound:
+          AddressableUnavailableCard()
+        }
+      }
+      .embedCard()
+    }
+    .buttonStyle(.plain)
+    .accessibilityHint("Opens the event on the web")
+    .task(id: reference) {
+      await resolve()
+    }
+  }
+
+  @MainActor
+  private func resolve() async {
+    if case .resolved = phase { return }
+    phase = .loading
+    let summary = await EmbeddedEventLookup.addressable(
+      for: reference,
+      activeRelayURLs: nostrData.storedRelays.activeRelayAddresses.compactMap(URL.init(string:)),
+      modelContainer: nostrData.modelContainer
+    )
+    guard !Task.isCancelled else { return }
+    phase = summary.map(Phase.resolved) ?? .notFound
+  }
+}
+
+struct AddressableCard<Author: View>: View {
+  let summary: NostrAddressableSummary
+  /// Whether the picture may be fetched: the attachment-loading setting.
+  let loadsImage: Bool
+  @ViewBuilder let author: Author
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      HStack(alignment: .firstTextBaseline, spacing: 6) {
+        Label(summary.kindLabel, systemImage: summary.systemImage)
+          .font(.footnote.weight(.semibold))
+        Spacer(minLength: 8)
+        Text(summary.updatedAt.embedCardText)
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+      }
+      .lineLimit(1)
+
+      HStack(alignment: .top, spacing: 12) {
+        if let imageURL = summary.imageURL {
+          AddressableThumbnail(
+            url: imageURL,
+            systemImage: summary.systemImage,
+            loadsImage: loadsImage
+          )
+        }
+
+        VStack(alignment: .leading, spacing: 4) {
+          Text(summary.title)
+            .font(.headline)
+            .foregroundStyle(.primary)
+            .lineLimit(2)
+            .multilineTextAlignment(.leading)
+
+          if !summary.summary.isEmpty {
+            Text(summary.summary)
+              .font(.subheadline)
+              .foregroundStyle(.secondary)
+              .lineLimit(3)
+              .multilineTextAlignment(.leading)
+          }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+      }
+
+      HStack(spacing: 8) {
+        author
+        Spacer(minLength: 8)
+        HStack(spacing: 4) {
+          Text("Open")
+          Image(systemName: "arrow.right")
+        }
+        .font(.footnote.weight(.semibold))
+        .foregroundStyle(.primary)
+      }
+      .padding(.top, 4)
+    }
+    .accessibilityElement(children: .combine)
+    .accessibilityAddTraits(.isLink)
+  }
+}
+
+/// The picture an addressable event publishes (an app icon, a cover). Without
+/// permission to load attachments, or while it loads, the kind's symbol
+/// stands in, so the card keeps its shape.
+private struct AddressableThumbnail: View {
+  static let size: CGFloat = 56
+
+  let url: URL
+  let systemImage: String
+  let loadsImage: Bool
+
+  var body: some View {
+    RoundedRectangle(cornerRadius: 12, style: .continuous)
+      .fill(SkeletonTone.soft)
+      .frame(width: Self.size, height: Self.size)
+      .overlay {
+        if loadsImage {
+          KFImage(url)
+            .setProcessor(
+              DownsamplingImageProcessor(
+                size: CGSize(width: Self.size * 3, height: Self.size * 3)
+              )
+            )
+            .resizable()
+            .cancelOnDisappear(true)
+            .coveringMediaFrame()
+        } else {
+          Image(systemName: systemImage)
+            .font(.title3)
+            .foregroundStyle(.secondary)
+        }
+      }
+      .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+      .accessibilityHidden(true)
+  }
+}
+
+struct AddressableUnavailableCard: View {
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Label("Linked event", systemImage: "square.stack")
+        .font(.footnote.weight(.semibold))
+      Text("Event details aren't on your relays. Open it on the web.")
         .font(.subheadline)
         .foregroundStyle(.secondary)
     }
@@ -563,6 +753,17 @@ struct VoiceMessageEmbed: View {
       wordCount: 640
     )
 
+    static let app = NostrAddressableSummary(
+      kind: 35129,
+      kindLabel: "App",
+      systemImage: "app.badge",
+      title: "Letter Forge",
+      summary: "Write and design self-folding letters, then print them",
+      imageURL: URL(string: "https://example.com/icon.png"),
+      publicKey: author,
+      updatedAt: Date(timeIntervalSince1970: 1_760_000_000)
+    )
+
     static let poll = NostrPoll(
       id: String(repeating: "b", count: 64),
       publicKey: author,
@@ -592,6 +793,21 @@ struct VoiceMessageEmbed: View {
       .embedCard()
 
       ArticleUnavailableCard()
+        .embedCard()
+    }
+    .padding()
+  }
+
+  #Preview("Address cards") {
+    VStack(spacing: 12) {
+      AddressableCard(summary: EmbedFixtures.app, loadsImage: false) {
+        Label("Alice", systemImage: "person.crop.circle")
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+      }
+      .embedCard()
+
+      AddressableUnavailableCard()
         .embedCard()
     }
     .padding()

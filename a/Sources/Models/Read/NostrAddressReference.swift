@@ -6,8 +6,11 @@ import NostrKit
 /// A NIP-19 `naddr` pointer to an addressable event: its kind, author, `d`
 /// identifier and relay hints, decoded once below SwiftUI.
 ///
-/// Only long-form articles (NIP-23, kind 30023) get a card today. Every other
-/// `naddr` stays visible text. See `docs/architecture/event-content.md`.
+/// Long-form articles (NIP-23, kind 30023) get an article card. Every other
+/// replaceable or addressable kind gets a generic summary card
+/// (`NostrAddressableSummary`). Both are lookup-only: the event is fetched to
+/// draw the card and never enters the feed. See
+/// `docs/architecture/event-content.md`.
 struct NostrAddressReference: Hashable, Sendable, Identifiable {
   static let articleKind = 30023
 
@@ -24,6 +27,17 @@ struct NostrAddressReference: Hashable, Sendable, Identifiable {
   var coordinate: String { "\(kind):\(publicKey):\(identifier)" }
 
   var isArticle: Bool { kind == Self.articleKind }
+
+  /// A replaceable (10000-19999) or addressable (30000-39999) kind: the only
+  /// kinds an `naddr` can name. An `naddr` with any other kind is malformed
+  /// and stays visible text.
+  var isAddressableKind: Bool {
+    (10_000..<20_000).contains(kind) || (30_000..<40_000).contains(kind)
+  }
+
+  /// Whether this address gets the generic summary card: an addressable kind
+  /// that has no card of its own.
+  var usesSummaryCard: Bool { !isArticle && isAddressableKind }
 
   /// A public page for the event. The app has no article reader, so this is
   /// where "Read article" goes.
@@ -155,6 +169,19 @@ enum NostrAddressLinks {
     return references
   }
 
+  /// Distinct addresses that get the generic summary card, in order of
+  /// appearance, up to `limit`.
+  static func summaryReferences(in content: String, limit: Int) -> [NostrAddressReference] {
+    var seen = Set<String>()
+    var references: [NostrAddressReference] = []
+    for match in matches(in: content)
+    where references.count < limit && match.reference.usesSummaryCard {
+      guard seen.insert(match.reference.coordinate).inserted else { continue }
+      references.append(match.reference)
+    }
+    return references
+  }
+
   /// Removes every link to one of `references`: their cards stand in for them.
   static func removing(_ references: [NostrAddressReference], from content: String) -> String {
     let coordinates = Set(references.map(\.coordinate))
@@ -213,5 +240,142 @@ struct NostrArticle: Hashable, Sendable {
       publicKey: event.publicKey.lowercased(),
       wordCount: event.content.split { $0.isWhitespace || $0.isNewline }.count
     )
+  }
+}
+
+/// What the generic card shows for an addressable event that has no card of
+/// its own (apps, listings, live events, calendar events, ...). It reads the
+/// tags most kinds share (`title`/`name`, `summary`/`description`,
+/// `image`/`thumb`/`picture`/`icon`, NIP-31 `alt`) and, for kinds that keep
+/// kind 0 style JSON in their content (NIP-89 handlers), that JSON.
+///
+/// This is the renderer fallback for kinds the app does not parse further. It
+/// never turns the event into a note, a reply or a feed row.
+struct NostrAddressableSummary: Hashable, Sendable {
+  static let maximumTitleLength = 200
+  static let maximumSummaryLength = 280
+  /// JSON metadata is only read from content this small.
+  private static let maximumMetadataBytes = 64 * 1_024
+
+  let kind: Int
+  let kindLabel: String
+  let systemImage: String
+  let title: String
+  let summary: String
+  let imageURL: URL?
+  let publicKey: String
+  let updatedAt: Date
+
+  init(
+    kind: Int,
+    kindLabel: String,
+    systemImage: String,
+    title: String,
+    summary: String,
+    imageURL: URL?,
+    publicKey: String,
+    updatedAt: Date
+  ) {
+    self.kind = kind
+    self.kindLabel = kindLabel
+    self.systemImage = systemImage
+    self.title = title
+    self.summary = summary
+    self.imageURL = imageURL
+    self.publicKey = publicKey
+    self.updatedAt = updatedAt
+  }
+
+  init(event: Event) {
+    func tag(_ name: String) -> String? {
+      Self.clean(event.tags.first { $0.id == name }?.otherInformation.first)
+    }
+
+    let metadata: [String: Any]? =
+      event.content.hasPrefix("{") && event.content.utf8.count <= Self.maximumMetadataBytes
+      ? (try? JSONSerialization.jsonObject(with: Data(event.content.utf8))) as? [String: Any]
+      : nil
+    func metadataText(_ key: String) -> String? {
+      Self.clean(metadata?[key] as? String)
+    }
+
+    let kind = event.kind.integerValue
+    let alt = tag("alt")
+    let label = Self.label(kind: kind)
+    let title =
+      tag("title") ?? tag("name") ?? metadataText("display_name") ?? metadataText("name")
+      ?? alt ?? tag("d") ?? "Untitled"
+    let summary =
+      tag("summary") ?? tag("description") ?? metadataText("about")
+      ?? (metadata == nil ? Self.prose(event.content) : nil) ?? ""
+
+    // `icon` may be a Blossom hash, served by the event's own `server` tag.
+    let icon = tag("icon").flatMap { value -> URL? in
+      if let url = Self.webURL(value) { return url }
+      guard value.count == 64, value.allSatisfy(\.isHexDigit),
+        let server = tag("server").flatMap({ Self.webURL($0) })
+      else { return nil }
+      return server.appendingPathComponent(value)
+    }
+
+    self.init(
+      kind: kind,
+      kindLabel: label.title,
+      systemImage: label.systemImage,
+      title: String(title.prefix(Self.maximumTitleLength)),
+      summary: String(summary.prefix(Self.maximumSummaryLength)),
+      imageURL: Self.webURL(tag("image")) ?? Self.webURL(tag("thumb"))
+        ?? Self.webURL(tag("picture")) ?? Self.webURL(metadataText("picture")) ?? icon
+        ?? Self.webURL(tag("banner")),
+      publicKey: event.publicKey.lowercased(),
+      updatedAt: Date(timeIntervalSince1970: TimeInterval(event.createdAt.timestamp))
+    )
+  }
+
+  /// A name and symbol for well-known kinds, a generic one otherwise.
+  static func label(kind: Int) -> (title: String, systemImage: String) {
+    switch kind {
+    case 30000: return ("Follow set", "person.2")
+    case 30003: return ("Bookmarks", "bookmark")
+    case 30009: return ("Badge", "rosette")
+    case 30024: return ("Draft", "doc.text")
+    case 30030: return ("Emoji set", "face.smiling")
+    case 30040, 30041: return ("Publication", "books.vertical")
+    case 30311: return ("Live event", "dot.radiowaves.left.and.right")
+    case 30402, 30403: return ("Listing", "tag")
+    case 30617: return ("Repository", "chevron.left.forwardslash.chevron.right")
+    case 30818: return ("Wiki", "book")
+    case 31922, 31923: return ("Calendar event", "calendar")
+    case 31924: return ("Calendar", "calendar")
+    case 31990, 35129, 35130: return ("App", "app.badge")
+    case 34235: return ("Video", "play.rectangle")
+    case 34236: return ("Short video", "play.rectangle")
+    case 34550: return ("Community", "person.3")
+    case 39000: return ("Group", "person.3")
+    default: return ("Event", "square.stack")
+    }
+  }
+
+  private static func clean(_ value: String?) -> String? {
+    guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !trimmed.isEmpty
+    else { return nil }
+    return trimmed
+  }
+
+  /// Plain content worth showing as a description. Long text without a single
+  /// space is ciphertext or an encoded blob, not a description.
+  private static func prose(_ content: String) -> String? {
+    guard let text = clean(content) else { return nil }
+    if text.count > 40, !text.contains(where: \.isWhitespace) { return nil }
+    return text
+  }
+
+  private static func webURL(_ value: String?) -> URL? {
+    guard let value, let url = URL(string: value),
+      let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+      url.host != nil
+    else { return nil }
+    return url
   }
 }

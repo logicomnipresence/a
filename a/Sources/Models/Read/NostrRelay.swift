@@ -690,6 +690,41 @@ actor RelayPersistenceActor {
   }
 }
 
+/// How many times, and how soon, a relay that dropped is asked to reconnect.
+///
+/// Opening the socket proves nothing: some relays accept the upgrade and then
+/// fail on the first frame. The budget therefore refills only once the
+/// connection has carried traffic (`recordHealthyConnection`), so a relay that
+/// cannot be used runs out of retries instead of cycling forever.
+struct RelayReconnectBackoff: Equatable {
+  let maximumRetries: Int
+  let delayStep: TimeInterval
+  let maximumDelay: TimeInterval
+  private(set) var retryCount = 0
+
+  init(maximumRetries: Int = 5, delayStep: TimeInterval = 1.5, maximumDelay: TimeInterval = 10) {
+    self.maximumRetries = maximumRetries
+    self.delayStep = delayStep
+    self.maximumDelay = maximumDelay
+  }
+
+  /// The wait before the next attempt, or nil once the budget is spent.
+  mutating func nextDelay() -> TimeInterval? {
+    guard retryCount < maximumRetries else { return nil }
+    retryCount += 1
+    return min(Double(retryCount) * delayStep, maximumDelay)
+  }
+
+  /// The connection delivered a frame or answered a ping.
+  mutating func recordHealthyConnection() {
+    retryCount = 0
+  }
+
+  mutating func reset() {
+    retryCount = 0
+  }
+}
+
 final class NostrRelay: NSObject, @unchecked Sendable {
 
   private static let textNoteSubscriptionLimit = 80
@@ -749,10 +784,13 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   var isConnecting = false
   var shouldReconnect = false
   var pingTimer: Timer?
-  var retryCount = 0
-  var maxRetries = 5
+  private var reconnectBackoff = RelayReconnectBackoff()
   private var connectionID = UUID().uuidString
   private var reconnectWorkItem: DispatchWorkItem?
+
+  /// A retry is already scheduled. Asking this relay to connect again would
+  /// only cancel the backoff it is waiting out.
+  var isAwaitingReconnect: Bool { reconnectWorkItem != nil }
 
   var subs: Int = 0
 
@@ -2590,7 +2628,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     isConnecting = false
     reconnectWorkItem?.cancel()
     reconnectWorkItem = nil
-    retryCount = 0
+    reconnectBackoff.reset()
     flushWorkItem?.cancel()
     flushWorkItem = nil
     profileRefreshWorkItem?.cancel()
@@ -2635,10 +2673,10 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   private func retryConnect() {
     guard shouldReconnect, !connected, !isConnecting, reconnectWorkItem == nil else { return }
 
-    if retryCount < maxRetries {
-      retryCount += 1
-      let delay = min(Double(retryCount) * 1.5, 10)
-      logRelay("RECONNECT scheduled retry=\(retryCount) delay=\(String(format: "%.1f", delay))")
+    if let delay = reconnectBackoff.nextDelay() {
+      logRelay(
+        "RECONNECT scheduled retry=\(reconnectBackoff.retryCount) delay=\(String(format: "%.1f", delay))"
+      )
       let workItem = DispatchWorkItem { [weak self] in
         self?.reconnectWorkItem = nil
         guard let self, self.shouldReconnect, !self.connected, !self.isConnecting else { return }
@@ -2648,7 +2686,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: workItem)
     } else {
       shouldReconnect = false
-      logRelay("RECONNECT abandoned retries=\(retryCount)")
+      logRelay("RECONNECT abandoned retries=\(reconnectBackoff.retryCount)")
     }
   }
 
@@ -2664,6 +2702,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
 
         switch result {
         case .success(let message):
+          self.reconnectBackoff.recordHealthyConnection()
           if case .string(let messageString) = message,
             let relayMessage = try? RelayMessage(text: messageString)
           {
@@ -2708,8 +2747,14 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       [weak self, weak task] _ in
       guard let self, let task, self.owns(task, connectionID: connectionID) else { return }
       task.sendPing(pongReceiveHandler: { [weak self, weak task] error in
-        guard let self, let task, let error else { return }
+        guard let self, let task else { return }
         DispatchQueue.main.async {
+          guard let error else {
+            if self.owns(task, connectionID: connectionID) {
+              self.reconnectBackoff.recordHealthyConnection()
+            }
+            return
+          }
           self.handleConnectionFailure(
             task: task,
             connectionID: connectionID,
@@ -3522,7 +3567,6 @@ extension NostrRelay: URLSessionWebSocketDelegate {
     authors.removeAll()  // TODO:
     startPing(for: webSocketTask, connectionID: connectionID)
     subscribe()
-    retryCount = 0
     logRelay("OPEN")
   }
 

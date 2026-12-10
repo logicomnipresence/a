@@ -6,13 +6,30 @@ import UniformTypeIdentifiers
 
 extension String {
 
-  //CORROBORATE IS A VALID NAME
+  /// A profile name worth showing. Names are free text ("Leo Wandersleb",
+  /// "Jack 🌱", "日本語"), so anything with at least one visible character
+  /// counts; only empty, blank and invisible-only strings do not.
   func isValidName() -> Bool {
+    unicodeScalars.contains { scalar in
+      !CharacterSet.whitespacesAndNewlines.contains(scalar)
+        && !CharacterSet.controlCharacters.contains(scalar)
+        && !Self.invisibleNameScalars.contains(scalar)
+    }
+  }
+
+  /// A handle typed into the profile editor: letters, digits, `_`, `+` and `-`,
+  /// with no spaces. Stricter than `isValidName()`, which judges names that
+  /// other people published.
+  func isValidUsername() -> Bool {
     if self.isEmpty {
       return false
     }
     return self.range(of: #"^[\w+\-]*$"#, options: [.regularExpression]) != nil
   }
+
+  private static let invisibleNameScalars: Set<Unicode.Scalar> = [
+    "\u{200B}", "\u{200C}", "\u{200D}", "\u{2060}", "\u{FEFF}",
+  ]
 
   func removingUrls() -> String {
     guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
@@ -90,6 +107,29 @@ extension URL {
       return nil
     }
     return UTType(mimeType: normalized)
+  }
+}
+
+/// The label of a destructive button in a list or form. The button's role
+/// colors the title red but leaves the icon in the tint color there, so the
+/// icon is colored here and the pair reads as one red action.
+struct DestructiveLabel: View {
+  private let title: LocalizedStringKey
+  private let systemImage: String
+
+  init(_ title: LocalizedStringKey, systemImage: String) {
+    self.title = title
+    self.systemImage = systemImage
+  }
+
+  var body: some View {
+    Label {
+      Text(title)
+        .foregroundStyle(.red)
+    } icon: {
+      Image(systemName: systemImage)
+        .foregroundStyle(.red)
+    }
   }
 }
 

@@ -15,8 +15,8 @@ Event content + tags
 ```
 
 `EventContentEmbed` is the extension point for content embedded in an event:
-event references, article references, YouTube, images, video and ordinary
-link previews. Parsing is pure and testable. A renderer may use a narrowly
+event references, article references, addressable-event references, YouTube,
+images, video and ordinary link previews. Parsing is pure and testable. A renderer may use a narrowly
 isolated platform bridge only when SwiftUI has no equivalent, such as WKWebView
 for a user-initiated YouTube player.
 
@@ -24,8 +24,21 @@ for a user-initiated YouTube player.
 
 - Distinct `note` and `nevent` references are preserved in source order.
 - Distinct `naddr` references to NIP-23 articles (kind 30023) become article
-  cards, after the event cards and in source order. Any other `naddr` (drafts,
-  streams, listings, ...) stays visible text.
+  cards, after the event cards and in source order.
+- Any other `naddr` of a replaceable or addressable kind (10000-19999,
+  30000-39999: apps, listings, live events, calendar events, drafts, ...)
+  becomes a generic summary card (`EventContentEmbed.address`), after the
+  article cards. Like articles, the event is looked up to draw the card
+  (`EmbeddedEventLookup.addressable`) and is never stored or shown as a feed row,
+  note or reply. `NostrAddressableSummary` reads the tags most kinds share
+  (`title`/`name`, `summary`/`description`, `image`/`thumb`/`picture`/`icon`
+  with its Blossom `server`, NIP-31 `alt`) and the kind 0 style JSON that
+  NIP-89 handlers keep in their content. Plain content is a description only
+  when it reads as prose, never ciphertext or an encoded blob. An unknown kind
+  keeps the generic "Event" label and its own `alt` or `d` for a title. An
+  `naddr` whose kind cannot be addressed stays visible text. The card opens the
+  event's public page; the picture is fetched only when attachment loading is
+  automatic, otherwise the kind's symbol stands in.
 - Nostr tokens inside an ordinary web URL are not extracted from that URL.
 - Only tokens represented by a card are removed from visible text.
 - YouTube watch, short, live, embed, `youtu.be` and YouTube Music links use one
@@ -59,9 +72,14 @@ is created at all; the caches below only make a created view cheaper.
 - **Profile banner** is the NIP-24 `banner` field of the kind 0 content. It is
   stored on `RUserProfile.banner` (empty by default, so older stores migrate
   without a reset), filled in by every kind 0 that reaches the app, and shown
-  above the profile header only when it is an http(s) address. Its frame is
-  always 3:1 so the header does not change height when it loads. Editing a
-  profile republishes the stored banner: the editor cannot change it, but
+  above the profile header only when it is an http(s) address. It runs the full
+  width of the screen, with no inset or rounded corners, and its frame is
+  always 3:1 so the header does not change height when it loads. The profile
+  editor adds, replaces and removes it like the photo: a picked picture is
+  uploaded when the profile is saved (resized to 2,048 px on its long edge,
+  within the avatar's 5 MB budget, and remembered so a retry does not upload
+  it twice); removing it publishes no `banner` key. The editor previews it in
+  the same 3:1 frame the profile uses. Any save republishes the banner, so
   leaving it out would erase it everywhere else. The kind 0 uploaded to the
   recovery store (`/api/identity-events`) is the whole signed event, so the
   banner travels in its content and needs no separate upload.

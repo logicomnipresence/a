@@ -1048,7 +1048,7 @@ struct RelayManager: View {
             Button(role: .destructive) {
               alert = .deleteAllRelays
             } label: {
-              Label("Delete All Relays", systemImage: "trash")
+              DestructiveLabel("Delete All Relays", systemImage: "trash")
             }
           }
         }
