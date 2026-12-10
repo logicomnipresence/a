@@ -106,6 +106,9 @@ for this bundle identifier.
    ```
 
 5. Wait for the Xcode Cloud Release workflow and App Store Connect processing.
+   Confirm within a few minutes that a `release/X.Y` build appears in App Store
+   Connect → Xcode Cloud → Builds (filter: Release). If none appears, see
+   [When a tag does not start a release build](#when-a-tag-does-not-start-a-release-build).
 6. Test the distributed build through TestFlight.
 7. Select that same build for App Review.
 8. Choose manual release, automatic release after approval, or phased release in
@@ -113,6 +116,32 @@ for this bundle identifier.
 
 If a released version is defective, ship a new version. App Store Connect does
 not support rolling customers back to a previous binary.
+
+## When a tag does not start a release build
+
+Xcode Cloud can miss a tag event while branch and pull request events keep
+arriving, so Continuous Integration still runs but Release never starts. This
+happened with `release/1.2`: the pushed tag produced no build, and Xcode Cloud
+only knew the old `release/1.0*` tags.
+
+1. Check what Xcode Cloud knows: App Store Connect → Xcode Cloud → Builds →
+   Start Build → Release → Tags, with the Mine filter off. Close the dialog
+   without starting a build. If the new tag is missing, the tag event did not
+   arrive; the workflow itself is not the problem.
+2. Push the same tag again, on the same commit, so GitHub sends the event again:
+
+   ```sh
+   git push origin :refs/tags/release/X.Y
+   git push origin release/X.Y
+   ```
+
+   This is safe only while no build has used that tag. Never move a release tag
+   to another commit; if a build already ran from it, cut a new version instead.
+3. Confirm that a `release/X.Y` build starts in Xcode Cloud → Builds.
+4. If it still does not start, check that the Xcode Cloud GitHub app keeps
+   access to this repository and its push events (GitHub → Settings →
+   Applications) before starting a build by hand. A manual build is the last
+   resort: it only offers tags that Xcode Cloud already knows.
 
 ## First-release App Store Connect checklist
 
