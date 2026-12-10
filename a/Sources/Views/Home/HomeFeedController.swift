@@ -294,7 +294,11 @@ final class HomeFeedController: ObservableObject {
       return .unavailable
     }
 
-    guard let committedItems = nostrData.completeHomeLatestRefresh(pageItems: page.items) else {
+    // The posts the counter promised are already cached: they join the page,
+    // so they show even when the relays answer slowly or not at all.
+    let pageItems = Self.uniqued(page.items + cachedPendingNewerItems())
+      .sorted(by: Self.sortNewestFirst)
+    guard let committedItems = nostrData.completeHomeLatestRefresh(pageItems: pageItems) else {
       logDebug("latest refresh failed scope=\(scope.debugDescription) pending=\(pendingNewerCount)")
       return .failed
     }
@@ -309,11 +313,17 @@ final class HomeFeedController: ObservableObject {
       }
     }
 
-    clearPendingNewer()
     guard !committedItems.isEmpty else {
+      // Nothing came back although posts were promised: keep the counter.
+      if hadPendingNewer {
+        logDebug("latest refresh empty with pending=\(pendingNewerCount) scope=\(scope.debugDescription)")
+        return .failed
+      }
+      clearPendingNewer()
       logDebug("latest refresh completed scope=\(scope.debugDescription) newer=0 received=0")
       return .upToDate
     }
+    clearPendingNewer()
     let latestItems = Array(
       Self.uniqued(committedItems + visibleItems)
         .sorted(by: Self.sortNewestFirst)
@@ -705,6 +715,33 @@ final class HomeFeedController: ObservableObject {
       max(pendingNewerIds.count, admissionPendingCount),
       maximumPendingNewerNotes
     )
+  }
+
+  /// The waiting posts the counter shows, read back from the cache with the
+  /// same scope rules as every other cached row.
+  private func cachedPendingNewerItems() -> [FeedItem] {
+    guard let modelContainer, !pendingNewerIds.isEmpty else { return [] }
+    return Self.cachedItems(in: modelContainer, scope: scope, ids: pendingNewerIds)
+  }
+
+  static func cachedItems(
+    in modelContainer: ModelContainer,
+    scope: FeedScope,
+    ids: Set<String>
+  ) -> [FeedItem] {
+    guard !ids.isEmpty else { return [] }
+    let context = ModelContext(modelContainer)
+    let notes = (try? context.fetch(
+      FetchDescriptor<RTextNote>(predicate: #Predicate { ids.contains($0.eventId) })
+    )) ?? []
+    let reposts = (try? context.fetch(
+      FetchDescriptor<RRepost>(predicate: #Predicate { ids.contains($0.eventId) })
+    )) ?? []
+
+    return (notes.map(FeedItem.init(textNote:)) + reposts.compactMap(FeedItem.init(repost:)))
+      .filter { ids.contains($0.id) }
+      .filter { scope.accepts($0) && scope.textNoteFeedScope.matches($0) }
+      .sorted(by: Self.sortNewestFirst)
   }
 
   private func fetchCachedItems(

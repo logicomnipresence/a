@@ -272,6 +272,50 @@ final class HomeFeedBackpressureTests: XCTestCase {
   }
 
   @MainActor
+  func testWaitingPostsAreReadBackFromTheCacheWithTheScopeRules() throws {
+    let schema = Schema([RTextNote.self, RRepost.self, RUserProfile.self])
+    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+    let container = try ModelContainer(for: schema, configurations: [configuration])
+    let context = ModelContext(container)
+    let now = Date()
+    let rootID = String(repeating: "b", count: 64)
+
+    context.insert(
+      RTextNote(eventId: "waiting", publicKey: String(repeating: "a", count: 64), content: "New post", createdAt: now)
+    )
+    context.insert(
+      RTextNote(
+        eventId: "waiting-reply",
+        publicKey: String(repeating: "a", count: 64),
+        content: "A reply",
+        createdAt: now,
+        rootEventId: rootID,
+        replyEventId: rootID
+      )
+    )
+    context.insert(
+      RTextNote(eventId: "other", publicKey: String(repeating: "c", count: 64), content: "Not waiting", createdAt: now)
+    )
+    try context.save()
+
+    let items = HomeFeedController.cachedItems(
+      in: container,
+      scope: .global,
+      ids: ["waiting", "waiting-reply", "missing"]
+    )
+
+    XCTAssertEqual(items.map(\.id), ["waiting"])
+  }
+
+  func testRelaySocketsNeverNegotiateCompression() throws {
+    let url = try XCTUnwrap(URL(string: "wss://relay.example.com"))
+    let request = URLRequest.nostrRelayWebSocket(url)
+
+    XCTAssertEqual(request.url, url)
+    XCTAssertEqual(request.value(forHTTPHeaderField: "Sec-WebSocket-Extensions"), "")
+  }
+
+  @MainActor
   func testProfileCacheIncludesAuthoredReplies() throws {
     let schema = Schema([RTextNote.self, RRepost.self, RUserProfile.self])
     let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)

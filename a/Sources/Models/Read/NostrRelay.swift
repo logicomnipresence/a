@@ -61,6 +61,13 @@ private final class NostrEventIngestionGate {
     return true
   }
 
+  /// Whether the event was already ingested this session, without claiming it.
+  func hasClaimed(_ eventID: String) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return eventIDs.contains(eventID)
+  }
+
   func reset() {
     lock.lock()
     defer { lock.unlock() }
@@ -910,7 +917,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     let activeConnectionID = connectionID
     logRelay("CONNECT")
 
-    let request = URLRequest(url: url)
+    let request = URLRequest.nostrRelayWebSocket(url)
     let session = URLSession(configuration: .default, delegate: self, delegateQueue: .main)
     let task = session.webSocketTask(with: request)
     webSocketSession = session
@@ -3162,6 +3169,10 @@ final class NostrRelay: NSObject, @unchecked Sendable {
       advanceHomeLiveCursor(to: Int64(event.createdAt.timestamp))
     }
 
+    // Already ingested from another relay or an earlier page: it is cached or
+    // shown, so it must not be counted as a new post again.
+    guard !NostrEventIngestionGate.shared.hasClaimed(event.id) else { return }
+
     if isFeedLiveEvent && bootstrapedTextNotes {
       let admission = homeLiveAdmission(
         event.id,
@@ -3316,6 +3327,10 @@ final class NostrRelay: NSObject, @unchecked Sendable {
         if isFeedLiveEvent {
           advanceHomeLiveCursor(to: Int64(event.createdAt.timestamp))
         }
+
+        // Already ingested from another relay or an earlier page: it is cached
+        // or shown, so it must not be counted as a new post again.
+        guard !NostrEventIngestionGate.shared.hasClaimed(event.id) else { return }
 
         if isFeedLiveEvent && bootstrapedTextNotes,
           let feedItem = FeedItem(networkEvent: event)

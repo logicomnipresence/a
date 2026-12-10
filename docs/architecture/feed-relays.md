@@ -13,6 +13,19 @@
 
 ## Relay connections
 
+- Every relay socket is opened with `URLRequest.nostrRelayWebSocket`, which
+  turns off permessage-deflate: the long-lived feed connection, one-shot
+  queries, publishing and messages. URLSession's compression fails on the
+  second compressed frame from common relays (strfry), so a socket that kept it
+  delivered one live event and then failed and reconnected in a loop: the
+  new-posts counter showed one post and the feed stopped receiving any.
+- A live event that was already ingested this session (from another relay or
+  an earlier page) is never counted as a new post again; it is already cached
+  or shown.
+- The new-posts counter promises posts that are already cached. Tapping it
+  merges those cached posts with the latest relay page, so they show even when
+  the relays answer slowly or not at all. A refresh that returns nothing while
+  posts were promised keeps the counter and reports the failure.
 - A relay's retry budget refills only after its connection has carried traffic
   (a received frame or an answered ping). A socket that opens and then fails on
   the first frame does not refill it, so a relay that cannot be used runs out
