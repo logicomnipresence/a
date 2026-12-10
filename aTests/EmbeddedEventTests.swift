@@ -51,6 +51,35 @@ final class EmbeddedEventTests: XCTestCase {
     XCTAssertFalse(draft.isArticle)
   }
 
+  func testEventIdentifiersCarryHintsOnlyInNevent() throws {
+    let id = String(repeating: "7", count: 64)
+    let author = String(repeating: "a", count: 64)
+    let bare = NostrEventReference(id: id)
+    let hinted = NostrEventReference(
+      id: id,
+      relayHints: ["wss://relay.example.com"],
+      kind: 1,
+      publicKey: author
+    )
+
+    let note = try XCTUnwrap(bare.encodedIdentifier)
+    XCTAssertTrue(note.hasPrefix("note1"))
+    XCTAssertEqual(bare.noteIdentifier, note)
+    XCTAssertEqual(hinted.noteIdentifier, note)
+    XCTAssertEqual(bare.canonicalLink, "nostr:\(note)")
+
+    let nevent = try XCTUnwrap(hinted.encodedIdentifier)
+    XCTAssertTrue(nevent.hasPrefix("nevent1"))
+    let decoded = try XCTUnwrap(NostrEventReference(rawValue: nevent))
+    XCTAssertEqual(decoded.id, id)
+    XCTAssertEqual(decoded.relayHints, ["wss://relay.example.com"])
+    XCTAssertEqual(decoded.publicKey, author)
+    XCTAssertEqual(decoded.kind, 1)
+
+    XCTAssertNil(NostrEventReference(id: "abc").encodedIdentifier)
+    XCTAssertEqual(NostrEventReference(id: "abc").canonicalLink, "nostr:abc")
+  }
+
   func testAddressReferenceRejectsOtherEntitiesAndIncompleteRecords() throws {
     let event = NostrEventReference(id: String(repeating: "7", count: 64)).canonicalLink
     XCTAssertNil(NostrAddressReference(rawValue: event))

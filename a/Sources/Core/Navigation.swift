@@ -90,6 +90,13 @@ final class AppNavigation: ObservableObject {
     path.isEmpty
   }
 
+  /// True when the screen on top is this person's profile, where a link to
+  /// that same profile would lead nowhere.
+  func isShowingProfile(_ publicKey: String) -> Bool {
+    guard case .profile(let visiblePublicKey) = path.last else { return false }
+    return visiblePublicKey.caseInsensitiveCompare(publicKey) == .orderedSame
+  }
+
   func push(
     _ route: Route,
     file: StaticString = #fileID,

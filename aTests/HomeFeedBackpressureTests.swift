@@ -1006,7 +1006,7 @@ final class HomeFeedBackpressureTests: XCTestCase {
       newestCursor: 12
     )
 
-    XCTAssertEqual(completed.items.map(\.id), ["live-a", "live-b", "page"])
+    XCTAssertEqual(completed.items?.map(\.id), ["live-a", "live-b", "page"])
     XCTAssertEqual(completed.snapshot.state, .collecting)
     XCTAssertEqual(completed.snapshot.pendingCount, 0)
     XCTAssertEqual(completed.snapshot.latestObservedCursor, 13)
@@ -1025,7 +1025,7 @@ final class HomeFeedBackpressureTests: XCTestCase {
       newestCursor: nil
     )
 
-    XCTAssertEqual(completed.items.map(\.id), ["live"])
+    XCTAssertEqual(completed.items?.map(\.id), ["live"])
     XCTAssertEqual(completed.snapshot.state, .collecting)
     XCTAssertEqual(completed.snapshot.pendingCount, 0)
     XCTAssertEqual(completed.snapshot.latestObservedCursor, 12)
@@ -1041,9 +1041,77 @@ final class HomeFeedBackpressureTests: XCTestCase {
       newestCursor: nil
     )
 
-    XCTAssertTrue(completed.items.isEmpty)
+    XCTAssertEqual(completed.items?.isEmpty, true)
     XCTAssertEqual(completed.snapshot.state, .collecting)
     XCTAssertEqual(completed.snapshot.pendingCount, 0)
+  }
+
+  func testEmptyLatestPageWithWaitingPostsFailsAndKeepsTheCount() {
+    let admission = HomeLiveEventAdmission(capacity: 3, refreshCapacity: 2)
+    _ = admission.activate()
+    XCTAssertEqual(admit("waiting-a", at: 1, to: admission), .collectBacklog)
+    XCTAssertEqual(admit("waiting-b", at: 2, to: admission), .collectBacklog)
+    XCTAssertEqual(admission.beginRefresh().state, .refreshing)
+
+    let completed = admission.completeRefresh(pageItems: [], newestCursor: nil)
+
+    XCTAssertNil(completed.items)
+    XCTAssertEqual(completed.snapshot.state, .refreshFailed)
+    XCTAssertEqual(completed.snapshot.pendingCount, 2)
+
+    // Trying again starts a new refresh from the failed state.
+    XCTAssertEqual(admission.beginRefresh().state, .refreshing)
+    let retried = admission.completeRefresh(
+      pageItems: [item("waiting-b", at: 2), item("waiting-a", at: 1)],
+      newestCursor: 2
+    )
+    XCTAssertEqual(retried.items?.map(\.id), ["waiting-b", "waiting-a"])
+    XCTAssertEqual(retried.snapshot.state, .collecting)
+    XCTAssertEqual(retried.snapshot.pendingCount, 0)
+  }
+
+  func testLookupByIDReturnsRepliesThatTheFeedHides() throws {
+    let root = String(repeating: "f", count: 64)
+    let reply = try textNoteEvent(id: "b", tags: [["e", root, "", "root"]])
+    let other = try textNoteEvent(id: "c", tags: [])
+
+    let items = NostrRelay.lookedUpItems([other, reply], eventID: reply.id)
+
+    XCTAssertEqual(items.map(\.id), [reply.id])
+    XCTAssertTrue(items.first?.isReply == true)
+    XCTAssertNil(FeedItem(networkEvent: reply))
+  }
+
+  func testCounterOnlyCountsWhatTheHomeScopeShows() {
+    let admission = HomeLiveEventAdmission(capacity: 5, refreshCapacity: 2)
+    let scope = FeedScope.global
+    admission.setDisplayRule { scope.accepts($0) }
+    _ = admission.activate()
+
+    let note = admission.admit(eventID: "note", createdAt: 1, item: item("note", at: 1))
+    let reply = admission.admit(
+      eventID: "reply",
+      createdAt: 2,
+      item: feedItem("reply", at: 2, replyTo: "note")
+    )
+
+    XCTAssertEqual(note.decision, .collectBacklog)
+    XCTAssertEqual(reply.decision, .notShownInHome)
+    XCTAssertFalse(reply.shouldNotifyObservers)
+    XCTAssertEqual(admission.snapshot().pendingCount, 1)
+
+    // A reply that arrives while refreshing is not merged into the page either.
+    XCTAssertEqual(admission.beginRefresh().state, .refreshing)
+    XCTAssertEqual(
+      admission.admit(
+        eventID: "late-reply",
+        createdAt: 3,
+        item: feedItem("late-reply", at: 3, replyTo: "note")
+      ).decision,
+      .notShownInHome
+    )
+    let completed = admission.completeRefresh(pageItems: [item("note", at: 1)], newestCursor: 1)
+    XCTAssertEqual(completed.items?.map(\.id), ["note"])
   }
 
   func testMemoryWarningDropsBacklogButRetainsScalarCursorForRebase() {

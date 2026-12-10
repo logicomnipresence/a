@@ -41,6 +41,10 @@ enum HomeLiveCollectionState: Equatable, Sendable {
 enum HomeLiveAdmissionDecision: Equatable, Sendable {
   case collectBacklog
   case collectRefreshHandoff
+  /// Delivered by the Home subscription but not something Home shows (a reply
+  /// in a feed without replies). It is still cached for its thread, and it is
+  /// never counted as a new post or merged into a refresh.
+  case notShownInHome
   case dropDuplicate
   case dropSaturated
   case dropInactive
@@ -68,6 +72,10 @@ final class HomeLiveEventAdmission {
   private var refreshItemsByID: [String: FeedItem] = [:]
   private var latestObservedCursor: Int64?
   private var lastDeactivatedAt: Date?
+  /// What the active Home scope shows. The relay subscription only selects by
+  /// author or term, so without this rule replies would be promised by the
+  /// new-posts counter and then dropped by the latest page.
+  private var showsItem: (@Sendable (FeedItem) -> Bool)?
 
   init(
     capacity: Int = 100,
@@ -135,6 +143,12 @@ final class HomeLiveEventAdmission {
     return makeSnapshot()
   }
 
+  func setDisplayRule(_ rule: (@Sendable (FeedItem) -> Bool)?) {
+    lock.lock()
+    defer { lock.unlock() }
+    showsItem = rule
+  }
+
   func beginRefresh() -> HomeLiveAdmissionSnapshot {
     lock.lock()
     defer { lock.unlock() }
@@ -148,9 +162,17 @@ final class HomeLiveEventAdmission {
   func completeRefresh(
     pageItems: [FeedItem],
     newestCursor: Int64?
-  ) -> (items: [FeedItem], snapshot: HomeLiveAdmissionSnapshot) {
+  ) -> (items: [FeedItem]?, snapshot: HomeLiveAdmissionSnapshot) {
     lock.lock()
     defer { lock.unlock() }
+
+    // Posts were waiting and no relay returned anything: the page failed, the
+    // feed is not current. The backlog and its count stay so Home can say so
+    // and the person can try again.
+    if pageItems.isEmpty, refreshItemsByID.isEmpty, !pendingEventIDs.isEmpty {
+      state = .refreshFailed
+      return (nil, makeSnapshot())
+    }
 
     var itemsByID = refreshItemsByID
     for item in pageItems {
@@ -195,6 +217,14 @@ final class HomeLiveEventAdmission {
   ) -> HomeLiveAdmissionResult {
     lock.lock()
     defer { lock.unlock() }
+
+    if let item, let showsItem, !showsItem(item) {
+      return HomeLiveAdmissionResult(
+        decision: .notShownInHome,
+        snapshot: makeSnapshot(),
+        shouldNotifyObservers: false
+      )
+    }
 
     let previousState = state
     let previousPendingCount = pendingEventIDs.count
@@ -307,6 +337,16 @@ class NostrData: ObservableObject {
   private var homeLiveObservers: [UUID: (HomeLiveAdmissionSnapshot) -> Void] = [:]
   private let homeLiveAdmission = HomeLiveEventAdmission()
   private var textNoteFeedScope: TextNoteFeedScope = .global
+  private var homeFeedScope: FeedScope?
+  private final class LookedUpTextNote {
+    let item: FeedItem
+    init(_ item: FeedItem) { self.item = item }
+  }
+  private let lookedUpTextNotes: NSCache<NSString, LookedUpTextNote> = {
+    let cache = NSCache<NSString, LookedUpTextNote>()
+    cache.countLimit = 200
+    return cache
+  }()
   private var visibleZapReceiptEventIDs = Set<String>()
   private var retainedZapReceiptEventIDs: [String] = []
   private let contactListFetchCooldown: TimeInterval = 10
@@ -862,13 +902,47 @@ class NostrData: ObservableObject {
     }
   }
 
+  /// A note by id: the cache, then this device's relays, then, like the
+  /// thread screen, the reference's relay hints and its author's write relays.
+  @MainActor
   func fetchTextNoteEvent(reference: NostrEventReference) async -> FeedItem? {
-    if let cachedItem = cachedTextNoteEvent(eventID: reference.id) {
+    if let cachedItem = cachedTextNoteEvent(eventID: reference.id)
+      ?? lookedUpTextNotes.object(forKey: reference.id as NSString)?.item
+    {
       return cachedItem
     }
 
     guard isNetworkEnabled else { return nil }
 
+    if let item = await fetchTextNoteEventFromConnectedRelays(eventID: reference.id) {
+      return item
+    }
+    guard !Task.isCancelled else { return nil }
+
+    let hintRelayURLs = reference.relayHints.compactMap(PublishedRelayListPolicy.normalizedRelayURL)
+    guard reference.publicKey != nil || !hintRelayURLs.isEmpty else { return nil }
+
+    let activeRelayURLs = storedRelays.activeRelayAddresses.compactMap(URL.init(string:))
+    let event = await AuthorOutboxLookup.fetchEvent(
+      id: reference.id,
+      authorPublicKey: reference.publicKey?.lowercased(),
+      hintRelayURLs: hintRelayURLs,
+      discoveryRelayURLs: activeRelayURLs,
+      excludingRelayURLs: activeRelayURLs,
+      modelContainer: modelContainer
+    )
+    guard let event, event.kind == .textNote,
+      let item = NostrRelay.lookedUpItems([event], eventID: reference.id).first
+    else {
+      return nil
+    }
+    // Found outside this device's relays, so the relay cache never sees it:
+    // remember it for the session so the card does not ask again.
+    lookedUpTextNotes.setObject(LookedUpTextNote(item), forKey: reference.id as NSString)
+    return item
+  }
+
+  private func fetchTextNoteEventFromConnectedRelays(eventID: String) async -> FeedItem? {
     bootstrapConfiguredRelays()
 
     let relays = nostrRelays.filter { $0.connected || $0.isConnecting }
@@ -881,12 +955,12 @@ class NostrData: ObservableObject {
 
       func relayDidComplete(with items: [FeedItem]) {
         lock.lock()
-        for item in items where item.id == reference.id {
+        for item in items where item.id == eventID {
           itemByID[item.id] = item
         }
         completedCount += 1
         let shouldComplete = completedCount == relays.count
-        let item = itemByID[reference.id]
+        let item = itemByID[eventID]
         lock.unlock()
 
         guard shouldComplete else { return }
@@ -897,7 +971,7 @@ class NostrData: ObservableObject {
       }
 
       for relay in relays {
-        relay.subscribeTextNoteEvent(eventID: reference.id) { items in
+        relay.subscribeTextNoteEvent(eventID: eventID) { items in
           relayDidComplete(with: items)
         }
       }
@@ -1634,14 +1708,20 @@ class NostrData: ObservableObject {
     }
   }
 
-  func updateTextNoteFeedScope(_ scope: TextNoteFeedScope) {
-    guard textNoteFeedScope != scope else { return }
+  /// The relays select Home's live events by the scope's authors or terms;
+  /// the admission keeps only what the scope shows, so the new-posts counter
+  /// counts the same posts the latest page will bring.
+  func updateHomeFeedScope(_ scope: FeedScope) {
+    guard homeFeedScope != scope else { return }
 
-    textNoteFeedScope = scope
+    homeFeedScope = scope
+    homeLiveAdmission.setDisplayRule { scope.accepts($0) }
+    let textScope = scope.textNoteFeedScope
+    textNoteFeedScope = textScope
     notifyHomeLiveSnapshot(homeLiveAdmission.reset(collecting: true))
 
     for relay in nostrRelays {
-      relay.setTextNoteFeedScope(scope)
+      relay.setTextNoteFeedScope(textScope)
     }
   }
 
@@ -1717,13 +1797,15 @@ class NostrData: ObservableObject {
     notifyHomeLiveSnapshot(homeLiveAdmission.beginRefresh())
   }
 
-  func completeHomeLatestRefresh(pageItems: [FeedItem]) -> [FeedItem] {
+  /// The committed latest items, or nil when posts were waiting and the page
+  /// came back empty: then Home keeps its feed and counter and reports it.
+  func completeHomeLatestRefresh(pageItems: [FeedItem]) -> [FeedItem]? {
     let newestCursor = pageItems.first?.createdAtTimestamp
     let result = homeLiveAdmission.completeRefresh(
       pageItems: pageItems,
       newestCursor: newestCursor
     )
-    if let committedCursor = result.items.first?.createdAtTimestamp {
+    if let committedCursor = result.items?.first?.createdAtTimestamp {
       for relay in nostrRelays {
         relay.advanceHomeLiveCursor(to: committedCursor)
       }

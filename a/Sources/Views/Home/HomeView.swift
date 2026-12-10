@@ -766,6 +766,10 @@ struct HomeView: View {
       }
       EfimerousManager.shared.showMessage("No new Crew posts to show.")
       return
+    case .failed:
+      guard showsNoNewCrewFeedback, viewIsVisible, navigation.isAtRoot else { return }
+      EfimerousManager.shared.showMessage("Couldn't load new posts. Try again.")
+      return
     case .unavailable:
       return
     }
@@ -1154,7 +1158,7 @@ struct HomeView: View {
 
   private func applyFeedScope() {
     let scope = currentFeedScope
-    nostrData.updateTextNoteFeedScope(scope.textNoteFeedScope)
+    nostrData.updateHomeFeedScope(scope)
     let didChangeScope = feedController.setScope(scope)
     refreshVisibleSupplements()
     prefetchWarmMedia()
@@ -1857,7 +1861,7 @@ final class FeedEventSupplementStore: ObservableObject {
     let mentionPublicKeys = Set(mentionPublicKeysByItemID.values.joined())
     let replyParentPublicKeysByItemID: [String: String] = Dictionary(
       uniqueKeysWithValues: visibleItems.compactMap { item -> (String, String)? in
-        guard let publicKey = ThreadReplyContext(tags: item.tags)?.parentAuthorPublicKey else {
+        guard let publicKey = ThreadReplyContext(feedItem: item)?.parentAuthorPublicKey else {
           return nil
         }
         return (item.id, publicKey)

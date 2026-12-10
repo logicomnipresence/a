@@ -772,6 +772,66 @@ final class ThreadConversationContextTests: XCTestCase {
     XCTAssertNil(context?.parentAuthorPublicKey)
   }
 
+  func testReplyContextLooksUpTheAnsweredNoteByEventID() {
+    let rootAuthor = String(repeating: "b", count: 64)
+    let parentAuthor = String(repeating: "c", count: 64)
+
+    let direct = ThreadReplyContext(
+      tags: [NostrTag(id: "e", values: ["root", "wss://relay.example.com", "root", rootAuthor])]
+    )
+    XCTAssertEqual(direct?.parentEventReference?.id, "root")
+    XCTAssertEqual(direct?.parentEventReference?.publicKey, rootAuthor)
+    XCTAssertEqual(direct?.parentEventReference?.relayHints, ["wss://relay.example.com"])
+    XCTAssertNil(direct?.parentEventReference?.kind)
+    XCTAssertEqual(direct?.answersNoteInThread, false)
+
+    let nested = ThreadReplyContext(
+      tags: [
+        NostrTag(id: "e", values: ["root", "", "root", rootAuthor]),
+        NostrTag(id: "e", values: ["parent", "", "reply", parentAuthor]),
+      ]
+    )
+    XCTAssertEqual(nested?.parentEventReference?.id, "parent")
+    XCTAssertEqual(nested?.parentEventReference?.publicKey, parentAuthor)
+    XCTAssertEqual(nested?.answersNoteInThread, true)
+  }
+
+  func testCachedFeedRowsWithoutTagsStillAnswerTheirParent() {
+    let root = String(repeating: "a", count: 64)
+    let parent = String(repeating: "b", count: 64)
+
+    let nested = ThreadReplyContext(feedItem: cachedRow(replyTo: parent, root: root))
+    XCTAssertEqual(nested?.target.focused.canonicalKey, "e:\(parent)")
+    XCTAssertEqual(nested?.target.root.canonicalKey, "e:\(root)")
+    XCTAssertEqual(nested?.answersNoteInThread, true)
+    XCTAssertEqual(nested?.parentEventReference?.id, parent)
+    XCTAssertNil(nested?.parentAuthorPublicKey)
+
+    let direct = ThreadReplyContext(feedItem: cachedRow(replyTo: nil, root: root))
+    XCTAssertEqual(direct?.target.focused.canonicalKey, "e:\(root)")
+    XCTAssertEqual(direct?.answersNoteInThread, false)
+
+    XCTAssertNil(ThreadReplyContext(feedItem: cachedRow(replyTo: nil, root: nil)))
+    XCTAssertNil(ThreadReplyContext(feedItem: cachedRow(replyTo: "not an id", root: nil)))
+  }
+
+  private func cachedRow(replyTo: String?, root: String?) -> FeedItem {
+    FeedItem(
+      id: "row",
+      pubkey: String(repeating: "c", count: 64),
+      createdAt: Date(timeIntervalSince1970: 1),
+      createdAtTimestamp: 1,
+      content: "Damn son",
+      tags: [],
+      replyTo: replyTo,
+      rootEventId: root,
+      hashtags: [],
+      isSensitiveContent: false,
+      sensitiveContentReason: "",
+      repost: nil
+    )
+  }
+
   func testReplyContextAuthorIsNormalizedOrDropped() {
     let upper = String(repeating: "AB", count: 32)
 

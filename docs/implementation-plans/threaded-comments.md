@@ -67,11 +67,13 @@ A reply that already has replies in the cache shows one row under its action bar
 
 #### Reply context in feeds
 
-A note in the feed or on a profile that answers another note carries one line above its text: `Replying to <name>`, with the name of the parent's author and a small turn arrow. Opening it pushes the parent's thread, which shows its own conversation above.
+A note in the feed or on a profile that answers another note shows the note it answers as a card above its text, so the reply reads in context. The card is the quoted-note card (`EventReferencePreview`) with a line inside it: `Replying to`, or `Replying in a thread` when the answered note is itself a reply. Opening it pushes the answered note's thread, which shows its own conversation above.
 
-- The context is read from the note's own `e` tags by the same NIP-10 rules as the thread screen (`NIP10ThreadStrategy.references(in:)`): marked tags first, positional tags for older clients, mentions never. A note that answers nothing shows no line.
-- It never fetches the parent. The parent's author comes from the tag; its profile is batched with the other visible profiles of the row list, and an uncached author shows a shortened `npub` until it arrives. A tag without a valid author reads `Replying to a note`.
-- The parent's text is deliberately not shown in the feed. A card like a quoted repost would mean the author chose to cite that note, and would cost one parent lookup per row. A text preview would be a separate decision.
+- The context is read from the note's own `e` tags by the same NIP-10 rules as the thread screen (`NIP10ThreadStrategy.references(in:)`): marked tags first, positional tags for older clients, mentions never. A row read from the cache keeps only the ids of its parent and root, not the tags; those ids stand in, so the card still finds the parent by id and only its author and relay hints are unknown until it loads. A note that answers nothing shows nothing.
+- The card looks the parent up like a quoted note: the cache first, then the relay hint and author from the tag, at most one lookup per visible reply, cancelled when the row leaves the screen. While it loads a skeleton holds its place; a parent that is not found, hidden or from a blocked author shows the card's neutral state, never its text.
+- The card is compact: the author, two lines of text and, when the parent has media, one small thumbnail of its first picture (a symbol for a video, a poll or a voice message). The media itself is shown only in the parent's thread, so a feed of replies stays light and never loads the same media twice. The thumbnail follows the parent's media rules: it loads only when attachments load automatically and the parent has no content warning, and it is blurred when images are blurred.
+- Only the direct parent is shown, never the chain above it. The rest of the conversation is reached by opening the thread.
+- When the note already quotes its parent in its text, or the parent is not addressed by event id, the card is replaced by one line, `Replying to <name>`, so the parent never appears twice. That line's name comes from the tag's author, batched with the other visible profiles, with a shortened `npub` until it arrives; a tag without a valid author reads `Replying to a note`.
 - Thread screens do not show the line: the conversation above and the focused note already are the context.
 
 ### Counts and ordering

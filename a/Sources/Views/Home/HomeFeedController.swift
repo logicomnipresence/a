@@ -14,6 +14,9 @@ enum FeedOlderPageState: Equatable {
 enum HomeLatestRefreshOutcome: Equatable {
   case updated(newerCount: Int)
   case upToDate
+  /// Posts were waiting and the relays returned none; the feed and the
+  /// counter are kept.
+  case failed
   case unavailable
 }
 
@@ -275,6 +278,7 @@ final class HomeFeedController: ObservableObject {
     let requestedScope = scope
     let previouslyVisibleIDs = visibleIds
     let previousNewestTimestamp = visibleItems.first?.createdAtTimestamp
+    let hadPendingNewer = pendingNewerCount > 0
     nostrData.beginHomeLatestRefresh()
 
     let page = await nostrData.fetchLatestFeedPage(
@@ -290,7 +294,10 @@ final class HomeFeedController: ObservableObject {
       return .unavailable
     }
 
-    let committedItems = nostrData.completeHomeLatestRefresh(pageItems: page.items)
+    guard let committedItems = nostrData.completeHomeLatestRefresh(pageItems: page.items) else {
+      logDebug("latest refresh failed scope=\(scope.debugDescription) pending=\(pendingNewerCount)")
+      return .failed
+    }
     let newerCount = committedItems.reduce(into: 0) { count, item in
       guard !previouslyVisibleIDs.contains(item.id) else { return }
       guard let previousNewestTimestamp else {
@@ -330,7 +337,9 @@ final class HomeFeedController: ObservableObject {
     logDebug(
       "latest refresh completed scope=\(scope.debugDescription) newer=\(newerCount) received=\(committedItems.count)"
     )
-    return newerCount > 0 ? .updated(newerCount: newerCount) : .upToDate
+    // After promising new posts, never answer "nothing new": the feed was
+    // rebuilt from the latest page either way.
+    return newerCount > 0 || hadPendingNewer ? .updated(newerCount: newerCount) : .upToDate
   }
 
   /// For scopes other than the home feed, which has no live admission: posts

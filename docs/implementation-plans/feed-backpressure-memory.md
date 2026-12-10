@@ -272,6 +272,8 @@ Required processing order:
 
 Shared event-ID dedupe protects persistence; it must not suppress purpose-specific consumer behavior. If a Home-rejected event later arrives through an Activity, Thread, Notification, or other subscription, that consumer processes it normally and may persist it as its own cache side effect.
 
+Home's live subscription selects events by the scope's authors or terms only, while the feed also applies the scope's display rules (`FeedScope.accepts`: no replies outside profiles, no machine-readable content). Admission applies the same rule first: an event Home would not show returns `notShownInHome`, is still cached for its thread and other consumers, and is never counted in the backlog or merged as refresh handoff. The counter therefore never promises posts the latest page will drop.
+
 The refresh handoff is not a second backlog. It exists only for the active latest-page generation, is capped to that page size, merges atomically with the page response, and is discarded on cancellation or generation change. This closes the EOSE-to-commit race without retaining every event observed while Home was saturated.
 
 Older pagination, profile pages, thread lookups, search, DMs, and activity keep their own request lifecycles.
@@ -573,6 +575,8 @@ Exit criterion: all Definition of Done requirements pass with no new SwiftUI, Sw
 - Events posted after saturation that belong to the bounded latest snapshot or refresh handoff appear after rebase.
 - Partial relay success renders available items.
 - Total failure preserves current feed and retry state.
+- A latest page that comes back empty while posts were waiting is a failure, not "up to date": the backlog count and the feed stay, the state becomes `refreshFailed`, and Home says "Couldn't load new posts. Try again." A refresh that promised new posts never answers "No new posts".
+- Replies from followed authors never increase the counter of a feed that hides replies.
 - Obsolete refresh results cannot mutate a new scope/key generation.
 
 ### Memory recovery
