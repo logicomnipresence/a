@@ -1136,6 +1136,10 @@ extension URLRequest {
   /// negotiates compression by default but fails with "Protocol error" on the
   /// second compressed frame from common relays (e.g. strfry), so a query
   /// would end after its first event. An empty extensions header opts out.
+  /// Every relay socket uses it: the long-lived feed connection, one-shot
+  /// queries, publishing and messages. A long-lived socket that kept
+  /// compression delivered one live event, then failed and reconnected in a
+  /// loop, so the feed stopped receiving posts on those relays.
   static func nostrRelayWebSocket(_ url: URL) -> URLRequest {
     var request = URLRequest(url: url)
     request.setValue("", forHTTPHeaderField: "Sec-WebSocket-Extensions")

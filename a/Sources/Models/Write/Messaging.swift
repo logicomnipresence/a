@@ -1225,7 +1225,7 @@ struct NostrMessagingTransport: MessagingTransport {
         let message = ClientMessage.event(event)
         let eventMessageString = try message.string()
         let session = URLSession(configuration: .default)
-        let webSocketTask = session.webSocketTask(with: relayURL)
+        let webSocketTask = session.webSocketTask(with: .nostrRelayWebSocket(relayURL))
         let completionQueue = DispatchQueue(label: "nostr.messaging.publish.\(UUID().uuidString)")
         var didComplete = false
         var authChallenge: String?
@@ -1565,7 +1565,7 @@ struct NIP17MessagingRelayResolver: MessagingRelayResolver {
     DispatchQueue.global(qos: .background).async {
       do {
         let session = URLSession(configuration: .default)
-        let webSocketTask = session.webSocketTask(with: relayURL)
+        let webSocketTask = session.webSocketTask(with: .nostrRelayWebSocket(relayURL))
         let subscription = Subscription(filters: [
           .init(
             authors: [publicKey],
@@ -1934,7 +1934,7 @@ private final class MessagingInboxLiveRelayConnection: NSObject, @unchecked Send
     reconnectScheduled = false
 
     let session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
-    let task = session.webSocketTask(with: relayURL)
+    let task = session.webSocketTask(with: .nostrRelayWebSocket(relayURL))
     self.session = session
     webSocketTask = task
     task.resume()
@@ -2659,7 +2659,7 @@ struct MessagingInboxSync {
     DispatchQueue.global(qos: .background).async {
       do {
         let session = URLSession(configuration: .default)
-        let webSocketTask = session.webSocketTask(with: relayURL)
+        let webSocketTask = session.webSocketTask(with: .nostrRelayWebSocket(relayURL))
         let subscription = Subscription(filters: [
           .init(
             eventKinds: [.custom(1059)],

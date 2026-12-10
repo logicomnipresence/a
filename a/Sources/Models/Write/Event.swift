@@ -2636,7 +2636,7 @@ private final class NostrEventPublishOperation: NSObject, URLSessionWebSocketDel
       delegate: self,
       delegateQueue: nil
     )
-    let webSocketTask = session.webSocketTask(with: relayURL)
+    let webSocketTask = session.webSocketTask(with: .nostrRelayWebSocket(relayURL))
     self.session = session
     self.webSocketTask = webSocketTask
 
