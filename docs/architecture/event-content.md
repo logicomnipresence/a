@@ -23,6 +23,11 @@ for a user-initiated YouTube player.
 ## Current guarantees
 
 - Distinct `note` and `nevent` references are preserved in source order.
+- A quoted or answered note is looked up by id: the cache, this device's
+  relays, then the reference's relay hints and its author's write relays, as
+  the thread screen does. A lookup by id returns the note whether or not it is
+  a reply; hiding replies is a feed rule and never applies to a lookup. A note
+  found outside this device's relays is remembered for the session.
 - Distinct `naddr` references to NIP-23 articles (kind 30023) become article
   cards, after the event cards and in source order.
 - Any other `naddr` of a replaceable or addressable kind (10000-19999,

@@ -27,6 +27,17 @@ struct EventViewModel: Identifiable, Hashable {
   /// screens already show the conversation itself.
   let replyContext: ThreadReplyContext?
 
+  /// This note as a reference other clients can open: its relay hints, kind
+  /// and author.
+  var eventReference: NostrEventReference {
+    NostrEventReference(
+      id: id,
+      relayHints: threadTarget.focused.relayHints,
+      kind: kind,
+      publicKey: pubkey
+    )
+  }
+
   func contentPresentation(hideGeneralWarnings: Bool) -> ContentPresentationDecision {
     ContentSafetyPolicy.presentationDecision(
       isSensitive: isSensitiveContent,
@@ -83,7 +94,7 @@ struct EventViewModel: Identifiable, Hashable {
       isSensitiveContent: feedItem.isSensitiveContent,
       sensitiveContentReason: feedItem.sensitiveContentReason,
       repost: feedItem.repost,
-      replyContext: ThreadReplyContext(tags: feedItem.tags)
+      replyContext: ThreadReplyContext(feedItem: feedItem)
     )
   }
 
@@ -108,8 +119,13 @@ struct EventViewModel: Identifiable, Hashable {
 }
 
 enum EventViewLayout {
+  /// The avatar in its own column, the text and actions beside it.
   case standard
+  /// The author above the text, everything at full width; the focused post of
+  /// a thread.
   case threadFocus
+  /// Like the focused post, with feed spacing; chosen in Settings for feeds.
+  case fullWidth
 }
 
 enum EventCardLayoutMetrics {
@@ -223,8 +239,8 @@ private struct EventCardSurface<ActionsMenu: View, Content: View>: View {
         .frame(maxWidth: .infinity, alignment: .leading)
       }
 
-    case .threadFocus:
-      VStack(alignment: .leading, spacing: 12) {
+    case .threadFocus, .fullWidth:
+      VStack(alignment: .leading, spacing: layout == .threadFocus ? 12 : 8) {
         HStack(alignment: .top, spacing: EventCardLayoutMetrics.avatarContentSpacing) {
           avatarButton
           authorHeader
@@ -352,7 +368,8 @@ private struct EventCardSurface<ActionsMenu: View, Content: View>: View {
           .lineLimit(1)
       }
     }
-    .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
+    // The legend lines up with the text, wherever the layout puts it.
+    .padding(.leading, layout == .fullWidth ? 0 : EventCardLayoutMetrics.contentLeadingInset)
     .contentShape(Rectangle())
   }
 
@@ -584,25 +601,49 @@ struct FeedEventView: View, Equatable {
     self.presentation = EventRenderCache.shared.rendered(for: event)
   }
 
-  /// "Replying to <name>" for a note that answers another. It names the author
-  /// of the note being answered and opens that conversation; the parent's text
-  /// is never fetched for the feed.
+  /// For a note that answers another: the answered note as a card, so the
+  /// reply reads in context. When the note already quotes its parent, or the
+  /// parent is not addressed by event id, a single "Replying to <name>" line
+  /// stands in, so the parent is never shown twice.
   @ViewBuilder
-  private var replyContextLine: some View {
+  private var replyContextView: some View {
     if let context = event.replyContext {
-      Button {
-        navigation.push(.thread(target: context.target))
-      } label: {
-        Label(replyContextTitle(for: context), systemImage: "arrow.turn.up.left")
-          .font(.caption)
-          .foregroundStyle(.secondary)
-          .lineLimit(1)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .contentShape(Rectangle())
+      if let parent = context.parentEventReference, !quotesNote(id: parent.id) {
+        EventReferencePreview(
+          reference: parent,
+          sourceEventID: event.id,
+          missingTitle: "Replied note not found.",
+          unavailableTitle: "Replied note unavailable.",
+          loadingTitle: "Loading replied note",
+          accessibilityNoun: "replied note",
+          replyContextTitle: context.answersNoteInThread ? "Replying in a thread" : "Replying to"
+        )
+      } else {
+        replyContextLine(context)
       }
-      .buttonStyle(.plain)
-      .accessibilityHint("Opens the conversation")
     }
+  }
+
+  private func quotesNote(id: String) -> Bool {
+    presentation.referenceEmbeds.contains { embed in
+      if case .event(let reference) = embed { return reference.id == id }
+      return false
+    }
+  }
+
+  private func replyContextLine(_ context: ThreadReplyContext) -> some View {
+    Button {
+      navigation.push(.thread(target: context.target))
+    } label: {
+      Label(replyContextTitle(for: context), systemImage: "arrow.turn.up.left")
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityHint("Opens the conversation")
   }
 
   private func replyContextTitle(for context: ThreadReplyContext) -> String {
@@ -624,7 +665,7 @@ struct FeedEventView: View, Equatable {
   var body: some View {
     EventCardSurface(
       event: event,
-      layout: .standard,
+      layout: coordinator.fullWidthFeedPosts ? .fullWidth : .standard,
       displayName: displayName,
       profileAvatarURL: profileAvatarURL,
       isAuthorNIP05Verified: isAuthorNIP05Verified,
@@ -639,7 +680,7 @@ struct FeedEventView: View, Equatable {
         eventActionsMenu
       },
       content: {
-        replyContextLine
+        replyContextView
         eventContentAndActions
       }
     )
@@ -916,10 +957,9 @@ struct FeedEventView: View, Equatable {
 
       if !zapSenders.isEmpty {
         Button(action: openZappersSheet) {
-          ZapSenderCarousel(senders: zapSenders)
+          ZapSenderStack(senders: zapSenders)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Zappers")
         .accessibilityHint("Shows everyone who zapped this post")
       }
     }
@@ -1023,10 +1063,12 @@ struct FeedEventView: View, Equatable {
   @ViewBuilder
   private var eventActionsMenu: some View {
     Menu {
-      Button {
-        navigateToProfile()
-      } label: {
-        Label("Open Profile", systemImage: "person.crop.circle")
+      if !navigation.isShowingProfile(event.pubkey) {
+        Button {
+          navigateToProfile()
+        } label: {
+          Label("Open Profile", systemImage: "person.crop.circle")
+        }
       }
 
       Button {
@@ -1035,11 +1077,7 @@ struct FeedEventView: View, Equatable {
         Label("Copy Content", systemImage: "doc.on.doc")
       }
 
-      Button {
-        copyEventID()
-      } label: {
-        Label("Copy Event ID", systemImage: "number")
-      }
+      CopyEventIdentifierMenu(event: event)
 
       Button {
         copyUserPublicKey()
@@ -1638,11 +1676,6 @@ struct FeedEventView: View, Equatable {
     }
 
     UIPasteboard.general.string = content
-    EfimerousManager.shared.showMessage("Copied")
-  }
-
-  private func copyEventID() {
-    UIPasteboard.general.string = event.id
     EfimerousManager.shared.showMessage("Copied")
   }
 
@@ -2317,10 +2350,9 @@ struct EventView: View {
 
       if !zapSenders.isEmpty {
         Button(action: openZappersSheet) {
-          ZapSenderCarousel(senders: zapSenders)
+          ZapSenderStack(senders: zapSenders)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Zappers")
         .accessibilityHint("Shows everyone who zapped this post")
       }
     }
@@ -2431,10 +2463,12 @@ struct EventView: View {
   @ViewBuilder
   private var eventActionsMenu: some View {
     Menu {
-      Button {
-        navigateToProfile()
-      } label: {
-        Label("Open Profile", systemImage: "person.crop.circle")
+      if !navigation.isShowingProfile(event.pubkey) {
+        Button {
+          navigateToProfile()
+        } label: {
+          Label("Open Profile", systemImage: "person.crop.circle")
+        }
       }
 
       Button {
@@ -2443,11 +2477,7 @@ struct EventView: View {
         Label("Copy Content", systemImage: "doc.on.doc")
       }
 
-      Button {
-        copyEventID()
-      } label: {
-        Label("Copy Event ID", systemImage: "number")
-      }
+      CopyEventIdentifierMenu(event: event)
 
       Button {
         copyUserPublicKey()
@@ -2612,11 +2642,6 @@ struct EventView: View {
     }
 
     UIPasteboard.general.string = content
-    EfimerousManager.shared.showMessage("Copied")
-  }
-
-  private func copyEventID() {
-    UIPasteboard.general.string = event.id
     EfimerousManager.shared.showMessage("Copied")
   }
 
@@ -3143,79 +3168,101 @@ struct EventView: View {
 
 }
 
-private struct ZapSenderCarousel: View {
-  let senders: [ZapSenderSummary]
-  @State private var index = 0
+/// Who zapped a note, in one line: the avatars of the biggest zappers and the
+/// name of the first. The amount is already on the zap button beside it, and
+/// the full list opens in the zappers sheet.
+private struct ZapSenderStack: View {
+  private static let avatarLimit = 5
+  private static let avatarSize: CGFloat = 22
 
-  private var visibleSender: ZapSenderSummary? {
-    guard !senders.isEmpty else { return nil }
-    return senders[index % senders.count]
-  }
+  let senders: [ZapSenderSummary]
 
   var body: some View {
-    Group {
-      if let sender = visibleSender {
-        ZapSenderPill(sender: sender)
-          .id(sender.id)
-          .transition(
-            .asymmetric(
-              insertion: .move(edge: .bottom).combined(with: .opacity),
-              removal: .move(edge: .top).combined(with: .opacity)
-            )
+    HStack(spacing: 8) {
+      HStack(spacing: -6) {
+        ForEach(senders.prefix(Self.avatarLimit)) { sender in
+          AvatarView(
+            publicKey: sender.isAnonymous ? "" : sender.publicKey,
+            url: sender.profile?.avatarURL,
+            size: Self.avatarSize,
+            animatesFallbackEyes: false
           )
+          .overlay(Circle().stroke(Color(uiColor: .systemBackground), lineWidth: 2))
+        }
       }
+
+      Text(title)
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+
+      Image(systemName: "chevron.right")
+        .font(.caption2.weight(.bold))
+        .foregroundStyle(.tertiary)
     }
-    .animation(.easeInOut(duration: 0.38), value: visibleSender?.id)
-    .clipped()
-    .task(id: senders.map(\.id)) {
-      index = 0
-      guard senders.count > 1 else { return }
-      while !Task.isCancelled {
-        try? await Task.sleep(for: .seconds(3))
-        guard !Task.isCancelled else { return }
-        index = (index + 1) % senders.count
-      }
+    .padding(.leading, 4)
+    .padding(.trailing, 10)
+    .padding(.vertical, 4)
+    .background(.fill.tertiary, in: Capsule())
+    .frame(minHeight: 32, alignment: .leading)
+    .contentShape(Capsule())
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(title)
+  }
+
+  /// The senders arrive biggest first and capped at the preview limit, so a
+  /// full preview may hide more people than it counts.
+  private var title: String {
+    guard let first = senders.first else { return "" }
+    let others = senders.count - 1
+    let isCapped = senders.count >= ZapSenderAggregation.previewLimit
+    switch others {
+    case 0:
+      return "Zapped by \(first.displayName)"
+    case 1 where !isCapped:
+      return "Zapped by \(first.displayName) and 1 other"
+    default:
+      return "Zapped by \(first.displayName) and \(others)\(isCapped ? "+" : "") others"
     }
   }
 }
 
-private struct ZapSenderPill: View {
-  let sender: ZapSenderSummary
+/// The ids of a note in the forms people paste: `nevent1` for other clients
+/// (it carries relay hints and the author), the bare `note1`, and the hex id.
+private struct CopyEventIdentifierMenu: View {
+  let event: EventViewModel
 
   var body: some View {
-    HStack(spacing: 8) {
-      AvatarView(
-        publicKey: sender.isAnonymous ? "" : sender.publicKey,
-        url: sender.profile?.avatarURL,
-        size: 22,
-        animatesFallbackEyes: false
-      )
-
-      HStack(spacing: 2) {
-        Image(systemName: "bolt.fill")
-          .font(.caption.weight(.semibold))
-          .foregroundStyle(.orange)
-        Text(sender.amountSatoshis.compactFormatted)
-          .font(.caption.weight(.semibold))
-          .monospacedDigit()
-          .foregroundStyle(.orange)
+    Menu {
+      Button {
+        copy(event.eventReference.encodedIdentifier)
+      } label: {
+        Label("Copy nevent", systemImage: "doc.on.doc")
       }
-      .accessibilityHidden(true)
 
-      Text(
-        "\(Text(sender.displayName).font(.caption.weight(.semibold)).foregroundStyle(.primary)) \(Text("zapped this").font(.caption.weight(.medium)).foregroundStyle(.secondary))"
-      )
-      .lineLimit(1)
+      Button {
+        copy(event.eventReference.noteIdentifier)
+      } label: {
+        Label("Copy note", systemImage: "doc.on.doc")
+      }
+
+      Button {
+        copy(event.id)
+      } label: {
+        Label("Copy Hex ID", systemImage: "number")
+      }
+    } label: {
+      Label("Copy Event ID", systemImage: "number")
     }
-    .padding(.horizontal, 10)
-    .padding(.vertical, 6)
-    .background(.fill.tertiary, in: Capsule())
-    .accessibilityElement(children: .ignore)
-    .accessibilityLabel(accessibilityLabel)
   }
 
-  private var accessibilityLabel: String {
-    "\(sender.displayName) zapped this, \(sender.amountSatoshis) sats"
+  private func copy(_ value: String?) {
+    guard let value, !value.isEmpty else {
+      EfimerousManager.shared.showMessage("Could not encode this event")
+      return
+    }
+    UIPasteboard.general.string = value
+    EfimerousManager.shared.showMessage("Copied")
   }
 }
 
@@ -4313,6 +4360,80 @@ struct MentionedNoteSkeleton: View {
   }
 }
 
+/// The media of a note answered by a reply, reduced to one small square: the
+/// first picture, or a symbol where it does not load or the note has a video.
+private struct ReplyContextThumbnail: View {
+  struct Media {
+    enum Source {
+      case decoded(UIImage)
+      case remote(URL)
+      case symbol(String)
+    }
+
+    let source: Source
+    /// Names the media when the note has no text to show.
+    let label: String
+
+    init?(presentation: EventPresentationModel, loadsImage: Bool) {
+      let imageCount = presentation.imageUrls.count + (presentation.inlineImage == nil ? 0 : 1)
+      if let image = presentation.inlineImage, loadsImage {
+        source = .decoded(image)
+      } else if let url = presentation.imageUrls.first, loadsImage {
+        source = .remote(url)
+      } else if imageCount > 0 {
+        source = .symbol("photo")
+      } else if presentation.videoUrl != nil || presentation.youTube != nil {
+        source = .symbol("play.rectangle")
+      } else {
+        return nil
+      }
+
+      if imageCount > 1 {
+        label = "\(imageCount) photos"
+      } else if imageCount == 1 {
+        label = "Photo"
+      } else {
+        label = "Video"
+      }
+    }
+  }
+
+  static let size: CGFloat = 52
+
+  let media: Media
+  let isBlurred: Bool
+
+  var body: some View {
+    RoundedRectangle(cornerRadius: 10, style: .continuous)
+      .fill(SkeletonTone.soft)
+      .frame(width: Self.size, height: Self.size)
+      .overlay {
+        switch media.source {
+        case .decoded(let image):
+          Image(uiImage: image)
+            .resizable()
+            .scaledToFill()
+            .blur(radius: isBlurred ? 8 : 0)
+        case .remote(let url):
+          KFImage(url)
+            .setProcessor(
+              DownsamplingImageProcessor(size: CGSize(width: Self.size * 3, height: Self.size * 3))
+            )
+            .resizable()
+            .cancelOnDisappear(true)
+            .scaledToFill()
+            .blur(radius: isBlurred ? 8 : 0)
+        case .symbol(let name):
+          Image(systemName: name)
+            .font(.title3)
+            .foregroundStyle(.secondary)
+        }
+      }
+      .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+      .accessibilityHidden(true)
+  }
+}
+
 private struct EventEmbeddedReferences: View {
   let presentation: EventPresentationModel
   let sourceEventID: String
@@ -4347,6 +4468,11 @@ struct EventReferencePreview: View {
   var unavailableTitle = "Mentioned note unavailable."
   var loadingTitle = "Loading mentioned note"
   var accessibilityNoun = "mentioned note"
+  /// Set when the card is the context of a reply ("Replying to"). That card is
+  /// compact: two lines of text and a thumbnail of the first picture instead
+  /// of the full media, so a feed of replies stays light and never loads the
+  /// same media twice. Nil for a quoted note, which shows everything.
+  var replyContextTitle: String? = nil
 
   @EnvironmentObject private var nostrData: NostrData
   @EnvironmentObject private var navigation: AppNavigation
@@ -4358,6 +4484,29 @@ struct EventReferencePreview: View {
   @State private var profileRequestID: UUID?
 
   var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      if let replyContextTitle {
+        Label(replyContextTitle, systemImage: "arrow.turn.up.left")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+          .lineLimit(1)
+      }
+      phaseContent
+    }
+    .frame(maxWidth: .infinity, minHeight: replyContextTitle == nil ? 88 : 0, alignment: .leading)
+    .embedCard()
+    .task(id: reference) {
+      await resolveReference()
+    }
+    .onDisappear {
+      profileRequest?.cancel()
+      profileRequest = nil
+      profileRequestID = nil
+    }
+  }
+
+  @ViewBuilder
+  private var phaseContent: some View {
     Group {
       switch phase {
       case .loading:
@@ -4367,26 +4516,20 @@ struct EventReferencePreview: View {
       case .resolved(let preview):
         if shouldHide(preview.item) {
           statusLabel(unavailableTitle, systemImage: "eye.slash")
+        } else if replyContextTitle != nil {
+          compactPreview(preview)
         } else {
           resolvedPreview(preview)
         }
       case .resolvedLookupOnly(let preview):
         if shouldHide(preview.event) {
           statusLabel(unavailableTitle, systemImage: "eye.slash")
+        } else if replyContextTitle != nil {
+          compactLookupOnlyPreview(preview)
         } else {
           resolvedLookupOnlyPreview(preview)
         }
       }
-    }
-    .frame(maxWidth: .infinity, minHeight: 88, alignment: .leading)
-    .embedCard()
-    .task(id: reference) {
-      await resolveReference()
-    }
-    .onDisappear {
-      profileRequest?.cancel()
-      profileRequest = nil
-      profileRequestID = nil
     }
   }
 
@@ -4445,6 +4588,83 @@ struct EventReferencePreview: View {
 
       EventInlineMedia(presentation: quotedPresentation)
     }
+  }
+
+  /// The answered note of a reply: author, two lines and, when it has media,
+  /// a small thumbnail of the first picture or a symbol for a video. Opening
+  /// it pushes that note's thread, where the media is shown in full.
+  private func compactPreview(_ preview: EventReferencePreviewModel) -> some View {
+    let quotedPresentation = EventRenderCache.shared.rendered(
+      for: EventViewModel(feedItem: preview.item)
+    )
+    let excerpt = excerpt(from: quotedPresentation)
+    let thumbnail = ReplyContextThumbnail.Media(
+      presentation: quotedPresentation,
+      loadsImage: loadsThumbnail(for: preview.item)
+    )
+
+    return Button {
+      navigation.push(.event(reference: reference))
+    } label: {
+      HStack(alignment: .top, spacing: 10) {
+        VStack(alignment: .leading, spacing: 6) {
+          QuotedAuthorHeader(
+            publicKey: preview.item.pubkey,
+            profile: preview.profile,
+            date: preview.item.eventCreatedAt
+          )
+
+          Text(excerpt.isEmpty ? (thumbnail?.label ?? "Note") : excerpt)
+            .font(.subheadline)
+            .foregroundStyle(excerpt.isEmpty ? .secondary : .primary)
+            .lineLimit(2)
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+
+        if let thumbnail {
+          ReplyContextThumbnail(media: thumbnail, isBlurred: coordinator.blurredImages)
+        }
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel("Open \(accessibilityNoun) by \(displayName(for: preview))")
+  }
+
+  /// A poll or voice message answered by a reply: its author and one line
+  /// that names it, without the poll or the player.
+  private func compactLookupOnlyPreview(_ preview: LookupOnlyPreviewModel) -> some View {
+    VStack(alignment: .leading, spacing: 6) {
+      QuotedAuthorHeader(
+        publicKey: preview.event.publicKey,
+        profile: preview.profile,
+        date: preview.event.createdAt
+      )
+
+      Group {
+        switch preview.event.content {
+        case .poll(let poll):
+          Label(poll.question.isEmpty ? "Poll" : poll.question, systemImage: "chart.bar")
+        case .voiceMessage:
+          Label("Voice message", systemImage: "waveform")
+        }
+      }
+      .font(.subheadline)
+      .foregroundStyle(.secondary)
+      .lineLimit(2)
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .accessibilityElement(children: .combine)
+  }
+
+  /// A thumbnail follows the rules of the media it stands for: it loads only
+  /// when attachments load on their own and the note has no content warning.
+  private func loadsThumbnail(for item: FeedItem) -> Bool {
+    guard coordinator.selectedAttachmentLoadingMode == .automatically else { return false }
+    return EventViewModel(feedItem: item)
+      .contentPresentation(hideGeneralWarnings: coordinator.hideGeneralContentWarnings) == .display
   }
 
   /// A quoted poll or voice message: the author (who opens their profile, as

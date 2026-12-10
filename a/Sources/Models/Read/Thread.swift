@@ -321,8 +321,8 @@ struct ThreadItem: Identifiable, Hashable, Sendable {
 
 /// What a feed row says about the conversation its note belongs to: the note it
 /// answers, as a thread to open, and that note's author. It is read from the
-/// note's own tags by the rules the thread screen uses, so showing it never
-/// fetches anything.
+/// note's own tags by the rules the thread screen uses; the parent itself is
+/// looked up only by the card that shows it.
 struct ThreadReplyContext: Hashable, Sendable {
   /// The note being answered.
   let target: ThreadTarget
@@ -340,6 +340,58 @@ struct ThreadReplyContext: Hashable, Sendable {
       target = ThreadTarget(focused: parent)
     }
     parentAuthorPublicKey = Self.normalizedPublicKey(parent.publicKey)
+  }
+
+  /// For a feed row. Rows read from the cache keep only the ids of the note
+  /// they answer and of its root, not the `e` tags, so those ids stand in:
+  /// the answered note is still found by id, only its author and relay hints
+  /// are unknown until it loads. A repost is never a reply.
+  init?(feedItem: FeedItem) {
+    if let context = ThreadReplyContext(tags: feedItem.tags) {
+      self = context
+      return
+    }
+    guard feedItem.repost == nil else { return nil }
+
+    let rootID = Self.normalizedEventID(feedItem.rootEventId)
+    guard let parentID = Self.normalizedEventID(feedItem.replyTo) ?? rootID else { return nil }
+
+    let parent = ThreadReference.event(id: parentID, kind: 1, publicKey: nil, relayHints: [])
+    if let rootID, rootID != parentID {
+      target = ThreadTarget(
+        focused: parent,
+        root: .event(id: rootID, kind: 1, publicKey: nil, relayHints: []),
+        commentProtocol: .nip10
+      )
+    } else {
+      target = ThreadTarget(focused: parent)
+    }
+    parentAuthorPublicKey = nil
+  }
+
+  private static func normalizedEventID(_ value: String?) -> String? {
+    guard let value, value.count == 64 else { return nil }
+    let lowered = value.lowercased()
+    return lowered.allSatisfy(\.isHexDigit) ? lowered : nil
+  }
+
+  /// The answered note as an event to look up and show, nil when it is not
+  /// addressed by event id. NIP-10 `e` tags carry no kind, so none is assumed:
+  /// the lookup tries a note first, then the other kinds a reply can answer.
+  var parentEventReference: NostrEventReference? {
+    guard case .event(let id, _, let publicKey, let relayHints) = target.focused else {
+      return nil
+    }
+    return NostrEventReference(
+      id: id,
+      relayHints: relayHints,
+      publicKey: parentAuthorPublicKey ?? publicKey
+    )
+  }
+
+  /// True when the answered note is itself a reply, deeper in a conversation.
+  var answersNoteInThread: Bool {
+    target.root.canonicalKey != target.focused.canonicalKey
   }
 
   private static func normalizedPublicKey(_ value: String?) -> String? {

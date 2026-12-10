@@ -1916,11 +1916,16 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     unsubscribe(subscriptionID: sub.subscription.id)
     flushPendingEvents()
 
-    let items = sub.receivedEvents
-      .filter { $0.id == sub.eventID && !$0.content.isEmpty }
-      .compactMap { FeedItem(networkEvent: $0) }
+    sub.completion(Self.lookedUpItems(sub.receivedEvents, eventID: sub.eventID))
+  }
 
-    sub.completion(items)
+  /// The note asked for by id. A lookup names one event, so it is returned
+  /// whether or not it is a reply: hiding replies is a feed rule, and applying
+  /// it here made every quoted or answered reply read as "not found".
+  static func lookedUpItems(_ events: [Event], eventID: String) -> [FeedItem] {
+    events
+      .filter { $0.id == eventID && !$0.content.isEmpty }
+      .compactMap { FeedItem(networkEvent: $0, includeReplies: true) }
   }
 
   private func unsubscribeEventLookupsForAll() {
@@ -3164,7 +3169,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
         feedItem
       )
       switch admission.decision {
-      case .collectBacklog, .collectRefreshHandoff:
+      case .collectBacklog, .collectRefreshHandoff, .notShownInHome:
         break
       case .dropDuplicate, .dropSaturated, .dropInactive:
         return
@@ -3321,7 +3326,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
             feedItem
           )
           switch admission.decision {
-          case .collectBacklog, .collectRefreshHandoff:
+          case .collectBacklog, .collectRefreshHandoff, .notShownInHome:
             break
           case .dropDuplicate, .dropSaturated, .dropInactive:
             return

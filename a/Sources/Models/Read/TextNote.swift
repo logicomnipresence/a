@@ -590,8 +590,20 @@ struct NostrEventReference: Hashable, Sendable, Identifiable {
   }
 
   var canonicalLink: String {
+    encodedIdentifier.map { "nostr:\($0)" } ?? "nostr:\(id)"
+  }
+
+  /// The bare NIP-19 `note1` of the id, nil when the id is not 32 bytes.
+  var noteIdentifier: String? {
+    guard let bytes = hex_decode(id), bytes.count == 32 else { return nil }
+    return try? NIP19Codec.encode(.note, bytes: bytes)
+  }
+
+  /// What other clients paste: `nevent1` when there is a relay hint, author or
+  /// kind to carry, `note1` otherwise; nil when the id is not 32 bytes.
+  var encodedIdentifier: String? {
     guard let bytes = hex_decode(id), bytes.count == 32 else {
-      return "nostr:\(id)"
+      return nil
     }
 
     if kind != nil || publicKey != nil || !relayHints.isEmpty {
@@ -613,16 +625,10 @@ struct NostrEventReference: Hashable, Sendable, Identifiable {
           UInt8(value & 0xff),
         ])
       }
-      guard let encoded = try? NIP19Codec.encode(.event, bytes: tlv) else {
-        return "nostr:\(id)"
-      }
-      return "nostr:\(encoded)"
+      return try? NIP19Codec.encode(.event, bytes: tlv)
     }
 
-    guard let encoded = try? NIP19Codec.encode(.note, bytes: bytes) else {
-      return "nostr:\(id)"
-    }
-    return "nostr:\(encoded)"
+    return noteIdentifier
   }
 
   var url: URL? {

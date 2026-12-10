@@ -168,4 +168,18 @@ final class NavigationContractTests: XCTestCase {
     navigation.popToRoot()
     XCTAssertTrue(navigation.isAtRoot)
   }
+
+  func testProfileOnTopIsRecognizedWhateverTheKeyCase() {
+    let navigation = AppNavigation()
+    let publicKey = String(repeating: "ab", count: 32)
+
+    XCTAssertFalse(navigation.isShowingProfile(publicKey))
+
+    navigation.push(.profile(publicKey: publicKey))
+    XCTAssertTrue(navigation.isShowingProfile(publicKey.uppercased()))
+    XCTAssertFalse(navigation.isShowingProfile(String(repeating: "cd", count: 32)))
+
+    navigation.push(.messages)
+    XCTAssertFalse(navigation.isShowingProfile(publicKey))
+  }
 }
