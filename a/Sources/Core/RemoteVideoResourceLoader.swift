@@ -277,6 +277,7 @@ final class RemoteVideoResourceLoader: NSObject, AVAssetResourceLoaderDelegate, 
 
   private func fail(_ job: Job, with error: Error) {
     guard !job.isFinished else { return }
+    RemoteVideoCache.log("request failed \(RemoteVideoCache.describe(error)) \(originalURL.lastPathComponent)")
     job.isFinished = true
     job.request.finishLoading(with: error)
     remove(job)

@@ -92,8 +92,11 @@ is created at all; the caches below only make a created view cheaper.
   URL, so returning to a post (from a thread, a profile or full screen)
   continues from the same position: remembered positions, at most
   `parkedPlayerLimit` paused players kept for an instant resume, and one
-  sound preference shared by every video that starts muted each launch. Parked
-  players are released on a memory warning. Autoplay policy is unchanged.
+  sound preference shared by every video that starts muted each launch. A
+  screen may also prepare the one video it expects next (the Search reel's next
+  page): a paused, muted player that buffers its first seconds. Parked and
+  prepared players are released on a memory warning. Autoplay policy is
+  unchanged.
 - **Video bytes** are cached by `RemoteVideoCache` while the viewer watches: an
   `AVAssetResourceLoader` serves the ranges AVFoundation requests from disk and
   stores the ones it downloads. Only HTTP(S) files are cached. Anything the
@@ -150,7 +153,23 @@ is a typed model with a parser, a renderer fallback, fixtures and tests.
   a format the device cannot decode (WebM or Opus from web clients) cannot, and
   offers the file in the browser.
 - **Style**: every embed card (quoted note, poll, voice message, article) uses
-  `EmbedCardChrome` through `.embedCard()`.
+  `EmbedCardChrome` through `.embedCard()`. A note being quoted or shared is
+  previewed by `OutgoingNotePreview`, the compact quoted-note card drawn from
+  the note on screen.
+- **Quoting by pasting**: a `note`, `nevent` or `naddr` pasted into a new post
+  is a quote. The composer previews each one with the same cards a published
+  post shows (looked up the same way, not tappable there), and publishing adds
+  one NIP-18 `q` tag per referenced event or address (`id, relay hint, author`
+  for events, `kind:pubkey:d, relay hint` for addresses), never twice and never
+  again for the note the composer was opened to quote.
+  While writing, each quoted reference is drawn as a compact tinted pill
+  (`ComposerReferencePills`); the post's text keeps the whole reference.
+  Deleting backward over a pill turns it back into plain text without its
+  last character, and copying a pill copies the whole reference.
+- **Pasting into Search**: `NostrPastedIdentifier` reads a lone npub,
+  nprofile, hex key, note, nevent or naddr. A person opens their profile; a
+  note, event or addressable event shows its card under "Open", and tapping it
+  opens it. Names are not searched for a pasted identifier.
 
 Promoting any of these to a feed kind is a separate change that needs every
 item of the next section.

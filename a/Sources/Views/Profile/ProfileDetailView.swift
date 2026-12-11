@@ -176,7 +176,7 @@ struct ProfileDetailView: View {
     }
     .sheet(isPresented: $showKeyGenerator) {
       NavigationStack {
-        KeyGen(initialMode: .generate)
+        KeyGen(initialMode: keyManager.keyCreationModeForSigning)
           .environmentObject(keyManager)
       }
     }
@@ -747,7 +747,7 @@ struct ProfileDetailView: View {
   private var messageButton: some View {
     if keyManager.selectedPrivateKeyHex == nil {
       Button {
-        showKeyGenerator = true
+        keyManager.requestSigningKey { showKeyGenerator = true }
       } label: {
         profileActionLabel("Message")
       }
@@ -900,7 +900,7 @@ struct ProfileDetailView: View {
     guard let privateKeyHex = keyManager.selectedPrivateKeyHex,
       let currentUserSigningPublicKey = currentUserSigningPublicKey
     else {
-      showKeyGenerator = true
+      keyManager.requestSigningKey { showKeyGenerator = true }
       return
     }
 

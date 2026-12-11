@@ -512,7 +512,7 @@ struct ThreadView: View {
   private func postReply() async {
     guard canPost else { return }
     guard let privateKeyHex = keyManager.selectedPrivateKeyHex else {
-      eventPresenter.sheet = .keyGenerator
+      keyManager.requestSigningKey { eventPresenter.sheet = .keyGenerator }
       return
     }
     guard !replyRelayURLs.isEmpty else {

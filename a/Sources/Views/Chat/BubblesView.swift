@@ -1442,7 +1442,7 @@ private struct DecryptedMediaPlayer: View {
   }
 }
 
-struct ChatVideoPoster: Equatable {
+struct ChatVideoPoster: Equatable, Sendable {
   let url: URL
   let pixelSize: CGSize
 }
@@ -1464,7 +1464,7 @@ final class ChatMediaDerivativeStore: @unchecked Sendable {
   // Lazy rows are recreated while the stack settles, so every appearance joins
   // the derivation already running for its file instead of starting another.
   private var inFlightWaveforms: [URL: Task<VoiceMessageWaveform, Never>] = [:]
-  private var inFlightPosters: [URL: Task<ChatVideoPoster?, Never>] = [:]
+  private var inFlightPosters: [URL: Task<Result<ChatVideoPoster, Error>, Never>] = [:]
 
   init(directory: URL) {
     self.directory = directory
@@ -1526,16 +1526,23 @@ final class ChatMediaDerivativeStore: @unchecked Sendable {
   }
 
   func poster(for videoURL: URL, maxPixelSize: CGFloat) async -> ChatVideoPoster? {
+    try? await posterResult(for: videoURL, maxPixelSize: maxPixelSize).get()
+  }
+
+  /// The poster, or why the video could not give one (its host, the server's
+  /// answer, the file's format), so a caller can tell a dead video from a
+  /// passing network problem.
+  func posterResult(for videoURL: URL, maxPixelSize: CGFloat) async -> Result<ChatVideoPoster, Error> {
     if let stored = storedPoster(for: videoURL) {
-      return stored
+      return .success(stored)
     }
 
-    let task = lock.withLock { () -> Task<ChatVideoPoster?, Never> in
+    let task = lock.withLock { () -> Task<Result<ChatVideoPoster, Error>, Never> in
       if let existing = inFlightPosters[videoURL] {
         return existing
       }
       let posterURL = derivativeURL(for: videoURL, pathExtension: "poster.jpg")
-      let task = Task.detached(priority: .utility) { [directory] () -> ChatVideoPoster? in
+      let task = Task.detached(priority: .utility) { [directory] () -> Result<ChatVideoPoster, Error> in
         let generator = AVAssetImageGenerator(asset: AVURLAsset(url: videoURL))
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: maxPixelSize, height: maxPixelSize)
@@ -1546,13 +1553,18 @@ final class ChatMediaDerivativeStore: @unchecked Sendable {
           CMTime(seconds: 1, preferredTimescale: 600),
         ]
         var posterImage: CGImage?
+        var lastError: Error?
         for time in candidateTimes {
-          if let (image, _) = try? await generator.image(at: time) {
-            posterImage = image
+          do {
+            posterImage = try await generator.image(at: time).image
             break
+          } catch {
+            lastError = error
           }
         }
-        guard let cgImage = posterImage else { return nil }
+        guard let cgImage = posterImage else {
+          return .failure(lastError ?? CocoaError(.fileReadUnknown))
+        }
 
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         guard
@@ -1563,30 +1575,38 @@ final class ChatMediaDerivativeStore: @unchecked Sendable {
             nil
           )
         else {
-          return nil
+          return .failure(CocoaError(.fileWriteUnknown))
         }
         CGImageDestinationAddImage(
           destination,
           cgImage,
           [kCGImageDestinationLossyCompressionQuality: 0.8] as CFDictionary
         )
-        guard CGImageDestinationFinalize(destination) else { return nil }
-        return ChatVideoPoster(
-          url: posterURL,
-          pixelSize: CGSize(width: cgImage.width, height: cgImage.height)
+        guard CGImageDestinationFinalize(destination) else {
+          return .failure(CocoaError(.fileWriteUnknown))
+        }
+        return .success(
+          ChatVideoPoster(
+            url: posterURL,
+            pixelSize: CGSize(width: cgImage.width, height: cgImage.height)
+          )
         )
       }
       inFlightPosters[videoURL] = task
       return task
     }
 
-    let poster = await task.value
+    let result = await task.value
     lock.withLock { inFlightPosters[videoURL] = nil }
-    return poster
+    return result
   }
 
+  /// Local files (chat media) are keyed by path; remote videos by their whole
+  /// address, so two hosts serving the same path (`/playlist.m3u8`) never
+  /// share a poster.
   private func derivativeURL(for mediaURL: URL, pathExtension: String) -> URL {
-    let digest = SHA256.hash(data: Data(mediaURL.standardizedFileURL.path.utf8))
+    let identity = mediaURL.isFileURL ? mediaURL.standardizedFileURL.path : mediaURL.absoluteString
+    let digest = SHA256.hash(data: Data(identity.utf8))
     let name = digest.map { String(format: "%02x", $0) }.joined()
     return directory.appendingPathComponent("\(name).\(pathExtension)")
   }

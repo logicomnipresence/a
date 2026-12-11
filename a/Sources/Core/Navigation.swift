@@ -63,6 +63,8 @@ final class AppNavigation: ObservableObject {
     case settings
     case mediaUpload
     case search
+    /// The Search reel of `source`, starting at one video note.
+    case videoReel(source: VideoFeedSource, startEventID: String)
     case safety
     case moderation
     case moderationCase(id: String)
@@ -155,6 +157,7 @@ final class AppNavigation: ObservableObject {
       case .settings: return "settings"
       case .mediaUpload: return "media-upload"
       case .search: return "search"
+      case .videoReel: return "video-reel"
       case .safety: return "safety"
       case .moderation: return "moderation"
       case .moderationCase: return "moderation-case"

@@ -385,6 +385,10 @@ struct SettingsView: View {
     isWipingLocalData = true
     clearImageCaches {
       let didWipeData = nostrData.wipeLocalDataPreservingKeysAndRelays()
+      if didWipeData {
+        VideoFeedStore.shared.reset()
+        VideoPlayabilityStore.shared.removeAll()
+      }
       isWipingLocalData = false
       EfimerousManager.shared.showMessage(didWipeData ? "Local data wiped" : "Couldn't wipe data")
     }

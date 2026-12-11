@@ -1447,8 +1447,17 @@ enum NIP01 {
       nips.insert(.nip92)
     }
 
+    var quotedIDs = Set<String>()
     if let quoteTarget {
       tags.append(NIP18.quoteTag(for: quoteTarget))
+      quotedIDs.insert(quoteTarget.eventID)
+      nips.insert(.nip18)
+    }
+
+    // A note or event pasted into the text is a quote too (NIP-18).
+    let referenceQuoteTags = NIP18.quoteTags(referencedIn: normalizedContent, excluding: quotedIDs)
+    if !referenceQuoteTags.isEmpty {
+      tags.append(contentsOf: referenceQuoteTags)
       nips.insert(.nip18)
     }
 
@@ -1934,6 +1943,11 @@ enum NIP27 {
     )
   }
 
+  /// The key of an `npub` or `nprofile` token (without `nostr:`).
+  static func profilePublicKey(fromToken token: String) -> String? {
+    profileReference(from: token.lowercased())?.publicKey
+  }
+
   private static func profileReference(from token: String) -> ProfileReference? {
     if case .pub(let publicKey)? = decode_bech32_key(token) {
       guard isValidPublicKeyHex(publicKey) else {
@@ -2212,6 +2226,46 @@ enum NIP18 {
       self.eventKind = eventKind
       self.relayHint = relayHint
     }
+  }
+
+  /// More references than this in one note stay text without a `q` tag.
+  static let maximumReferenceQuoteTags = 20
+
+  /// `q` tags for the notes, events and addressable events a note's text
+  /// references (`nostr:note…`, `nevent…`, `naddr…`), each once, leaving out
+  /// `excludedIDs`. Regular events carry their author; addresses do not.
+  static func quoteTags(
+    referencedIn content: String,
+    excluding excludedIDs: Set<String> = []
+  ) -> [EventTag] {
+    var seen = excludedIDs
+    var tags: [EventTag] = []
+
+    for reference in NostrEventLinks.references(in: content, limit: maximumReferenceQuoteTags)
+    where seen.insert(reference.id).inserted {
+      let relayHint = reference.relayHints.first ?? ""
+      if let publicKey = reference.publicKey {
+        tags.append(EventTag(id: "q", otherInformation: reference.id, relayHint, publicKey))
+      } else {
+        tags.append(EventTag(id: "q", otherInformation: reference.id, relayHint))
+      }
+    }
+
+    for match in NostrAddressLinks.matches(in: content)
+    where match.reference.isAddressableKind
+      && tags.count < maximumReferenceQuoteTags
+      && seen.insert(match.reference.coordinate).inserted
+    {
+      tags.append(
+        EventTag(
+          id: "q",
+          otherInformation: match.reference.coordinate,
+          match.reference.relayHints.first ?? ""
+        )
+      )
+    }
+
+    return tags
   }
 
   static func quoteTag(for target: QuoteTarget) -> EventTag {

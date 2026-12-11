@@ -13,6 +13,31 @@ final class ProfileSearchTests: XCTestCase {
   private let alicePublicKey = String(repeating: "a", count: 64)
   private let bobPublicKey = String(repeating: "b", count: 64)
 
+  @MainActor
+  func testPastedKeyIsReadFromNpubNostrLinkAndHexButNotFromNames() throws {
+    let npub = try XCTUnwrap(bech32_pubkey(alicePublicKey))
+    XCTAssertEqual(ProfileSearchController.pastedPublicKey(in: npub), alicePublicKey)
+    XCTAssertEqual(ProfileSearchController.pastedPublicKey(in: " nostr:\(npub) "), alicePublicKey)
+    XCTAssertEqual(ProfileSearchController.pastedPublicKey(in: "@\(npub)"), alicePublicKey)
+    XCTAssertEqual(ProfileSearchController.pastedPublicKey(in: alicePublicKey.uppercased()), alicePublicKey)
+    XCTAssertNil(ProfileSearchController.pastedPublicKey(in: "alice"))
+    XCTAssertNil(ProfileSearchController.pastedPublicKey(in: "alice@example.com"))
+  }
+
+  @MainActor
+  func testMergedKeepsNewestMetadataPerKey() throws {
+    let old = try XCTUnwrap(ProfileSearchProfile(
+      publicKey: alicePublicKey, name: "old", about: "", picture: "", nip05: "",
+      createdAt: Date(timeIntervalSince1970: 10)
+    ))
+    let new = try XCTUnwrap(ProfileSearchProfile(
+      publicKey: alicePublicKey, name: "new", about: "", picture: "", nip05: "",
+      createdAt: Date(timeIntervalSince1970: 20)
+    ))
+    XCTAssertEqual(ProfileSearchController.merged(cached: [new], remote: [old]).map(\.name), ["new"])
+    XCTAssertEqual(ProfileSearchController.merged(cached: [old], remote: [new]).map(\.name), ["new"])
+  }
+
   func testRelayQueryUsesNIP50ForTextAndAuthorFilterForExactKey() {
     let textQuery = ProfileSearchRelayQuery(mode: .text("Alice"), limit: 20)
     XCTAssertEqual(textQuery.search, "alice")
@@ -256,6 +281,76 @@ final class ProfileSearchTests: XCTestCase {
       NostrInlineText.profileMentionPublicKeys(in: replacement.text),
       [alicePublicKey]
     )
+  }
+
+  func testComposerDetectsAndCompletesAHashtag() throws {
+    let text = "Listening to #mus"
+    let selection = NSRange(location: (text as NSString).length, length: 0)
+    let query = try XCTUnwrap(ComposerMentionEditing.activeQuery(in: text, selection: selection))
+    XCTAssertEqual(query.kind, .hashtag)
+    XCTAssertEqual(query.query, "mus")
+
+    let replacement = try XCTUnwrap(ComposerMentionEditing.replacing(query, in: text, hashtag: "music"))
+    XCTAssertEqual(replacement.text, "Listening to #music ")
+    XCTAssertEqual(replacement.selection.location, (replacement.text as NSString).length)
+    XCTAssertNil(ComposerMentionEditing.replacing(query, in: text, publicKey: alicePublicKey))
+
+    let bare = "New #"
+    let bareQuery = try XCTUnwrap(
+      ComposerMentionEditing.activeQuery(in: bare, selection: NSRange(location: 5, length: 0))
+    )
+    XCTAssertEqual(bareQuery.kind, .hashtag)
+    XCTAssertEqual(bareQuery.query, "")
+  }
+
+  func testComposerDrawsQuotedReferencesAsPillsAndMapsPositions() throws {
+    let link = NostrEventReference(id: String(repeating: "e", count: 64)).canonicalLink
+    let text = "Hi \(link) ok"
+    let pills = ComposerReferencePills.ranges(in: text)
+    XCTAssertEqual(pills, [NSRange(location: 3, length: (link as NSString).length)])
+
+    let label = ComposerReferencePills.label(for: link)
+    XCTAssertTrue(label.hasPrefix("note1"))
+    XCTAssertTrue(label.contains("…"))
+
+    // "Hi " + one pill character + " ok"
+    let afterPill = 3 + (link as NSString).length
+    XCTAssertEqual(ComposerReferencePills.displayLocation(forTextLocation: 3, pills: pills), 3)
+    XCTAssertEqual(ComposerReferencePills.displayLocation(forTextLocation: afterPill, pills: pills), 4)
+    XCTAssertEqual(ComposerReferencePills.displayLocation(forTextLocation: 10, pills: pills), 4, "Inside a pill is after it")
+    XCTAssertEqual(ComposerReferencePills.textLocation(forDisplayLocation: 3, pills: pills), 3)
+    XCTAssertEqual(ComposerReferencePills.textLocation(forDisplayLocation: 4, pills: pills), afterPill)
+    XCTAssertEqual(ComposerReferencePills.textLocation(forDisplayLocation: 7, pills: pills), afterPill + 3)
+
+    XCTAssertTrue(ComposerReferencePills.ranges(in: "Hi \(link.dropLast())").isEmpty, "An edited link is plain text")
+  }
+
+  func testTheSameReferencePastedThreeTimesIsThreePills() {
+    let link = NostrEventReference(id: String(repeating: "e", count: 64)).canonicalLink
+    let text = "\(link) \(link) \(link)"
+    let pills = ComposerReferencePills.ranges(in: text)
+    let length = (link as NSString).length
+    XCTAssertEqual(pills, [
+      NSRange(location: 0, length: length),
+      NSRange(location: length + 1, length: length),
+      NSRange(location: 2 * (length + 1), length: length),
+    ])
+    XCTAssertEqual(ComposerReferencePills.displayLocation(forTextLocation: (text as NSString).length, pills: pills), 5)
+    XCTAssertEqual(ComposerReferencePills.textLocation(forDisplayLocation: 5, pills: pills), (text as NSString).length)
+  }
+
+  func testComposerIgnoresHashInsideAWord() {
+    let text = "I write C#"
+    let selection = NSRange(location: (text as NSString).length, length: 0)
+    XCTAssertNil(ComposerMentionEditing.activeQuery(in: text, selection: selection))
+  }
+
+  @MainActor
+  func testNameMatchRanksExactThenPrefixThenContains() {
+    XCTAssertEqual(ProfileSearchController.matchScore(of: "Fer", query: "fer", exact: 3, prefix: 2, contains: 1), 3)
+    XCTAssertEqual(ProfileSearchController.matchScore(of: "Fernando", query: "fer", exact: 3, prefix: 2, contains: 1), 2)
+    XCTAssertEqual(ProfileSearchController.matchScore(of: "Lucifer", query: "fer", exact: 3, prefix: 2, contains: 1), 1)
+    XCTAssertEqual(ProfileSearchController.matchScore(of: "Alice", query: "fer", exact: 3, prefix: 2, contains: 1), 0)
   }
 
   func testComposerDoesNotTreatEmailAddressAsMentionQuery() {

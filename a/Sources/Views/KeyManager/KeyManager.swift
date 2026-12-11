@@ -216,6 +216,32 @@ class KeyManager: ObservableObject {
     cachedSelectedPrivateKeyHex
   }
 
+  /// The active identity is known by its public key only: it can read, not sign.
+  var isReadOnlyIdentity: Bool {
+    selectedPublicKeyHex != nil && cachedSelectedPrivateKeyHex == nil
+  }
+
+  static let readOnlyMessage = "This account is read-only. To interact, add its private key in Keys."
+
+  /// What the key sheet offers when the person opens it: a read-only identity
+  /// adds its own private key; only a device without any identity creates a
+  /// new key pair.
+  var keyCreationModeForSigning: KeyCreationMode {
+    isReadOnlyIdentity ? .importExisting : .generate
+  }
+
+  /// An action needs to sign and there is no private key. A read-only identity
+  /// is told so in a passing message instead of being sent to create another
+  /// key pair; without any identity, `presentKeySheet` offers to create one.
+  /// Buttons that explicitly add a key open the sheet directly.
+  func requestSigningKey(presentKeySheet: () -> Void) {
+    if isReadOnlyIdentity {
+      EfimerousManager.shared.showMessage(Self.readOnlyMessage)
+    } else {
+      presentKeySheet()
+    }
+  }
+
   /// The public key of every key stored on this device.
   var storedPublicKeyHexes: [String] {
     storedKeys.compactMap { publicKeyHex(for: $0) }

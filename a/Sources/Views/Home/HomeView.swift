@@ -364,7 +364,7 @@ struct HomeView: View {
       }
       .sheet(isPresented: $showKeyGenerator) {
         NavigationStack {
-          KeyGen(initialMode: .generate)
+          KeyGen(initialMode: keyManager.keyCreationModeForSigning)
             .environmentObject(keyManager)
         }
       }
@@ -627,7 +627,7 @@ struct HomeView: View {
       return
     }
 
-    showKeyGenerator = true
+    keyManager.requestSigningKey { showKeyGenerator = true }
   }
 
   private func confirmWelcomeRelays(_ roles: LocalRelayRoles) async -> Bool {
@@ -1407,7 +1407,7 @@ private struct FeedOlderFooterLoader: View {
   }
 }
 
-private struct VerseWatchersEditor: View {
+struct VerseWatchersEditor: View {
   @Environment(\.dismiss) private var dismiss
   @Environment(\.modelContext) private var modelContext
 
@@ -1480,6 +1480,8 @@ private struct VerseWatchersEditor: View {
           } label: {
             Label("New Watcher", systemImage: "plus")
           }
+        } footer: {
+          Text("Each watcher follows #hashtags and people. My Verse shows posts from your relays that carry those hashtags or come from those people, and each watcher that is on gets its own pill in Search videos. Turn a watcher off to pause it without deleting it. Watchers are saved on this device and are not published.")
         }
       }
       .navigationTitle("My Verse")
@@ -1494,6 +1496,7 @@ private struct VerseWatchersEditor: View {
       .sheet(item: $draft) { draft in
         VerseWatcherDraftEditor(
           draft: draft,
+          ownerPublicKey: ownerPublicKey,
           onCancel: {
             self.draft = nil
           },
@@ -1552,6 +1555,21 @@ private struct VerseWatcherRow: View {
   @Binding var isEnabled: Bool
   let onEdit: () -> Void
 
+  /// Stored profiles of the people the card shows, so it names them.
+  @Query private var profiles: [RUserProfile]
+
+  init(watcher: VerseWatcher, isEnabled: Binding<Bool>, onEdit: @escaping () -> Void) {
+    self.watcher = watcher
+    _isEnabled = isEnabled
+    self.onEdit = onEdit
+
+    let publicKeys = watcher.summary.shownItems.compactMap { item -> String? in
+      guard case .person(let publicKey) = item else { return nil }
+      return publicKey
+    }
+    _profiles = Query(filter: #Predicate<RUserProfile> { publicKeys.contains($0.publicKey) })
+  }
+
   var body: some View {
     HStack(spacing: 12) {
       Button(action: onEdit) {
@@ -1560,7 +1578,7 @@ private struct VerseWatcherRow: View {
             .font(.body)
             .foregroundStyle(.primary)
 
-          Text(watcher.summaryText)
+          Text(summaryText)
             .font(.footnote)
             .foregroundStyle(.secondary)
             .lineLimit(2)
@@ -1573,6 +1591,39 @@ private struct VerseWatcherRow: View {
         .labelsHidden()
     }
     .contentShape(Rectangle())
+  }
+
+  private func name(for publicKey: String) -> String? {
+    profiles.first { $0.publicKey == publicKey }?.name
+  }
+
+  /// Hashtags and people (@name, or a short npub without a name) in secondary
+  /// text; "+N more" in the tint, so it reads as more to see in the editor.
+  private var summaryText: AttributedString {
+    let summary = watcher.summary
+    guard !summary.isEmpty else { return AttributedString(summary.plainText()) }
+
+    var text = AttributedString(
+      summary.shownItems
+        .map { VerseWatcher.Summary.text(for: $0, name: name(for:)) }
+        .joined(separator: " ")
+    )
+    if let moreText = summary.moreText {
+      var more = AttributedString(moreText)
+      more.swiftUI.foregroundColor = Color.accentColor
+      more.swiftUI.font = Font.footnote.weight(.semibold)
+      text += AttributedString(" ") + more
+    }
+    return text
+  }
+}
+
+/// Where the watcher's filters field is, so its suggestions float under it.
+private struct WatcherTermsFieldBoundsKey: PreferenceKey {
+  static let defaultValue: Anchor<CGRect>? = nil
+
+  static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+    value = value ?? nextValue()
   }
 }
 
@@ -1602,21 +1653,33 @@ private struct VerseWatcherDraft: Identifiable {
 
 private struct VerseWatcherDraftEditor: View {
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.modelContext) private var modelContext
+  @EnvironmentObject private var nostrData: NostrData
+  @EnvironmentObject private var contentSafety: ContentSafetyStore
 
   @State private var title: String
   @State private var termsText: String
   @State private var isEnabled: Bool
+  @State private var termsSelection = NSRange(location: 0, length: 0)
+  /// The name or hashtag being completed at the caret.
+  @State private var activeTermQuery: ComposerMentionQuery?
+  /// How often each hashtag appears in notes cached from the person's relays.
+  @State private var cachedHashtagCounts: [String: Int] = [:]
+  @State private var peopleSearch = ProfileSearchController(options: .completion)
 
   let draft: VerseWatcherDraft
+  let ownerPublicKey: String
   let onCancel: () -> Void
   let onSave: (VerseWatcherDraft) -> Void
 
   init(
     draft: VerseWatcherDraft,
+    ownerPublicKey: String,
     onCancel: @escaping () -> Void,
     onSave: @escaping (VerseWatcherDraft) -> Void
   ) {
     self.draft = draft
+    self.ownerPublicKey = ownerPublicKey
     self.onCancel = onCancel
     self.onSave = onSave
     _title = State(initialValue: draft.title)
@@ -1629,6 +1692,123 @@ private struct VerseWatcherDraftEditor: View {
       || !termsText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
   }
 
+  /// The filters field: people become `@name` pills (a short npub without a
+  /// stored name), hashtags are tinted, and names and hashtags are completed.
+  private var termsPillStyle: TextPillStyle {
+    let modelContext = modelContext
+    return TextPillStyle(
+      pillRanges: VerseWatcher.personRanges(in:),
+      label: { token in
+        guard let publicKey = VerseWatcher.normalizedPublicKey(token) else { return token }
+        return VerseWatcher.Summary.text(for: .person(publicKey: publicKey)) { key in
+          var descriptor = FetchDescriptor<RUserProfile>(predicate: #Predicate { $0.publicKey == key })
+          descriptor.fetchLimit = 1
+          return try? modelContext.fetch(descriptor).first?.name
+        }
+      },
+      tintedRanges: VerseWatcher.hashtagRanges(in:),
+      activeQuery: Self.termQuery(in:selection:),
+      autocapitalization: .none,
+      autocorrection: .no
+    )
+  }
+
+  /// The word at the caret as the field reports it: a person's name or a
+  /// hashtag (`VerseWatcher.termQuery`).
+  private static func termQuery(in text: String, selection: NSRange) -> ComposerMentionQuery? {
+    guard selection.length == 0,
+      let caret = Range(NSRange(location: selection.location, length: 0), in: text)?.lowerBound,
+      let query = VerseWatcher.termQuery(in: text, caret: caret)
+    else {
+      return nil
+    }
+    return ComposerMentionQuery(
+      query: query.text,
+      replacementRange: NSRange(query.range, in: text),
+      kind: query.kind == .hashtag ? .hashtag : .mention
+    )
+  }
+
+  private var suggestedProfiles: [ProfileSearchProfile] {
+    let added = Set(VerseWatcher.parseTerms(termsText).compactMap(VerseWatcher.normalizedPublicKey))
+    return peopleSearch.results
+      .compactMap(\.profile)
+      .filter { !added.contains($0.publicKey) }
+      .prefix(8)
+      .map { $0 }
+  }
+
+  @ViewBuilder
+  private var termSuggestions: some View {
+    switch activeTermQuery?.kind {
+    case .mention?:
+      if !suggestedProfiles.isEmpty || peopleSearch.isSearchingRelays {
+        ComposerMentionSuggestionList(
+          profiles: suggestedProfiles,
+          isSearching: peopleSearch.isSearchingRelays,
+          onSelect: { profile in
+            complete(with: bech32_pubkey(profile.publicKey) ?? profile.publicKey)
+          }
+        )
+      }
+    case .hashtag?:
+      if !suggestedHashtags.isEmpty {
+        HashtagSuggestionList(suggestions: suggestedHashtags) { suggestion in
+          complete(with: "#\(suggestion.hashtag)")
+        }
+      }
+    case nil:
+      EmptyView()
+    }
+  }
+
+  private var suggestedHashtags: [HashtagSuggestion] {
+    guard let query = activeTermQuery, query.kind == .hashtag else { return [] }
+    let added = Set(VerseWatcher(ownerPublicKey: ownerPublicKey, termsText: termsText).hashtags)
+    return HashtagCompletion.suggestions(
+      for: query.query,
+      counts: cachedHashtagCounts,
+      excluding: added
+    )
+  }
+
+  private func searchPeople(for query: ComposerMentionQuery?) {
+    guard let query, query.kind == .mention else {
+      peopleSearch.cancel()
+      return
+    }
+    let contentSafety = contentSafety
+    peopleSearch.search(
+      query.query,
+      context: ProfileSearchController.Context(
+        modelContext: modelContext,
+        nostrData: nostrData,
+        activePublicKey: ownerPublicKey,
+        isBlocked: { contentSafety.isBlocked($0) }
+      )
+    )
+  }
+
+  /// Puts the chosen npub or hashtag where the word was typed.
+  private func complete(with term: String) {
+    guard let query = activeTermQuery,
+      let range = Range(query.replacementRange, in: termsText)
+    else {
+      return
+    }
+    let termQuery = VerseWatcher.TermQuery(
+      kind: query.kind == .hashtag ? .hashtag : .person,
+      range: range,
+      text: query.query
+    )
+    let result = VerseWatcher.replacing(termQuery, in: termsText, with: term)
+    let caret = result.text.index(result.text.startIndex, offsetBy: result.caretOffset)
+    termsText = result.text
+    termsSelection = NSRange(caret..<caret, in: result.text)
+    activeTermQuery = nil
+    peopleSearch.cancel()
+  }
+
   var body: some View {
     NavigationStack {
       Form {
@@ -1638,17 +1818,45 @@ private struct VerseWatcherDraftEditor: View {
         }
 
         Section {
-          TextField("#bitcoin, #nostr, npub1...", text: $termsText, axis: .vertical)
-            .lineLimit(4...8)
-            .textInputAutocapitalization(.never)
-            .autocorrectionDisabled()
+          NostrComposerInput(
+            text: $termsText,
+            selection: $termsSelection,
+            activeMentionQuery: $activeTermQuery,
+            placeholder: "#bitcoin, #nostr, name...",
+            pillStyle: termsPillStyle
+          )
+          .anchorPreference(key: WatcherTermsFieldBoundsKey.self, value: .bounds) { $0 }
         } header: {
           Text("Filters")
+        } footer: {
+          Text("Add #hashtags and people, separated by commas or spaces. Type # to see hashtags used on your relays, or a name to find a person; choosing one adds their npub. Words without # are not used.")
         }
 
         Section {
           Toggle("Enabled", isOn: $isEnabled)
         }
+      }
+      // The suggestions float over the form, under the filters field, as the
+      // composer's do under its text: they never push the form around.
+      .overlayPreferenceValue(WatcherTermsFieldBoundsKey.self) { anchor in
+        GeometryReader { proxy in
+          if let anchor {
+            let field = proxy[anchor]
+            termSuggestions
+              .frame(width: field.width + 16)
+              .shadow(color: .black.opacity(0.18), radius: 12, y: 4)
+              .offset(x: field.minX - 8, y: field.maxY + 10)
+          }
+        }
+      }
+      .onChange(of: activeTermQuery) { _, query in
+        searchPeople(for: query)
+      }
+      .onAppear {
+        cachedHashtagCounts = HashtagCompletion.cachedCounts(in: modelContext)
+      }
+      .onDisappear {
+        peopleSearch.cancel()
       }
       .navigationTitle(draft.watcher == nil ? "New Watcher" : "Watcher")
       .navigationBarTitleDisplayMode(.inline)

@@ -982,6 +982,8 @@ extension RootView {
       MediaUploadSettingsView()
     case .search:
       SearchView()
+    case .videoReel(let source, let startEventID):
+      VideoReelView(source: source, startEventID: startEventID)
     case .safety:
       SafetySettingsView()
     case .moderation:

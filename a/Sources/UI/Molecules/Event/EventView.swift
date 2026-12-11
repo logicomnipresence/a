@@ -492,6 +492,57 @@ struct FeedProfileSnapshot: Hashable {
   }
 }
 
+/// How a feed note is laid out: the card of a list, or a full page of the
+/// Search reel, where the video fills the page and the same actions stand in a
+/// column on the right.
+enum FeedEventStyle: Equatable {
+  case card
+  /// `insets` are the safe-area insets of the page, which runs edge to edge.
+  case reel(insets: EdgeInsets)
+}
+
+/// Whether an action's count sits beside its icon (cards) or under it (reels).
+enum EventActionLabelAxis {
+  case horizontal
+  case vertical
+}
+
+private struct EventActionLabelAxisKey: EnvironmentKey {
+  static let defaultValue = EventActionLabelAxis.horizontal
+}
+
+extension EnvironmentValues {
+  var eventActionLabelAxis: EventActionLabelAxis {
+    get { self[EventActionLabelAxisKey.self] }
+    set { self[EventActionLabelAxisKey.self] = newValue }
+  }
+}
+
+extension FeedEventSupplement {
+  /// The same supplement with a like count that is at least `count`, for a
+  /// screen that knows more likes than the cache (the Search reel).
+  func withLikeCount(atLeast count: Int) -> FeedEventSupplement {
+    guard count > likeCount else { return self }
+    var copy = FeedEventSupplement(
+      authorProfile: authorProfile,
+      reposterProfile: reposterProfile,
+      mentionProfileNames: mentionProfileNames,
+      likeCount: count,
+      commentCount: commentCount,
+      repostCount: repostCount,
+      zapCount: zapCount,
+      zapAmountMillisatoshis: zapAmountMillisatoshis,
+      zapSenders: zapSenders,
+      isLikedBySelectedKey: isLikedBySelectedKey,
+      isCommentedBySelectedKey: isCommentedBySelectedKey,
+      isRepostedBySelectedKey: isRepostedBySelectedKey,
+      isZappedBySelectedKey: isZappedBySelectedKey
+    )
+    copy.replyParentProfile = replyParentProfile
+    return copy
+  }
+}
+
 struct FeedEventSupplement: Hashable {
   let authorProfile: FeedProfileSnapshot?
   let reposterProfile: FeedProfileSnapshot?
@@ -564,6 +615,7 @@ struct FeedEventView: View, Equatable {
   let supplement: FeedEventSupplement?
   let allowsFollow: Bool
   let isFollowedByViewer: Bool
+  let style: FeedEventStyle
   var onInteractionRequiresKey: (() -> Void)?
   private let presentation: EventPresentationModel
 
@@ -591,12 +643,14 @@ struct FeedEventView: View, Equatable {
     supplement: FeedEventSupplement? = nil,
     allowsFollow: Bool = false,
     isFollowedByViewer: Bool = false,
+    style: FeedEventStyle = .card,
     onInteractionRequiresKey: (() -> Void)? = nil
   ) {
     self.event = EventViewModel(feedItem: feedItem)
     self.supplement = supplement
     self.allowsFollow = allowsFollow
     self.isFollowedByViewer = isFollowedByViewer
+    self.style = style
     self.onInteractionRequiresKey = onInteractionRequiresKey
     self.presentation = EventRenderCache.shared.rendered(for: event)
   }
@@ -660,9 +714,43 @@ struct FeedEventView: View, Equatable {
       && lhs.supplement == rhs.supplement
       && lhs.allowsFollow == rhs.allowsFollow
       && lhs.isFollowedByViewer == rhs.isFollowedByViewer
+      && lhs.style == rhs.style
   }
 
   var body: some View {
+    Group {
+      switch style {
+      case .card:
+        cardSurface
+      case .reel(let insets):
+        reelSurface(insets: insets)
+      }
+    }
+    .onAppear {
+      resetBlurState()
+    }
+    .onChange(of: coordinator.blurredImages) { _, _ in
+      resetBlurState()
+    }
+    .onChange(of: isLiked) { _, newValue in
+      guard newValue else { return }
+      pendingReactionEventID = nil
+    }
+    .onChange(of: event.id) { _, _ in
+      isPublishingFollow = false
+      followStateOverride = nil
+      didOfferFollow = false
+    }
+  }
+
+  /// A reel page centers its action column. Read from the style, not from the
+  /// environment: the column's axis is set below this view, not above it.
+  private var isReelStyle: Bool {
+    if case .reel = style { return true }
+    return false
+  }
+
+  private var cardSurface: some View {
     EventCardSurface(
       event: event,
       layout: coordinator.fullWidthFeedPosts ? .fullWidth : .standard,
@@ -684,21 +772,133 @@ struct FeedEventView: View, Equatable {
         eventContentAndActions
       }
     )
-    .onAppear {
-      resetBlurState()
+  }
+
+  // MARK: Reel
+
+  /// A page of the Search reel: the video fills the page (fit, never cropped),
+  /// the author and two lines of text sit at the bottom, and the feed's own
+  /// actions stand in a column on the right, so publishing, safety and reports
+  /// behave exactly as on the card.
+  private func reelSurface(insets: EdgeInsets) -> some View {
+    ZStack(alignment: .bottom) {
+      Color.black
+
+      switch event.contentPresentation(hideGeneralWarnings: coordinator.hideGeneralContentWarnings) {
+      case .display:
+        reelMedia
+          .padding(.top, insets.top)
+          .padding(.bottom, insets.bottom)
+
+        LinearGradient(
+          colors: [.clear, .black.opacity(0.7)],
+          startPoint: .top,
+          endPoint: .bottom
+        )
+        .frame(height: 280)
+        .frame(maxHeight: .infinity, alignment: .bottom)
+        .allowsHitTesting(false)
+
+        HStack(alignment: .bottom, spacing: 12) {
+          reelCaption
+          reelActions
+        }
+        .padding(.leading, max(16, insets.leading))
+        .padding(.trailing, max(8, insets.trailing))
+        .padding(.bottom, insets.bottom + 12)
+
+      case .sensitiveUnavailable:
+        SensitiveContentUnavailableView()
+          .padding(24)
+          .frame(maxHeight: .infinity)
+      }
     }
-    .onChange(of: coordinator.blurredImages) { _, _ in
-      resetBlurState()
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .environment(\.colorScheme, .dark)
+  }
+
+  @ViewBuilder
+  private var reelMedia: some View {
+    if let videoUrl = presentation.videoUrl {
+      if shouldLoadAttachment(videoUrl) {
+        EventReelVideo(url: videoUrl)
+      } else {
+        attachmentPlaceholder(for: [videoUrl], includesVideo: true)
+          .padding(24)
+          .frame(maxHeight: .infinity)
+      }
+    } else {
+      mediaContent
+        .padding(.horizontal, 16)
+        .frame(maxHeight: .infinity)
     }
-    .onChange(of: isLiked) { _, newValue in
-      guard newValue else { return }
-      pendingReactionEventID = nil
+  }
+
+  private var reelCaption: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      HStack(spacing: 10) {
+        Button(action: navigateToProfile) {
+          HStack(spacing: 10) {
+            AvatarView(publicKey: event.pubkey, url: profileAvatarURL, size: 36)
+
+            Text(displayName)
+              .font(.subheadline.weight(.semibold))
+              .lineLimit(1)
+
+            if isAuthorNIP05Verified {
+              Image(systemName: "checkmark.seal.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.tint)
+                .accessibilityLabel("Verified NIP-05")
+            }
+          }
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Opens the profile")
+
+        if let followHeaderAccessory {
+          followHeaderAccessory
+        }
+      }
+
+      if let content = presentation.contentWithoutImageLinks ?? presentation.contentFormatted,
+        !content.characters.isEmpty
+      {
+        Button(action: navigateToOriginalPost) {
+          Text(
+            NostrInlineText.resolvingProfileMentions(
+              in: content,
+              displayNamesByPublicKey: supplement?.mentionProfileNames ?? [:]
+            )
+          )
+          .font(.subheadline)
+          .lineLimit(2)
+          .multilineTextAlignment(.leading)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Opens the post")
+      }
     }
-    .onChange(of: event.id) { _, _ in
-      isPublishingFollow = false
-      followStateOverride = nil
-      didOfferFollow = false
+    .foregroundStyle(.white)
+    .frame(maxWidth: .infinity, alignment: .leading)
+  }
+
+  private var reelActions: some View {
+    VStack(spacing: 10) {
+      reactionControl
+      commentControl
+      repostControl
+      if zapCount > 0 {
+        zapReceiptIndicator
+      }
+      shareControl
+      eventActionsMenu
     }
+    .frame(width: 56)
+    .environment(\.eventActionLabelAxis, .vertical)
   }
 
   private var reportMenu: some View {
@@ -755,10 +955,12 @@ struct FeedEventView: View, Equatable {
   }
 
   private func requestKey() {
-    if let onInteractionRequiresKey {
-      onInteractionRequiresKey()
-    } else {
-      eventPresenter.sheet = .keyGenerator
+    keyManager.requestSigningKey {
+      if let onInteractionRequiresKey {
+        onInteractionRequiresKey()
+      } else {
+        eventPresenter.sheet = .keyGenerator
+      }
     }
   }
 
@@ -934,6 +1136,11 @@ struct FeedEventView: View, Equatable {
   }
 
   private func navigateToOriginalPost() {
+    // From a reel page the post's own screen continues the same video, on the
+    // same frame, playing or paused as it was.
+    if isReelStyle, let videoUrl = presentation.videoUrl {
+      EventVideoSessionStore.shared.handOff(videoUrl)
+    }
     navigation.push(.thread(target: event.threadTarget))
   }
 
@@ -1053,7 +1260,12 @@ struct FeedEventView: View, Equatable {
       Image(systemName: "paperplane")
         .font(.system(size: 17, weight: .semibold))
         .foregroundColor(.primary)
-        .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36, alignment: .leading)
+        .frame(
+          maxWidth: .infinity,
+          minHeight: 36,
+          maxHeight: 36,
+          alignment: isReelStyle ? .center : .leading
+        )
         .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
@@ -1401,7 +1613,11 @@ struct FeedEventView: View, Equatable {
       return
     }
 
-    eventPresenter.sheet = .share(event: event, authorDisplayName: displayName)
+    eventPresenter.sheet = .share(
+      event: event,
+      authorDisplayName: displayName,
+      authorAvatarURL: profileAvatarURL
+    )
   }
 
   private func publishLike() {
@@ -1793,14 +2009,14 @@ struct FeedEventView: View, Equatable {
 @MainActor
 final class FeedEventPresenter: ObservableObject {
   enum Sheet: Identifiable {
-    case share(event: EventViewModel, authorDisplayName: String)
+    case share(event: EventViewModel, authorDisplayName: String, authorAvatarURL: URL?)
     case quote(QuoteComposerContext)
     case keyGenerator
     case zappers(eventID: String, senders: [ZapSenderSummary])
 
     var id: String {
       switch self {
-      case .share(let event, _):
+      case .share(let event, _, _):
         "share-\(event.id)"
       case .quote(let context):
         "quote-\(context.id)"
@@ -1825,10 +2041,11 @@ private struct FeedEventPresentations: ViewModifier {
       .environmentObject(presenter)
       .sheet(item: $presenter.sheet) { sheet in
         switch sheet {
-        case .share(let event, let authorDisplayName):
+        case .share(let event, let authorDisplayName, let authorAvatarURL):
           EventShareSheet(
             event: event,
             authorDisplayName: authorDisplayName,
+            authorAvatarURL: authorAvatarURL,
             onOpenChat: { publicKey in
               navigation.push(.chat(publicKey: publicKey))
             }
@@ -1840,7 +2057,7 @@ private struct FeedEventPresentations: ViewModifier {
             .presentationDetents([.medium, .large])
         case .keyGenerator:
           NavigationStack {
-            KeyGen(initialMode: .generate)
+            KeyGen(initialMode: keyManager.keyCreationModeForSigning)
               .environmentObject(keyManager)
           }
         case .zappers(_, let senders):
@@ -2453,7 +2670,12 @@ struct EventView: View {
       Image(systemName: "paperplane")
         .font(.system(size: 17, weight: .semibold))
         .foregroundColor(.primary)
-        .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36, alignment: .leading)
+        .frame(
+          maxWidth: .infinity,
+          minHeight: 36,
+          maxHeight: 36,
+          alignment: .leading
+        )
         .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
@@ -2661,14 +2883,20 @@ struct EventView: View {
       return
     }
 
-    eventPresenter.sheet = .share(event: event, authorDisplayName: displayName)
+    eventPresenter.sheet = .share(
+      event: event,
+      authorDisplayName: displayName,
+      authorAvatarURL: profileAvatarURL
+    )
   }
 
   private func requestKey() {
-    if let onInteractionRequiresKey {
-      onInteractionRequiresKey()
-    } else {
-      eventPresenter.sheet = .keyGenerator
+    keyManager.requestSigningKey {
+      if let onInteractionRequiresKey {
+        onInteractionRequiresKey()
+      } else {
+        eventPresenter.sheet = .keyGenerator
+      }
     }
   }
 
@@ -3344,8 +3572,13 @@ private struct EventCountIconLabel: View {
   let activeColor: Color
   var showsCheck: Bool = false
 
+  @Environment(\.eventActionLabelAxis) private var axis
+
   var body: some View {
-    HStack(spacing: 2) {
+    let layout = axis == .vertical
+      ? AnyLayout(VStackLayout(spacing: 2))
+      : AnyLayout(HStackLayout(spacing: 2))
+    return layout {
       ZStack {
         Image(systemName: isActive ? activeSystemImage : systemImage)
           .font(.system(size: 17, weight: .semibold))
@@ -3361,13 +3594,18 @@ private struct EventCountIconLabel: View {
 
       if count > 0 {
         Text(compactCount)
-          .font(.subheadline.weight(.light))
+          .font(axis == .vertical ? .caption.weight(.semibold) : .subheadline.weight(.light))
           .monospacedDigit()
           .foregroundStyle(isActive ? activeColor : Color.primary)
           .lineLimit(1)
       }
     }
-    .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36, alignment: .leading)
+    .frame(
+      maxWidth: .infinity,
+      minHeight: axis == .vertical ? 44 : 36,
+      maxHeight: axis == .vertical ? nil : 36,
+      alignment: axis == .vertical ? .center : .leading
+    )
     .contentShape(Rectangle())
   }
 
@@ -3379,6 +3617,7 @@ private struct EventCountIconLabel: View {
 private struct EventShareSheet: View {
   let event: EventViewModel
   let authorDisplayName: String
+  let authorAvatarURL: URL?
   let onOpenChat: (String) -> Void
 
   @EnvironmentObject private var outbox: DirectMessageOutbox
@@ -3389,11 +3628,10 @@ private struct EventShareSheet: View {
   @EnvironmentObject private var contentSafety: ContentSafetyStore
 
   @State private var searchText = ""
-  @State private var profileResults: [RUserProfile] = []
+  @State private var peopleSearch = ProfileSearchController()
   @State private var recentRecipientPublicKeys: [String] = []
   @State private var followingPublicKeys: [String] = []
-  @State private var suggestions: [RUserProfile] = []
-  @State private var searchTask: Task<Void, Never>?
+  @State private var suggestions: [ProfileSearchProfile] = []
   @State private var sendingPublicKey: String?
   @State private var errorMessage: String?
   @State private var showKeyGenerator = false
@@ -3427,11 +3665,11 @@ private struct EventShareSheet: View {
         scheduleSearch()
       }
       .onDisappear {
-        searchTask?.cancel()
+        peopleSearch.cancel()
       }
       .sheet(isPresented: $showKeyGenerator) {
         NavigationStack {
-          KeyGen(initialMode: .generate)
+          KeyGen(initialMode: keyManager.keyCreationModeForSigning)
             .environmentObject(keyManager)
         }
       }
@@ -3447,29 +3685,8 @@ private struct EventShareSheet: View {
     searchText.trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
-  private var normalizedSearchText: String {
-    trimmedSearchText.lowercased()
-  }
-
   private var pastedPublicKey: String? {
-    let normalized = normalizedSearchText
-      .trimmingPrefix("@")
-      .trimmingPrefix("nostr:")
-
-    guard !normalized.isEmpty else { return nil }
-
-    if case .pub(let publicKeyHex) = decode_bech32_key(normalized) {
-      return publicKeyHex
-    }
-
-    let hexCharacters = CharacterSet(charactersIn: "0123456789abcdef")
-    if normalized.count == 64,
-      normalized.unicodeScalars.allSatisfy({ hexCharacters.contains($0) })
-    {
-      return normalized
-    }
-
-    return nil
+    ProfileSearchController.pastedPublicKey(in: trimmedSearchText)
   }
 
   private var shareMessage: String {
@@ -3479,15 +3696,6 @@ private struct EventShareSheet: View {
       kind: event.kind,
       publicKey: event.pubkey
     ).canonicalLink
-  }
-
-  private var eventExcerpt: String {
-    let content = NostrInlineText.displayContent(event.content)
-      .replacingOccurrences(of: "\n", with: " ")
-      .trimmingCharacters(in: .whitespacesAndNewlines)
-
-    guard content.count > 120 else { return content }
-    return "\(content.prefix(120))..."
   }
 
   @ViewBuilder
@@ -3519,41 +3727,22 @@ private struct EventShareSheet: View {
     .listRowBackground(Color.clear)
   }
 
+  /// The note as a quoted note looks, so the person sees what they send.
   private var eventPreviewSection: some View {
     Section {
-      VStack(alignment: .leading, spacing: 8) {
-        HStack(spacing: 8) {
-          Image(systemName: "paperplane")
-            .foregroundColor(.secondary)
-
-          Text("Share Post")
-            .font(.subheadline.weight(.semibold))
-        }
-
-        Text(authorDisplayName)
-          .font(.caption)
-          .foregroundColor(.secondary)
-
-        if !eventExcerpt.isEmpty {
-          Text(eventExcerpt)
-            .font(.subheadline)
-            .foregroundColor(.primary)
-            .lineLimit(3)
-        }
-
-        Text(shareMessage)
-          .font(.caption.monospaced())
-          .foregroundColor(.secondary)
-          .lineLimit(1)
-          .truncationMode(.middle)
-      }
-      .padding(.vertical, 2)
+      OutgoingNotePreview(
+        event: event,
+        authorDisplayName: authorDisplayName,
+        authorAvatarURL: authorAvatarURL
+      )
+      .listRowInsets(EdgeInsets())
+      .listRowBackground(Color.clear)
     }
   }
 
   private var searchSection: some View {
     Section {
-      TextField("Search or paste npub", text: $searchText, axis: .vertical)
+      TextField("Name, NIP-05, or npub", text: $searchText, axis: .vertical)
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
         .lineLimit(1...3)
@@ -3657,74 +3846,97 @@ private struct EventShareSheet: View {
           }
         }
       }
-    } else {
+    } else if pastedPublicKey == nil {
       let results = displayedRecipients
 
-      if !results.isEmpty {
+      if !results.isEmpty || peopleSearch.isSearchingRelays {
         Section("Profiles") {
-          ForEach(results, id: \.publicKey) { profile in
+          ForEach(results) { result in
             ShareRecipientRow(
-              publicKey: profile.publicKey,
-              profile: profile,
-              isSending: sendingPublicKey == profile.publicKey,
+              publicKey: result.publicKey,
+              profile: result.profile,
+              isSending: sendingPublicKey == result.publicKey,
               action: {
-                sendShare(to: profile.publicKey)
+                sendShare(to: result.publicKey)
               }
             )
           }
-        }
-      } else if pastedPublicKey == nil {
-        Section {
-          VStack(spacing: 12) {
-            Image(systemName: "person.crop.circle.badge.questionmark")
-              .font(.system(size: 32, weight: .regular))
-              .foregroundColor(.secondary)
 
-            Text("No Match")
-              .font(.headline)
+          if peopleSearch.isSearchingRelays {
+            HStack(spacing: 12) {
+              ProgressView()
+                .controlSize(.small)
 
-            Text("Use a full npub, or search cached profiles.")
-              .font(.subheadline)
-              .foregroundColor(.secondary)
-              .multilineTextAlignment(.center)
-              .frame(maxWidth: 280)
+              Text("Searching relays...")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            }
+            .accessibilityElement(children: .combine)
           }
-          .frame(maxWidth: .infinity)
-          .padding(.vertical, 28)
+        }
+      } else {
+        Section {
+          searchEmptyState
         }
         .listRowBackground(Color.clear)
       }
     }
   }
 
-  private var displayedRecipients: [RUserProfile] {
-    profileResults.filter {
-      $0.publicKey != activePublicKey
-        && $0.publicKey != pastedPublicKey
-        && !contentSafety.isBlocked($0.publicKey)
+  /// Why a search found nobody, the same way Search says it.
+  @ViewBuilder
+  private var searchEmptyState: some View {
+    if ProfileSearchText.normalizedQuery(trimmedSearchText).count
+      < ProfileSearchController.minimumQueryLength
+    {
+      SearchEmptyState(
+        systemImage: "text.cursor",
+        title: "Keep Typing",
+        message: "Enter at least two characters or paste a full npub."
+      )
+    } else if !NostrData.shared.isNetworkEnabled {
+      SearchEmptyState(
+        systemImage: "wifi.slash",
+        title: "Offline",
+        message: "Turn network access on to search for profiles."
+      )
+    } else if NostrData.shared.storedRelays.activeRelayAddresses.isEmpty {
+      SearchEmptyState(
+        systemImage: "network.slash",
+        title: "No Active Relays",
+        message: "Turn on a relay to search for profiles."
+      )
+    } else {
+      SearchEmptyState(
+        systemImage: "person.crop.circle.badge.questionmark",
+        title: "No Results",
+        message: "No profiles were found on your active relays."
+      )
+    }
+  }
+
+  private var displayedRecipients: [ProfileSearchResult] {
+    peopleSearch.results.filter {
+      $0.publicKey != activePublicKey && !contentSafety.isBlocked($0.publicKey)
     }
   }
 
   private func scheduleSearch() {
-    searchTask?.cancel()
-
-    let query = normalizedSearchText
-    guard activePublicKey != nil,
-      pastedPublicKey == nil,
-      query.count >= 2
-    else {
-      profileResults = []
+    guard let activePublicKey else {
+      peopleSearch.cancel()
       return
     }
 
-    searchTask = Task {
-      try? await Task.sleep(for: .milliseconds(160))
-      guard !Task.isCancelled else { return }
-
-      await MainActor.run {
-        refreshProfileResults(for: query)
-      }
-    }
+    let contentSafety = contentSafety
+    peopleSearch.search(
+      searchText,
+      context: ProfileSearchController.Context(
+        modelContext: modelContext,
+        nostrData: NostrData.shared,
+        activePublicKey: activePublicKey,
+        isBlocked: { contentSafety.isBlocked($0) }
+      )
+    )
   }
 
   private func refreshSuggestions() {
@@ -3797,63 +4009,23 @@ private struct EventShareSheet: View {
   }
 
   private func refreshCachedSuggestions() {
-    var descriptor = FetchDescriptor<RUserProfile>(
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    descriptor.fetchLimit = 120
-
-    suggestions = ((try? modelContext.fetch(descriptor)) ?? [])
+    suggestions = ProfileSearchController.cachedProfiles(limit: 120, in: modelContext)
       .filter { profile in
         profile.publicKey != activePublicKey
           && !contentSafety.isBlocked(profile.publicKey)
-          && profileHasMetadata(profile)
+          && profile.hasMetadata
       }
       .sorted {
-        profileSortTitle($0).localizedCaseInsensitiveCompare(profileSortTitle($1))
-          == .orderedAscending
+        ProfileSearchController.sortTitle($0, publicKey: $0.publicKey)
+          .localizedCaseInsensitiveCompare(
+            ProfileSearchController.sortTitle($1, publicKey: $1.publicKey)
+          ) == .orderedAscending
       }
   }
 
-  private func refreshProfileResults(for query: String) {
-    var descriptor = FetchDescriptor<RUserProfile>(
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    descriptor.fetchLimit = 180
-
-    let profiles = (try? modelContext.fetch(descriptor)) ?? []
-    profileResults = Array(
-      profiles
-        .filter { profile in
-          guard profile.publicKey != activePublicKey else { return false }
-          guard !contentSafety.isBlocked(profile.publicKey) else { return false }
-          let npub = bech32_pubkey(profile.publicKey) ?? ""
-          return profile.name.lowercased().contains(query)
-            || profile.about.lowercased().contains(query)
-            || profile.publicKey.lowercased().contains(query)
-            || npub.lowercased().contains(query)
-        }
-        .sorted {
-          profileSortTitle($0).localizedCaseInsensitiveCompare(profileSortTitle($1))
-            == .orderedAscending
-        }
-        .prefix(20)
-    )
-  }
-
-  private func profile(for publicKey: String) -> RUserProfile? {
-    if let profile = suggestions.first(where: { $0.publicKey == publicKey })
-      ?? profileResults.first(where: { $0.publicKey == publicKey })
-    {
-      return profile
-    }
-
-    let targetPublicKey = publicKey
-    var descriptor = FetchDescriptor<RUserProfile>(
-      predicate: #Predicate { $0.publicKey == targetPublicKey }
-    )
-    descriptor.fetchLimit = 1
-
-    return try? modelContext.fetch(descriptor).first
+  private func profile(for publicKey: String) -> ProfileSearchProfile? {
+    suggestions.first { $0.publicKey == publicKey }
+      ?? peopleSearch.profile(for: publicKey, in: modelContext)
   }
 
   private func sendShare(to peerPublicKey: String) {
@@ -3864,7 +4036,7 @@ private struct EventShareSheet: View {
     }
 
     guard let privateKeyHex = keyManager.selectedPrivateKeyHex else {
-      showKeyGenerator = true
+      keyManager.requestSigningKey { showKeyGenerator = true }
       return
     }
 
@@ -3895,31 +4067,17 @@ private struct EventShareSheet: View {
   private func activeRelayURLs() -> [URL] {
     return NostrData.shared.storedRelays.activeRelayAddresses.compactMap { URL(string: $0) }
   }
-
-  private func profileHasMetadata(_ profile: RUserProfile) -> Bool {
-    profile.name.isValidName()
-      || !profile.about.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-      || !profile.picture.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-  }
-
-  private func profileSortTitle(_ profile: RUserProfile) -> String {
-    if profile.name.isValidName() {
-      return profile.name
-    }
-
-    return bech32_pubkey(profile.publicKey) ?? profile.publicKey
-  }
 }
 
 private struct ShareRecipientRow: View {
   let publicKey: String
-  let profile: RUserProfile?
+  let profile: ProfileSearchProfile?
   let isSending: Bool
   let action: () -> Void
 
   var body: some View {
     HStack(spacing: 12) {
-      AvatarView(publicKey: publicKey, url: profile?.avatarUrl, size: 42)
+      AvatarView(publicKey: publicKey, url: profile?.avatarURL, size: 42)
 
       VStack(alignment: .leading, spacing: 3) {
         Text(displayName)
@@ -3927,7 +4085,7 @@ private struct ShareRecipientRow: View {
           .foregroundColor(.primary)
           .lineLimit(1)
 
-        Text(shortPublicKey)
+        Text(secondaryText)
           .font(.caption)
           .foregroundColor(.secondary)
           .lineLimit(1)
@@ -3953,17 +4111,20 @@ private struct ShareRecipientRow: View {
   }
 
   private var displayName: String {
-    MessagingProfileText.displayName(for: profile, publicKey: publicKey)
+    if let name = profile?.name, name.isValidName() {
+      return name
+    }
+    return shortPublicKey
+  }
+
+  /// The NIP-05 identifier people search by, or the key when there is none.
+  private var secondaryText: String {
+    let nip05 = profile?.nip05.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    return nip05.isEmpty ? shortPublicKey : nip05
   }
 
   private var shortPublicKey: String {
     (bech32_pubkey(publicKey) ?? publicKey).accordionString(index: 10)
-  }
-}
-
-private extension String {
-  func trimmingPrefix(_ prefix: String) -> String {
-    hasPrefix(prefix) ? String(dropFirst(prefix.count)) : self
   }
 }
 
@@ -3981,20 +4142,29 @@ private struct LikeControlLabel: View {
 
   @State private var isPulsing = false
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.eventActionLabelAxis) private var axis
 
   var body: some View {
-    HStack(spacing: 2) {
+    let layout = axis == .vertical
+      ? AnyLayout(VStackLayout(spacing: 2))
+      : AnyLayout(HStackLayout(spacing: 2))
+    return layout {
       heartIcon
 
       if count > 0 {
         Text(compactCount)
-          .font(.subheadline.weight(.light))
+          .font(axis == .vertical ? .caption.weight(.semibold) : .subheadline.weight(.light))
           .monospacedDigit()
           .foregroundColor(isLiked ? Self.likeColor : .primary)
           .lineLimit(1)
       }
     }
-    .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36, alignment: .leading)
+    .frame(
+      maxWidth: .infinity,
+      minHeight: axis == .vertical ? 44 : 36,
+      maxHeight: axis == .vertical ? nil : 36,
+      alignment: axis == .vertical ? .center : .leading
+    )
     .contentShape(Rectangle())
     .onAppear {
       updatePulse(isPublishing)
@@ -4362,6 +4532,66 @@ struct MentionedNoteSkeleton: View {
 
 /// The media of a note answered by a reply, reduced to one small square: the
 /// first picture, or a symbol where it does not load or the note has a video.
+/// A note on its way out, as the quote composer and the share sheet show it:
+/// the quoted-note card in its compact form (author, a few lines, a thumbnail
+/// of the first picture), drawn from the note already on screen so nothing is
+/// looked up again. It is not a button; it only shows what will be sent.
+struct OutgoingNotePreview: View {
+  let event: EventViewModel
+  let authorDisplayName: String
+  let authorAvatarURL: URL?
+
+  @EnvironmentObject private var coordinator: Coordinator
+
+  var body: some View {
+    let presentation = EventRenderCache.shared.rendered(for: event)
+    let excerpt = (presentation.contentWithoutImageLinks ?? presentation.contentFormatted)
+      .map { String($0.characters).trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+    let thumbnail = ReplyContextThumbnail.Media(
+      presentation: presentation,
+      loadsImage: loadsThumbnail
+    )
+
+    HStack(alignment: .top, spacing: 10) {
+      VStack(alignment: .leading, spacing: 6) {
+        HStack(spacing: 8) {
+          AvatarView(publicKey: event.pubkey, url: authorAvatarURL, size: 30)
+
+          Text(authorDisplayName)
+            .font(.subheadline.weight(.semibold))
+            .lineLimit(1)
+
+          Spacer(minLength: 6)
+
+          EventPublicationTimeView(date: event.createdAt, updatesPeriodically: false)
+        }
+
+        Text(excerpt.isEmpty ? (thumbnail?.label ?? "Note") : excerpt)
+          .font(.subheadline)
+          .foregroundStyle(excerpt.isEmpty ? .secondary : .primary)
+          .lineLimit(3)
+          .multilineTextAlignment(.leading)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
+
+      if let thumbnail {
+        ReplyContextThumbnail(media: thumbnail, isBlurred: coordinator.blurredImages)
+      }
+    }
+    .embedCard()
+    .accessibilityElement(children: .combine)
+    .accessibilityLabel("Post by \(authorDisplayName)")
+  }
+
+  /// The thumbnail follows the note's media rules: it loads only when
+  /// attachments load automatically and the note shows without a warning.
+  private var loadsThumbnail: Bool {
+    guard coordinator.selectedAttachmentLoadingMode == .automatically else { return false }
+    return event.contentPresentation(hideGeneralWarnings: coordinator.hideGeneralContentWarnings)
+      == .display
+  }
+}
+
 private struct ReplyContextThumbnail: View {
   struct Media {
     enum Source {
@@ -5945,8 +6175,15 @@ final class EventVideoPlaybackCenter: ObservableObject {
 private final class EventInlineVideoController: ObservableObject {
   @Published private(set) var player: AVPlayer?
   @Published private(set) var isMuted = true
+  /// The video could not be played (its item failed). Reported to
+  /// `VideoPlayabilityStore`, which hides it when it will not play again.
+  @Published private(set) var didFail = false
+  /// Why it failed: a transient failure can be tried again, a permanent one
+  /// (a dead link, a format this device cannot show) cannot.
+  @Published private(set) var failureKind: VideoFailureKind?
   private var loadedURL: URL?
   private var endObserver: NSObjectProtocol?
+  private var statusObservation: NSKeyValueObservation?
   private var ownsAudioSession = false
   private let sessions = EventVideoSessionStore.shared
   var onEnded: (() -> Void)?
@@ -6038,6 +6275,13 @@ private final class EventInlineVideoController: ObservableObject {
   /// the same video comes back on the same frame, at the same position.
   func suspend() {
     guard let player, let url = loadedURL else { return }
+    if didFail {
+      // A failed player is not worth parking.
+      pause()
+      detach()
+      player.replaceCurrentItem(with: nil)
+      return
+    }
     pause()
     let position = EventVideoSessionStore.resumablePosition(of: player)
     detach()
@@ -6049,9 +6293,23 @@ private final class EventInlineVideoController: ObservableObject {
       NotificationCenter.default.removeObserver(endObserver)
     }
     endObserver = nil
+    statusObservation?.invalidate()
+    statusObservation = nil
     player = nil
     loadedURL = nil
     isMuted = true
+  }
+
+  /// Drops a failed player and starts again from a new one.
+  func retry(url: URL) {
+    if let player {
+      pause()
+      detach()
+      player.replaceCurrentItem(with: nil)
+    }
+    didFail = false
+    failureKind = nil
+    _ = play(url: url)
   }
 
   private func ensurePlayer(url: URL) -> AVPlayer {
@@ -6085,18 +6343,64 @@ private final class EventInlineVideoController: ObservableObject {
         self?.onEnded?()
       }
     }
+    didFail = false
+    failureKind = nil
+    // Initial too: a parked or prepared item may already be ready or failed.
+    statusObservation = player.currentItem?.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
+      switch item.status {
+      case .failed:
+        let error = item.error
+        Task { @MainActor in
+          guard let self, self.loadedURL == url else { return }
+          self.fail(error ?? URLError(.unknown), url: url)
+        }
+      case .readyToPlay:
+        // Ready means the sound can play; the picture still needs a track
+        // this device decodes.
+        let asset = item.asset
+        Task { [weak self] in
+          let pictureFailure = await VideoTrackCheck.failure(in: asset)
+          await MainActor.run {
+            guard let self, self.loadedURL == url else { return }
+            if let pictureFailure {
+              self.fail(pictureFailure, url: url)
+            } else {
+              VideoPlayabilityStore.shared.recordPlayable(url)
+            }
+          }
+        }
+      default:
+        break
+      }
+    }
     return player
+  }
+
+  /// Stops the sound and reports the failure, so a video that cannot show
+  /// never plays as audio under its poster.
+  private func fail(_ error: Error, url: URL) {
+    RemoteVideoCache.log("player failed \(RemoteVideoCache.describe(error)) \(url.lastPathComponent)")
+    failureKind = VideoPlayabilityStore.shared.recordFailure(error, for: url)
+    didFail = true
+    pause()
   }
 }
 
 private struct EventInlinePlayerLayer: UIViewRepresentable {
   let player: AVPlayer
+  var videoGravity: AVLayerVideoGravity = .resizeAspectFill
+  /// Told whether the layer has a frame to draw, so a surface can keep its
+  /// poster until the video actually shows.
+  var onReadyForDisplay: ((Bool) -> Void)? = nil
 
   func makeUIView(context: Context) -> PlayerView {
     let view = PlayerView()
-    view.playerLayer.videoGravity = .resizeAspectFill
+    view.playerLayer.videoGravity = videoGravity
     view.playerLayer.player = player
     view.backgroundColor = .clear
+    if let onReadyForDisplay {
+      view.observeReadiness(onReadyForDisplay)
+    }
     return view
   }
 
@@ -6110,6 +6414,238 @@ private struct EventInlinePlayerLayer: UIViewRepresentable {
     override static var layerClass: AnyClass { AVPlayerLayer.self }
 
     var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
+    private var readinessObservation: NSKeyValueObservation?
+
+    func observeReadiness(_ handler: @escaping (Bool) -> Void) {
+      readinessObservation = playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) {
+        layer, _ in
+        let isReady = layer.isReadyForDisplay
+        // KVO can report off the main thread; the state it feeds is the view's.
+        DispatchQueue.main.async { handler(isReady) }
+      }
+    }
+  }
+}
+
+/// The video of a reel page: fitted to the page, never cropped, playing while
+/// its page is the one in view. Opening the reel is the request to watch, so it
+/// plays even when feed autoplay is off; it starts muted, keeps the viewer's
+/// sound choice like every inline video, and loops.
+private struct EventReelVideo: View {
+  let url: URL
+
+  @Environment(\.displayScale) private var displayScale
+  @Environment(\.scenePhase) private var scenePhase
+  @ObservedObject private var playback = EventVideoPlaybackCenter.shared
+  @StateObject private var controller = EventInlineVideoController()
+  @State private var playbackID = UUID().uuidString
+  @State private var posterImage: UIImage?
+  /// The player has drawn its first frame. Until then the poster stays.
+  @State private var isFrameReady = false
+  @State private var handoffToken = UUID()
+
+  init(url: URL) {
+    self.url = url
+    let storedPoster = ChatMediaDerivativeStore.shared.storedPoster(for: url)
+    _posterImage = State(
+      initialValue: storedPoster.flatMap {
+        ChatAttachmentImageStore.shared.cachedImage(for: $0.url)
+      }
+    )
+  }
+
+  private var isPlaying: Bool {
+    playback.playingID == playbackID
+  }
+
+  /// Asked to play, but no frame yet: the poster stays under a shimmer, so the
+  /// page never goes black while the video starts.
+  private var isWaitingForFrame: Bool {
+    isPlaying && !isFrameReady && !controller.didFail
+  }
+
+  var body: some View {
+    ZStack {
+      if let posterImage {
+        // The shimmer is laid on the picture itself, in its fitted frame, not
+        // over the black around it.
+        Image(uiImage: posterImage)
+          .resizable()
+          .scaledToFit()
+          .overlay {
+            if isWaitingForFrame {
+              Rectangle()
+                .fill(Color.white.opacity(0.22))
+                .skeletonShimmer()
+                .allowsHitTesting(false)
+            }
+          }
+      }
+
+      if let player = controller.player {
+        EventInlinePlayerLayer(
+          player: player,
+          videoGravity: .resizeAspect,
+          onReadyForDisplay: { isFrameReady = $0 }
+        )
+        .opacity(isFrameReady ? 1 : 0)
+      }
+
+      if posterImage == nil, !isFrameReady {
+        Rectangle()
+          .fill(SkeletonTone.soft)
+          .aspectRatio(9.0 / 16.0, contentMode: .fit)
+          .skeletonShimmer()
+          .allowsHitTesting(false)
+      }
+
+      if controller.didFail {
+        EventVideoFailureNotice(failureKind: controller.failureKind) {
+          controller.retry(url: url)
+          if !isPlaying { playback.toggle(playbackID) }
+        }
+      }
+
+      Image(systemName: "play.fill")
+        .font(.system(size: 30, weight: .semibold))
+        .foregroundStyle(.white)
+        .frame(width: 72, height: 72)
+        .background(.ultraThinMaterial, in: Circle())
+        .opacity(isPlaying || controller.didFail ? 0 : 1)
+        .animation(.easeOut(duration: 0.18), value: isPlaying)
+        .allowsHitTesting(false)
+    }
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+    .contentShape(Rectangle())
+    .onChange(of: controller.player == nil) { _, hasNoPlayer in
+      if hasNoPlayer { isFrameReady = false }
+    }
+    .onTapGesture(perform: togglePlayback)
+    .accessibilityElement(children: .ignore)
+    .accessibilityLabel(isPlaying ? "Pause video" : "Play video")
+    .accessibilityAddTraits(.isButton)
+    .overlay(alignment: .topTrailing) {
+      if controller.player != nil {
+        Button {
+          controller.toggleMute(isPlaying: isPlaying)
+        } label: {
+          Image(systemName: controller.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+            .font(.system(size: 14, weight: .semibold))
+            .foregroundStyle(.white)
+            .frame(width: 44, height: 44)
+            .background(.ultraThinMaterial, in: Circle())
+        }
+        .buttonStyle(.plain)
+        .padding(12)
+        .accessibilityLabel(controller.isMuted ? "Turn sound on" : "Mute")
+      }
+    }
+    .onGeometryChange(for: CGRect.self) { proxy in
+      proxy.frame(in: .global)
+    } action: { frame in
+      playback.report(
+        id: playbackID,
+        frame: frame,
+        viewport: currentViewport(),
+        autoplayEnabled: true
+      )
+    }
+    .onAppear {
+      controller.onEnded = {
+        // Loops while its page is in view: `play` starts over from the end.
+        if playback.playingID == playbackID {
+          _ = controller.play(url: url)
+        }
+      }
+      controller.restore(url: url)
+      syncPlayback()
+      EventVideoSessionStore.shared.registerHandoff(for: url, token: handoffToken) {
+        let wasPlaying = playback.playingID == playbackID
+        playback.remove(playbackID)
+        controller.suspend()
+        return wasPlaying ? .playing : .paused
+      }
+    }
+    .onDisappear {
+      EventVideoSessionStore.shared.unregisterHandoff(for: url, token: handoffToken)
+      playback.remove(playbackID)
+      controller.suspend()
+    }
+    .onChange(of: playback.playingID) { _, _ in
+      syncPlayback()
+    }
+    .onChange(of: scenePhase) { _, phase in
+      if phase == .active {
+        playback.resumeAfterBackground()
+      } else {
+        playback.pauseForBackground()
+      }
+    }
+    .task(id: url) {
+      guard posterImage == nil,
+        let derived = await ChatMediaDerivativeStore.shared.poster(
+          for: url,
+          maxPixelSize: 1_024 * displayScale
+        ),
+        let image = await ChatAttachmentImageStore.shared.image(
+          for: derived.url,
+          maxPixelSize: 1_024 * displayScale
+        )
+      else {
+        return
+      }
+      posterImage = image
+    }
+  }
+
+  private func togglePlayback() {
+    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    playback.toggle(playbackID)
+  }
+
+  private func syncPlayback() {
+    if isPlaying {
+      guard controller.play(url: url) else {
+        playback.finished(playbackID)
+        return
+      }
+    } else {
+      controller.pause()
+    }
+  }
+
+  private func currentViewport() -> CGRect {
+    let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+    let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+    return scene?.windows.first { $0.isKeyWindow }?.bounds ?? .zero
+  }
+}
+
+/// Shown over a video that failed. A transient failure (offline, a timeout)
+/// can be tried again; a permanent one (a dead link, a format this device
+/// cannot show) says so instead of offering a retry that cannot work.
+private struct EventVideoFailureNotice: View {
+  let failureKind: VideoFailureKind?
+  let onRetry: () -> Void
+
+  var body: some View {
+    VStack(spacing: 12) {
+      Image(systemName: "exclamationmark.triangle")
+        .font(.system(size: 30, weight: .regular))
+      Text("This video can't be played.")
+        .font(.headline)
+      if failureKind == .permanent {
+        Text("Its link no longer works or its format isn't supported on this device.")
+          .font(.subheadline)
+          .multilineTextAlignment(.center)
+      } else {
+        Button("Try Again", action: onRetry)
+          .buttonStyle(.bordered)
+      }
+    }
+    .foregroundStyle(.white)
+    .padding(24)
+    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
   }
 }
 
@@ -6163,14 +6699,24 @@ private struct EventVideoAttachment: View {
           }
 
           playButton
-            .opacity(isPlaying ? 0 : 1)
+            .opacity(isPlaying || controller.didFail ? 0 : 1)
             .animation(.easeOut(duration: 0.18), value: isPlaying)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
+      .disabled(controller.didFail)
       .accessibilityLabel(isPlaying ? "Pause" : "Play")
+      .overlay {
+        if controller.didFail {
+          EventVideoFailureNotice(failureKind: controller.failureKind) {
+            controller.retry(url: url)
+            if !isPlaying { playback.toggle(playbackID) }
+          }
+          .padding(12)
+        }
+      }
 
       HStack(spacing: 8) {
         if controller.player != nil {
@@ -6207,6 +6753,10 @@ private struct EventVideoAttachment: View {
     .onAppear {
       controller.onEnded = { playback.finished(playbackID) }
       controller.restore(url: url)
+      // Arriving from a reel page: keep playing if it was playing.
+      if EventVideoSessionStore.shared.takeHandoffIntent(for: url) == .playing, !isPlaying {
+        playback.toggle(playbackID)
+      }
       syncPlayback()
     }
     .onDisappear {

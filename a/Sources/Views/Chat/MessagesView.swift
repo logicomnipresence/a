@@ -49,7 +49,7 @@ struct MessagesView: View {
     }
     .sheet(isPresented: $showKeyGenerator) {
       NavigationStack {
-        KeyGen(initialMode: .generate)
+        KeyGen(initialMode: keyManager.keyCreationModeForSigning)
           .environmentObject(keyManager)
       }
     }

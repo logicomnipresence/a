@@ -200,6 +200,19 @@ final class RemoteVideoCache: @unchecked Sendable {
       print("[VideoCache] \(message())")
     #endif
   }
+
+  /// An error and every error under it, as `domain code`, for the log.
+  static func describe(_ error: Error) -> String {
+    var parts: [String] = []
+    var pending: [NSError] = [error as NSError]
+    while let next = pending.popLast(), parts.count < 6 {
+      parts.append("\(next.domain) \(next.code)")
+      if let underlying = next.userInfo[NSUnderlyingErrorKey] as? NSError {
+        pending.append(underlying)
+      }
+    }
+    return parts.joined(separator: " <- ")
+  }
 }
 
 /// What is known about a remote file, stored next to its bytes.

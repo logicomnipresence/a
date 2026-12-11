@@ -379,3 +379,40 @@ struct NostrAddressableSummary: Hashable, Sendable {
     return url
   }
 }
+
+/// One Nostr identifier pasted or typed on its own (NIP-19, with or without
+/// `nostr:` or a leading `@`): a person, a note or event, or an addressable
+/// event. Search opens it directly instead of searching for it.
+enum NostrPastedIdentifier: Equatable {
+  case profile(publicKey: String)
+  case event(NostrEventReference)
+  case address(NostrAddressReference)
+
+  init?(_ rawText: String) {
+    var token = rawText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if token.hasPrefix("@") {
+      token.removeFirst()
+    }
+    guard !token.isEmpty, !token.contains(where: \.isWhitespace) else { return nil }
+
+    if let event = NostrEventReference(rawValue: token) {
+      self = .event(event)
+      return
+    }
+    if let address = NostrAddressReference(rawValue: token), address.isAddressableKind {
+      self = .address(address)
+      return
+    }
+
+    if token.hasPrefix("nostr:") {
+      token.removeFirst("nostr:".count)
+    }
+    if let publicKey = NIP27.profilePublicKey(fromToken: token) {
+      self = .profile(publicKey: publicKey)
+    } else if ProfileSearchProfile.isValidPublicKey(token) {
+      self = .profile(publicKey: token)
+    } else {
+      return nil
+    }
+  }
+}
