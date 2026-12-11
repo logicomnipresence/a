@@ -188,8 +188,9 @@ enum EmbeddedEventLookup {
 
   /// Runs `filterJSON` against every relay, at most `maximumConcurrentRelays`
   /// at a time, and returns the events merged by id. With `stopsAtFirstEvent`
-  /// it returns as soon as any relay answers with one.
-  private static func query(
+  /// it returns as soon as any relay answers with one. The limit bounds how
+  /// many run at once, never which relays are asked.
+  static func query(
     filterJSON: String,
     relays: [URL],
     stopsAtFirstEvent: Bool

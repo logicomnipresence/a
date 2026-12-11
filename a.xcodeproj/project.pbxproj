@@ -171,6 +171,11 @@
 		A0C0DE000000000000000021 /* NostrAddressReference.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000020 /* NostrAddressReference.swift */; };
 		A0C0DE000000000000000023 /* LookupOnlyEvents.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000022 /* LookupOnlyEvents.swift */; };
 		A0C0DE000000000000000025 /* EmbeddedEventLookup.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000024 /* EmbeddedEventLookup.swift */; };
+		A0C0DE0000000000000000F1 /* VideoFeed.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE0000000000000000F0 /* VideoFeed.swift */; };
+		A0C0DE0000000000000000F3 /* VideoFeedController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE0000000000000000F2 /* VideoFeedController.swift */; };
+		A0C0DE0000000000000000F5 /* VideoGridView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE0000000000000000F4 /* VideoGridView.swift */; };
+		A0C0DE0000000000000000F9 /* ProfileSearchController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE0000000000000000F8 /* ProfileSearchController.swift */; };
+		A0C0DE0000000000000000F7 /* VideoReelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE0000000000000000F6 /* VideoReelView.swift */; };
 		A0C0DE000000000000000002 /* EventContent.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0C0DE000000000000000001 /* EventContent.swift */; };
 		14CDB25A2A046378003D6787 /* ContactList.swift in Sources */ = {isa = PBXBuildFile; fileRef = 14CDB1AE2A046376003D6787 /* ContactList.swift */; };
 		00B66B112EAFD8A7007FF8F2 /* Reaction.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00B66B102EAFD8A7007FF8F2 /* Reaction.swift */; };
@@ -474,6 +479,11 @@
 		A0C0DE000000000000000020 /* NostrAddressReference.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NostrAddressReference.swift; sourceTree = "<group>"; };
 		A0C0DE000000000000000022 /* LookupOnlyEvents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LookupOnlyEvents.swift; sourceTree = "<group>"; };
 		A0C0DE000000000000000024 /* EmbeddedEventLookup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EmbeddedEventLookup.swift; sourceTree = "<group>"; };
+		A0C0DE0000000000000000F0 /* VideoFeed.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoFeed.swift; sourceTree = "<group>"; };
+		A0C0DE0000000000000000F2 /* VideoFeedController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoFeedController.swift; sourceTree = "<group>"; };
+		A0C0DE0000000000000000F4 /* VideoGridView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoGridView.swift; sourceTree = "<group>"; };
+		A0C0DE0000000000000000F8 /* ProfileSearchController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileSearchController.swift; sourceTree = "<group>"; };
+		A0C0DE0000000000000000F6 /* VideoReelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoReelView.swift; sourceTree = "<group>"; };
 		A0C0DE000000000000000001 /* EventContent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EventContent.swift; sourceTree = "<group>"; };
 		14CDB1AE2A046376003D6787 /* ContactList.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ContactList.swift; sourceTree = "<group>"; };
 		00B66B102EAFD8A7007FF8F2 /* Reaction.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = Reaction.swift; sourceTree = "<group>"; };
@@ -652,6 +662,7 @@
 				14CDB1AD2A046376003D6787 /* TextNote.swift */,
 				A0C0DE000000000000000001 /* EventContent.swift */,
 				A0C0DE000000000000000024 /* EmbeddedEventLookup.swift */,
+				A0C0DE0000000000000000F0 /* VideoFeed.swift */,
 				A0C0DE000000000000000022 /* LookupOnlyEvents.swift */,
 				A0C0DE000000000000000020 /* NostrAddressReference.swift */,
 				14CDB1AE2A046376003D6787 /* ContactList.swift */,
@@ -1136,6 +1147,10 @@
 			isa = PBXGroup;
 			children = (
 				00B66B602EB40000007FF8F2 /* SearchView.swift */,
+				A0C0DE0000000000000000F2 /* VideoFeedController.swift */,
+				A0C0DE0000000000000000F4 /* VideoGridView.swift */,
+				A0C0DE0000000000000000F8 /* ProfileSearchController.swift */,
+				A0C0DE0000000000000000F6 /* VideoReelView.swift */,
 			);
 			path = Search;
 			sourceTree = "<group>";
@@ -1742,6 +1757,11 @@
 				14CDB2592A046378003D6787 /* TextNote.swift in Sources */,
 				A0C0DE000000000000000002 /* EventContent.swift in Sources */,
 				A0C0DE000000000000000025 /* EmbeddedEventLookup.swift in Sources */,
+				A0C0DE0000000000000000F1 /* VideoFeed.swift in Sources */,
+				A0C0DE0000000000000000F3 /* VideoFeedController.swift in Sources */,
+				A0C0DE0000000000000000F5 /* VideoGridView.swift in Sources */,
+				A0C0DE0000000000000000F9 /* ProfileSearchController.swift in Sources */,
+				A0C0DE0000000000000000F7 /* VideoReelView.swift in Sources */,
 				A0C0DE000000000000000023 /* LookupOnlyEvents.swift in Sources */,
 				A0C0DE000000000000000021 /* NostrAddressReference.swift in Sources */,
 				00B66B112EAFD8A7007FF8F2 /* Reaction.swift in Sources */,

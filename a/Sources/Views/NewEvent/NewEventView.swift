@@ -606,12 +606,10 @@ struct NewEventView: View {
     @State private var composerAlert: ComposerAlert?
     @State private var composerSelection = NSRange(location: 0, length: 0)
     @State private var activeMentionQuery: ComposerMentionQuery?
-    @State private var mentionSuggestions: [ProfileSearchProfile] = []
-    @State private var isSearchingMentionProfiles = false
-    @State private var mentionSearchTask: Task<Void, Never>?
-    @State private var mentionSearchRequest: ProfileSearchRequest?
-    @State private var mentionNIP05Task: Task<Void, Never>?
-    @State private var mentionSearchGeneration = UUID()
+    /// @mentions use the app's one people search, in its completion mode.
+    @State private var peopleSearch = ProfileSearchController(options: .completion)
+    /// Hashtags of notes cached from the person's relays, read at the first `#`.
+    @State private var cachedHashtagCounts: [String: Int]?
 
     // TOOLBAR STATE
     @StateObject var toolbarState = ToolbarState()
@@ -623,7 +621,6 @@ struct NewEventView: View {
     @EnvironmentObject private var nostrData: NostrData
     @EnvironmentObject private var contentSafety: ContentSafetyStore
     @Query(sort: \RUserProfile.createdAt, order: .reverse) private var userProfiles: [RUserProfile]
-    @Query private var contactLists: [RContactList]
 
     init(quoteContext: QuoteComposerContext? = nil) {
         self.quoteContext = quoteContext
@@ -675,14 +672,24 @@ struct NewEventView: View {
                             placeholder: quoteContext == nil ? "Share something" : "Add a comment"
                         )
 
-                        if activeMentionQuery != nil,
-                            !mentionSuggestions.isEmpty || isSearchingMentionProfiles
-                        {
-                            ComposerMentionSuggestionList(
-                                profiles: mentionSuggestions,
-                                isSearching: isSearchingMentionProfiles,
-                                onSelect: insertMention
-                            )
+                        switch activeMentionQuery?.kind {
+                        case .mention?:
+                            if !mentionSuggestions.isEmpty || peopleSearch.isSearchingRelays {
+                                ComposerMentionSuggestionList(
+                                    profiles: mentionSuggestions,
+                                    isSearching: peopleSearch.isSearchingRelays,
+                                    onSelect: insertMention
+                                )
+                            }
+                        case .hashtag?:
+                            if !hashtagSuggestions.isEmpty {
+                                HashtagSuggestionList(
+                                    suggestions: hashtagSuggestions,
+                                    onSelect: insertHashtag
+                                )
+                            }
+                        case nil:
+                            EmptyView()
                         }
 
                         ComposerMentionPreviewList(
@@ -690,8 +697,14 @@ struct NewEventView: View {
                             profile: profile
                         )
 
+                        ComposerQuotedReferenceList(content: newEvent)
+
                         if let quoteContext {
-                            ComposerQuotePreview(context: quoteContext)
+                            OutgoingNotePreview(
+                                event: quoteContext.event,
+                                authorDisplayName: quoteContext.authorDisplayName,
+                                authorAvatarURL: quoteContext.authorAvatarURL
+                            )
                         }
 
                         if !attachments.isEmpty {
@@ -767,9 +780,7 @@ struct NewEventView: View {
             }
         }
         .onDisappear {
-            mentionSearchTask?.cancel()
-            mentionSearchRequest?.cancel()
-            mentionNIP05Task?.cancel()
+            peopleSearch.cancel()
             cleanupAttachments()
         }
         .interactiveDismissDisabled(isPosting || isImportingAttachments)
@@ -856,175 +867,42 @@ struct NewEventView: View {
         NostrInlineText.profileMentionPublicKeys(in: newEvent)
     }
 
-    private var followingPublicKeys: Set<String> {
-        guard let selectedPublicKeyHex else { return [] }
-        return Set(
-            contactLists
-                .first(where: { $0.publicKey == selectedPublicKeyHex })?
-                .effectiveFollowingPublicKeys ?? []
+    private var mentionSuggestions: [ProfileSearchProfile] {
+        Array(peopleSearch.results.compactMap(\.profile).prefix(8))
+    }
+
+    private var hashtagSuggestions: [HashtagSuggestion] {
+        guard let activeMentionQuery, activeMentionQuery.kind == .hashtag else { return [] }
+        return HashtagCompletion.suggestions(
+            for: activeMentionQuery.query.lowercased(),
+            counts: cachedHashtagCounts ?? [:]
         )
     }
 
     private func scheduleMentionSearch() {
-        mentionSearchTask?.cancel()
-        mentionSearchRequest?.cancel()
-        mentionNIP05Task?.cancel()
-        mentionSearchRequest = nil
-
-        let generation = UUID()
-        mentionSearchGeneration = generation
-
         guard let activeMentionQuery else {
-            mentionSuggestions = []
-            isSearchingMentionProfiles = false
+            peopleSearch.cancel()
             return
         }
 
-        let query = ProfileSearchText.normalizedQuery(activeMentionQuery.query)
-        mentionSuggestions = cachedMentionSuggestions(query: query)
-        isSearchingMentionProfiles = query.count >= 2 && nostrData.isNetworkEnabled
-
-        guard query.count >= 2 else { return }
-
-        mentionSearchTask = Task {
-            try? await Task.sleep(for: .milliseconds(160))
-            guard !Task.isCancelled else { return }
-
-            await MainActor.run {
-                guard mentionSearchGeneration == generation else { return }
-                let repository = NostrProfileSearchRepository(nostrData: nostrData)
-                mentionSearchRequest = repository.search(
-                    mode: .text(query),
-                    limit: 12
-                ) { profiles in
-                    Task { @MainActor in
-                        guard mentionSearchGeneration == generation else { return }
-                        mergeMentionSuggestions(profiles, query: query)
-                        mentionSearchRequest = nil
-                        isSearchingMentionProfiles = false
-                    }
-                }
-            }
-        }
-
-        guard NIP05.parse(query) != nil else { return }
-        mentionNIP05Task = Task {
-            guard let profile = await ProfileSearchText.resolvedNIP05Profile(for: query),
-                !Task.isCancelled
-            else {
-                return
-            }
-
-            await MainActor.run {
-                guard mentionSearchGeneration == generation else { return }
-                mergeMentionSuggestions([profile], query: query)
-            }
-        }
-    }
-
-    private func cachedMentionSuggestions(query: String) -> [ProfileSearchProfile] {
-        let followedPublicKeys = followingPublicKeys
-        let recentLimit = query.isEmpty ? 160 : 2_000
-        var profilesByPublicKey: [String: ProfileSearchProfile] = [:]
-
-        for cachedProfile in userProfiles.prefix(recentLimit) {
-            guard let profile = ProfileSearchProfile(cachedProfile: cachedProfile) else { continue }
-            profilesByPublicKey[profile.publicKey] = profile
-        }
-
-        for cachedProfile in userProfiles where followedPublicKeys.contains(cachedProfile.publicKey) {
-            guard let profile = ProfileSearchProfile(cachedProfile: cachedProfile) else { continue }
-            profilesByPublicKey[profile.publicKey] = profile
-        }
-
-        return rankedMentionSuggestions(
-            Array(profilesByPublicKey.values),
-            query: query,
-            followedPublicKeys: followedPublicKeys
-        )
-    }
-
-    private func mergeMentionSuggestions(
-        _ incoming: [ProfileSearchProfile],
-        query: String
-    ) {
-        var profilesByPublicKey = Dictionary(
-            uniqueKeysWithValues: mentionSuggestions.map { ($0.publicKey, $0) }
-        )
-
-        for profile in incoming {
-            if let existing = profilesByPublicKey[profile.publicKey],
-                existing.createdAt > profile.createdAt
-            {
-                continue
-            }
-            profilesByPublicKey[profile.publicKey] = profile
-        }
-
-        mentionSuggestions = rankedMentionSuggestions(
-            Array(profilesByPublicKey.values),
-            query: query,
-            followedPublicKeys: followingPublicKeys
-        )
-    }
-
-    private func rankedMentionSuggestions(
-        _ profiles: [ProfileSearchProfile],
-        query: String,
-        followedPublicKeys: Set<String>
-    ) -> [ProfileSearchProfile] {
-        let scoredProfiles = profiles.compactMap { profile -> (ProfileSearchProfile, Int)? in
-            guard profile.hasMetadata,
-                query.isEmpty || profile.matches(text: query)
-            else {
-                return nil
-            }
-
-            return (
-                profile,
-                mentionSuggestionScore(
-                    profile,
-                    query: query,
-                    followedPublicKeys: followedPublicKeys
+        switch activeMentionQuery.kind {
+        case .mention:
+            let contentSafety = contentSafety
+            peopleSearch.search(
+                activeMentionQuery.query,
+                context: ProfileSearchController.Context(
+                    modelContext: modelContext,
+                    nostrData: nostrData,
+                    activePublicKey: selectedPublicKeyHex,
+                    isBlocked: { contentSafety.isBlocked($0) }
                 )
             )
+        case .hashtag:
+            peopleSearch.cancel()
+            if cachedHashtagCounts == nil {
+                cachedHashtagCounts = HashtagCompletion.cachedCounts(in: modelContext)
+            }
         }
-
-        return Array(
-            scoredProfiles
-                .sorted { lhs, rhs in
-                    if lhs.1 == rhs.1 {
-                        return lhs.0.name.localizedCaseInsensitiveCompare(rhs.0.name)
-                            == .orderedAscending
-                    }
-                    return lhs.1 > rhs.1
-                }
-                .prefix(8)
-                .map(\.0)
-        )
-    }
-
-    private func mentionSuggestionScore(
-        _ profile: ProfileSearchProfile,
-        query: String,
-        followedPublicKeys: Set<String>
-    ) -> Int {
-        var score = followedPublicKeys.contains(profile.publicKey) ? 80 : 0
-        let name = profile.name.lowercased()
-        let nip05 = profile.nip05.lowercased()
-
-        if !query.isEmpty {
-            if name == query { score += 160 }
-            else if name.hasPrefix(query) { score += 120 }
-            else if name.contains(query) { score += 80 }
-
-            if nip05 == query { score += 180 }
-            else if nip05.hasPrefix(query) { score += 130 }
-            else if nip05.contains(query) { score += 90 }
-        }
-
-        if profile.createdAt > .distantPast { score += 10 }
-        return score
     }
 
     private func insertMention(_ profile: ProfileSearchProfile) {
@@ -1041,11 +919,23 @@ struct NewEventView: View {
         newEvent = replacement.text
         composerSelection = replacement.selection
         self.activeMentionQuery = nil
-        mentionSuggestions = []
-        isSearchingMentionProfiles = false
-        mentionSearchTask?.cancel()
-        mentionSearchRequest?.cancel()
-        mentionNIP05Task?.cancel()
+        peopleSearch.cancel()
+    }
+
+    private func insertHashtag(_ suggestion: HashtagSuggestion) {
+        guard let activeMentionQuery,
+            let replacement = ComposerMentionEditing.replacing(
+                activeMentionQuery,
+                in: newEvent,
+                hashtag: suggestion.hashtag
+            )
+        else {
+            return
+        }
+
+        newEvent = replacement.text
+        composerSelection = replacement.selection
+        self.activeMentionQuery = nil
     }
 
     private var composerPublicKey: String {
@@ -1546,59 +1436,6 @@ struct NewEventView: View {
     }
 }
 
-private struct ComposerQuotePreview: View {
-    let context: QuoteComposerContext
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                AvatarView(
-                    publicKey: context.event.pubkey,
-                    url: context.authorAvatarURL,
-                    size: 30
-                )
-
-                Text(context.authorDisplayName)
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-
-                Spacer(minLength: 6)
-
-                Text(context.event.createdAt, style: .relative)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-
-            let excerpt = quoteExcerpt
-            if !excerpt.isEmpty {
-                Text(excerpt)
-                    .font(.subheadline)
-                    .foregroundStyle(.primary)
-                    .lineLimit(4)
-                    .multilineTextAlignment(.leading)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12)
-        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-        .overlay {
-            RoundedRectangle(cornerRadius: 8)
-                .stroke(Color.secondary.opacity(0.16), lineWidth: 1)
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("Quoted post by \(context.authorDisplayName)")
-    }
-
-    private var quoteExcerpt: String {
-        NostrEventLinks.removingFirstReference(
-            from: NostrInlineText.displayContent(context.event.content)
-        )
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-}
-
 struct ComposerAttachmentStrip: View {
     @Binding var attachments: [ComposerAttachment]
     let isInteractionDisabled: Bool
@@ -1925,9 +1762,16 @@ private struct ComposerPostButtonStyle: ButtonStyle {
     }
 }
 
+/// The word being completed at the caret: an `@` mention or a `#` hashtag.
 struct ComposerMentionQuery: Equatable {
+    enum Kind: Equatable {
+        case mention
+        case hashtag
+    }
+
     let query: String
     let replacementRange: NSRange
+    var kind: Kind = .mention
 }
 
 enum ComposerMentionEditing {
@@ -1943,6 +1787,35 @@ enum ComposerMentionEditing {
         while cursor > 0 {
             let candidateLocation = cursor - 1
             let scalar = source.character(at: candidateLocation)
+
+            if scalar == 35 { // #
+                if candidateLocation > 0,
+                    isIdentifierCharacter(source.character(at: candidateLocation - 1))
+                {
+                    cursor = candidateLocation
+                    continue
+                }
+
+                let queryRange = NSRange(
+                    location: candidateLocation + 1,
+                    length: selection.location - candidateLocation - 1
+                )
+                let query = source.substring(with: queryRange)
+                guard query.utf16.count <= 64,
+                    query.utf16.allSatisfy(isIdentifierCharacter)
+                else {
+                    return nil
+                }
+
+                return ComposerMentionQuery(
+                    query: query,
+                    replacementRange: NSRange(
+                        location: candidateLocation,
+                        length: selection.location - candidateLocation
+                    ),
+                    kind: .hashtag
+                )
+            }
 
             if scalar == 64 { // @
                 if candidateLocation > 0 {
@@ -2013,6 +1886,35 @@ enum ComposerMentionEditing {
         return (updated, selection)
     }
 
+    /// The text with the typed `#word` replaced by the chosen hashtag and a
+    /// space, and the caret after it.
+    static func replacing(
+        _ query: ComposerMentionQuery,
+        in text: String,
+        hashtag: String
+    ) -> (text: String, selection: NSRange)? {
+        let source = text as NSString
+        guard query.kind == .hashtag,
+            !hashtag.isEmpty,
+            query.replacementRange.location >= 0,
+            NSMaxRange(query.replacementRange) <= source.length,
+            source.substring(with: query.replacementRange).hasPrefix("#")
+        else {
+            return nil
+        }
+
+        let nextLocation = NSMaxRange(query.replacementRange)
+        let alreadyHasTrailingWhitespace = nextLocation < source.length
+            && isBoundary(source.character(at: nextLocation))
+        let replacement = "#\(hashtag)" + (alreadyHasTrailingWhitespace ? "" : " ")
+        let updated = source.replacingCharacters(in: query.replacementRange, with: replacement)
+        let selection = NSRange(
+            location: query.replacementRange.location + (replacement as NSString).length,
+            length: 0
+        )
+        return (updated, selection)
+    }
+
     private static func isIdentifierCharacter(_ scalar: unichar) -> Bool {
         guard let unicodeScalar = UnicodeScalar(scalar) else { return false }
         return CharacterSet.alphanumerics.contains(unicodeScalar)
@@ -2025,11 +1927,37 @@ enum ComposerMentionEditing {
     }
 }
 
-private struct NostrComposerInput: View {
+/// What a pill field draws as pills, how it labels them, what it tints, and
+/// which word at the caret it completes. The text itself never changes.
+struct TextPillStyle {
+    /// Ranges of the text (UTF-16) drawn as pills, sorted and not overlapping.
+    let pillRanges: (String) -> [NSRange]
+    /// What a pill shows for the text it stands for.
+    let label: (String) -> String
+    /// Ranges drawn in the tint color without becoming pills.
+    var tintedRanges: (String) -> [NSRange] = { _ in [] }
+    /// The word being completed at the caret.
+    let activeQuery: (String, NSRange) -> ComposerMentionQuery?
+    /// Prose capitalizes and corrects; a list of terms does neither.
+    var autocapitalization: UITextAutocapitalizationType = .sentences
+    var autocorrection: UITextAutocorrectionType = .default
+
+    /// New Post: quoted notes, events and addresses become pills; `@` and `#`
+    /// are completed.
+    static let composer = TextPillStyle(
+        pillRanges: ComposerReferencePills.ranges(in:),
+        label: ComposerReferencePills.label(for:),
+        activeQuery: ComposerMentionEditing.activeQuery(in:selection:)
+    )
+}
+
+/// The text field with pills: the post in New Post and a watcher's filters.
+struct NostrComposerInput: View {
     @Binding var text: String
     @Binding var selection: NSRange
     @Binding var activeMentionQuery: ComposerMentionQuery?
     let placeholder: String
+    var pillStyle: TextPillStyle = .composer
 
     var body: some View {
         ZStack(alignment: .topLeading) {
@@ -2044,9 +1972,154 @@ private struct NostrComposerInput: View {
             NostrComposerTextView(
                 text: $text,
                 selection: $selection,
-                activeMentionQuery: $activeMentionQuery
+                activeMentionQuery: $activeMentionQuery,
+                pillStyle: pillStyle
             )
         }
+    }
+}
+
+/// Which quoted references the composer draws as compact pills, and how text
+/// positions map between what is shown (one character per pill) and the
+/// post's text (the whole `nostr:nevent…`). The post's text never changes:
+/// pills are only how it is displayed.
+enum ComposerReferencePills {
+    /// Ranges of the post's text (UTF-16) whose reference gets a preview card:
+    /// the same notes, articles and addresses `EventContentParser` extracts.
+    static func ranges(in text: String) -> [NSRange] {
+        let embeds = EventContentParser.references(in: text).embeds
+        var eventIDs = Set<String>()
+        var coordinates = Set<String>()
+        for embed in embeds {
+            switch embed {
+            case .event(let reference):
+                eventIDs.insert(reference.id)
+            case .article(let reference), .address(let reference):
+                coordinates.insert(reference.coordinate)
+            case .youTube, .image, .video, .link:
+                break
+            }
+        }
+
+        let eventRanges = NostrEventLinks.matches(in: text)
+            .filter { eventIDs.contains($0.reference.id) }
+            .map { NSRange($0.range, in: text) }
+        let addressRanges = NostrAddressLinks.matches(in: text)
+            .filter { coordinates.contains($0.reference.coordinate) }
+            .map { NSRange($0.range, in: text) }
+
+        var ranges: [NSRange] = []
+        for range in (eventRanges + addressRanges).sorted(by: { $0.location < $1.location })
+        where ranges.last.map({ NSMaxRange($0) <= range.location }) ?? true {
+            ranges.append(range)
+        }
+        return ranges
+    }
+
+    /// "nevent1qqs…mctwt": the kind of identifier and its two ends.
+    static func label(for token: String) -> String {
+        var bare = token
+        if bare.lowercased().hasPrefix("nostr:") {
+            bare.removeFirst("nostr:".count)
+        }
+        guard bare.count > 18 else { return bare }
+        return "\(bare.prefix(10))…\(bare.suffix(5))"
+    }
+
+    /// Where a position of the post's text falls on screen. Inside a pill it
+    /// falls after it.
+    static func displayLocation(forTextLocation location: Int, pills: [NSRange]) -> Int {
+        var shift = 0
+        for pill in pills {
+            if location >= NSMaxRange(pill) {
+                shift += pill.length - 1
+            } else if location > pill.location {
+                return pill.location - shift + 1
+            } else {
+                break
+            }
+        }
+        return location - shift
+    }
+
+    /// Where a position on screen falls in the post's text.
+    static func textLocation(forDisplayLocation location: Int, pills: [NSRange]) -> Int {
+        var shift = 0
+        for pill in pills {
+            let displayStart = pill.location - shift
+            guard location > displayStart else { break }
+            shift += pill.length - 1
+        }
+        return location + shift
+    }
+}
+
+private extension NSAttributedString.Key {
+    /// On a pill: the full reference it stands for in the post's text.
+    static let composerReferenceToken = NSAttributedString.Key("composerReferenceToken")
+}
+
+/// The composer's text view. Copy and cut put the post's text on the
+/// pasteboard, so a pill copies as its whole reference.
+private final class ComposerTextView: UITextView {
+    override func copy(_ sender: Any?) {
+        guard let text = selectedPostText else { return super.copy(sender) }
+        UIPasteboard.general.string = text
+    }
+
+    override func cut(_ sender: Any?) {
+        guard let text = selectedPostText else { return super.cut(sender) }
+        UIPasteboard.general.string = text
+        let range = selectedRange
+        textStorage.replaceCharacters(in: range, with: "")
+        selectedRange = NSRange(location: range.location, length: 0)
+        delegate?.textViewDidChange?(self)
+    }
+
+    private var selectedPostText: String? {
+        guard selectedRange.length > 0,
+            NSMaxRange(selectedRange) <= attributedText.length
+        else {
+            return nil
+        }
+        return ComposerTextAttributes.postText(
+            from: attributedText.attributedSubstring(from: selectedRange)
+        )
+    }
+}
+
+private enum ComposerTextAttributes {
+    /// The post's text behind what is shown: each pill back to its reference.
+    static func postText(from attributed: NSAttributedString) -> String {
+        var text = ""
+        let source = attributed.string as NSString
+        attributed.enumerateAttribute(
+            .composerReferenceToken,
+            in: NSRange(location: 0, length: attributed.length)
+        ) { value, range, _ in
+            if let token = value as? String {
+                text += token
+            } else {
+                text += source.substring(with: range)
+            }
+        }
+        return text
+    }
+
+    /// The ranges the pills of `attributed` stand for in the post's text.
+    static func pillTextRanges(in attributed: NSAttributedString) -> [NSRange] {
+        var ranges: [NSRange] = []
+        var shift = 0
+        attributed.enumerateAttribute(
+            .composerReferenceToken,
+            in: NSRange(location: 0, length: attributed.length)
+        ) { value, range, _ in
+            guard let token = value as? String else { return }
+            let length = (token as NSString).length
+            ranges.append(NSRange(location: range.location + shift, length: length))
+            shift += length - range.length
+        }
+        return ranges
     }
 }
 
@@ -2054,9 +2127,10 @@ private struct NostrComposerTextView: UIViewRepresentable {
     @Binding var text: String
     @Binding var selection: NSRange
     @Binding var activeMentionQuery: ComposerMentionQuery?
+    let pillStyle: TextPillStyle
 
     func makeUIView(context: Context) -> UITextView {
-        let textView = UITextView()
+        let textView = ComposerTextView()
         textView.delegate = context.coordinator
         textView.backgroundColor = .clear
         textView.isOpaque = false
@@ -2069,6 +2143,9 @@ private struct NostrComposerTextView: UIViewRepresentable {
         textView.setContentHuggingPriority(.required, for: .vertical)
         textView.font = .preferredFont(forTextStyle: .body)
         textView.textColor = .label
+        textView.autocapitalizationType = pillStyle.autocapitalization
+        textView.autocorrectionType = pillStyle.autocorrection
+        textView.spellCheckingType = pillStyle.autocorrection == .no ? .no : .default
         context.coordinator.applyHighlighting(to: textView, text: text)
         return textView
     }
@@ -2089,14 +2166,14 @@ private struct NostrComposerTextView: UIViewRepresentable {
         context.coordinator.parent = self
         textView.adjustsFontForContentSizeCategory = true
 
-        let textChangedExternally = textView.text != text
+        let textChangedExternally = ComposerTextAttributes.postText(from: textView.attributedText) != text
         if textChangedExternally {
             context.coordinator.applyHighlighting(
                 to: textView,
                 text: text,
                 selectedRange: selection
             )
-        } else if textView.selectedRange != selection {
+        } else if context.coordinator.postSelection(of: textView) != selection {
             context.coordinator.applySelection(selection, to: textView)
         }
     }
@@ -2113,55 +2190,154 @@ private struct NostrComposerTextView: UIViewRepresentable {
             self.parent = parent
         }
 
+        /// The selection in the post's text.
+        func postSelection(of textView: UITextView) -> NSRange {
+            let pills = ComposerTextAttributes.pillTextRanges(in: textView.attributedText)
+            let display = textView.selectedRange
+            let start = ComposerReferencePills.textLocation(forDisplayLocation: display.location, pills: pills)
+            let end = ComposerReferencePills.textLocation(
+                forDisplayLocation: NSMaxRange(display),
+                pills: pills
+            )
+            return NSRange(location: start, length: end - start)
+        }
+
+        private func displayRange(for range: NSRange, pills: [NSRange]) -> NSRange {
+            let start = ComposerReferencePills.displayLocation(forTextLocation: range.location, pills: pills)
+            let end = ComposerReferencePills.displayLocation(forTextLocation: NSMaxRange(range), pills: pills)
+            return NSRange(location: start, length: max(0, end - start))
+        }
+
+        /// Deleting backward over a pill turns it back into plain text without
+        /// its last character, so the reference can be edited like any text.
+        func textView(
+            _ textView: UITextView,
+            shouldChangeTextIn range: NSRange,
+            replacementText replacement: String
+        ) -> Bool {
+            guard replacement.isEmpty,
+                range.length == 1,
+                textView.markedTextRange == nil,
+                range.location < textView.attributedText.length,
+                let token = textView.attributedText.attribute(
+                    .composerReferenceToken,
+                    at: range.location,
+                    effectiveRange: nil
+                ) as? String
+            else {
+                return !appliesPillChange(in: textView, range: range, replacement: replacement)
+            }
+
+            let font = textView.font ?? .preferredFont(forTextStyle: .body)
+            let plain = NSAttributedString(
+                string: String(token.dropLast()),
+                attributes: [.font: font, .foregroundColor: textView.textColor ?? .label]
+            )
+            isApplyingAttributes = true
+            textView.textStorage.replaceCharacters(in: range, with: plain)
+            textView.selectedRange = NSRange(location: range.location + plain.length, length: 0)
+            isApplyingAttributes = false
+            textViewDidChange(textView)
+            return false
+        }
+
+        /// An edit that adds, removes or changes a pill (pasting a reference,
+        /// typing against one) changes the shown text's length. It is applied
+        /// here, before UIKit edits the old text, so UIKit never works with
+        /// positions of a text that is no longer shown, and the caret lands
+        /// after what was pasted. Every other edit is UIKit's own.
+        private func appliesPillChange(
+            in textView: UITextView,
+            range: NSRange,
+            replacement: String
+        ) -> Bool {
+            guard textView.markedTextRange == nil else { return false }
+
+            let attributed = textView.attributedText ?? NSAttributedString()
+            let currentText = ComposerTextAttributes.postText(from: attributed)
+            let currentPills = ComposerTextAttributes.pillTextRanges(in: attributed)
+            let start = ComposerReferencePills.textLocation(forDisplayLocation: range.location, pills: currentPills)
+            let end = ComposerReferencePills.textLocation(forDisplayLocation: NSMaxRange(range), pills: currentPills)
+            let textRange = NSRange(location: start, length: end - start)
+            let current = currentText as NSString
+            guard NSMaxRange(textRange) <= current.length else { return false }
+
+            let updatedText = current.replacingCharacters(in: textRange, with: replacement)
+            let updated = updatedText as NSString
+            let updatedPills = parent.pillStyle.pillRanges(updatedText)
+            guard currentPills.map(current.substring(with:)) != updatedPills.map(updated.substring(with:))
+            else {
+                return false
+            }
+
+            let caret = NSRange(location: start + (replacement as NSString).length, length: 0)
+            applyHighlighting(to: textView, text: updatedText, selectedRange: caret)
+            parent.text = updatedText
+            parent.selection = caret
+            parent.activeMentionQuery = parent.pillStyle.activeQuery(updatedText, caret)
+            return true
+        }
+
         func textViewDidChange(_ textView: UITextView) {
             guard !isApplyingAttributes else { return }
 
-            parent.text = textView.text
-            parent.selection = textView.selectedRange
-            parent.activeMentionQuery = ComposerMentionEditing.activeQuery(
-                in: textView.text,
-                selection: textView.selectedRange
-            )
+            let postText = ComposerTextAttributes.postText(from: textView.attributedText)
+            let selection = postSelection(of: textView)
+            parent.text = postText
+            parent.selection = selection
+            parent.activeMentionQuery = parent.pillStyle.activeQuery(postText, selection)
             guard textView.markedTextRange == nil else { return }
-            applyHighlighting(to: textView, text: textView.text)
+            applyHighlighting(to: textView, text: postText, selectedRange: selection)
         }
 
         func textViewDidChangeSelection(_ textView: UITextView) {
             guard !isApplyingAttributes else { return }
-            parent.selection = textView.selectedRange
-            parent.activeMentionQuery = ComposerMentionEditing.activeQuery(
-                in: textView.text,
-                selection: textView.selectedRange
-            )
+            let postText = ComposerTextAttributes.postText(from: textView.attributedText)
+            let selection = postSelection(of: textView)
+            parent.selection = selection
+            parent.activeMentionQuery = parent.pillStyle.activeQuery(postText, selection)
         }
 
+        /// Draws the post's text: emphasis in bold and each quoted reference
+        /// as a pill. `selectedRange` is in the post's text.
         func applyHighlighting(
             to textView: UITextView,
             text: String,
             selectedRange: NSRange? = nil
         ) {
-            let selectedRange = selectedRange ?? textView.selectedRange
+            let selectedRange = selectedRange ?? postSelection(of: textView)
             let contentOffset = textView.contentOffset
             let font = textView.font ?? .preferredFont(forTextStyle: .body)
+            let pills = parent.pillStyle.pillRanges(text)
 
             isApplyingAttributes = true
             textView.attributedText = Self.attributedString(
                 for: text,
+                pills: pills,
+                tinted: parent.pillStyle.tintedRanges(text),
+                label: parent.pillStyle.label,
                 font: font,
-                textColor: textView.textColor ?? .label
+                textColor: textView.textColor ?? .label,
+                tintColor: textView.tintColor.resolvedColor(with: textView.traitCollection),
+                traitCollection: textView.traitCollection
             )
             textView.typingAttributes = [
                 .font: font,
                 .foregroundColor: textView.textColor ?? .label,
             ]
-            textView.selectedRange = Self.clampedRange(selectedRange, length: textView.attributedText.length)
+            textView.selectedRange = Self.clampedRange(
+                displayRange(for: selectedRange, pills: pills),
+                length: textView.attributedText.length
+            )
             textView.setContentOffset(contentOffset, animated: false)
             isApplyingAttributes = false
         }
 
+        /// `selection` is in the post's text.
         func applySelection(_ selection: NSRange, to textView: UITextView) {
+            let pills = ComposerTextAttributes.pillTextRanges(in: textView.attributedText)
             let clampedSelection = Self.clampedRange(
-                selection,
+                displayRange(for: selection, pills: pills),
                 length: textView.attributedText.length
             )
             guard textView.selectedRange != clampedSelection else { return }
@@ -2173,8 +2349,13 @@ private struct NostrComposerTextView: UIViewRepresentable {
 
         private static func attributedString(
             for text: String,
+            pills: [NSRange],
+            tinted: [NSRange],
+            label: (String) -> String,
             font: UIFont,
-            textColor: UIColor
+            textColor: UIColor,
+            tintColor: UIColor,
+            traitCollection: UITraitCollection
         ) -> NSAttributedString {
             let attributed = NSMutableAttributedString(
                 string: text,
@@ -2195,7 +2376,75 @@ private struct NostrComposerTextView: UIViewRepresentable {
                 )
             }
 
+            for range in tinted where NSMaxRange(range) <= attributed.length {
+                attributed.addAttribute(.foregroundColor, value: tintColor, range: range)
+            }
+
+            let source = text as NSString
+            for pill in pills.reversed() {
+                let token = source.substring(with: pill)
+                attributed.replaceCharacters(
+                    in: pill,
+                    with: pillString(
+                        token: token,
+                        label: label(token),
+                        font: font,
+                        tintColor: tintColor,
+                        traitCollection: traitCollection
+                    )
+                )
+            }
+
             return attributed
+        }
+
+        /// One character that draws a quoted reference as a tinted capsule.
+        private static func pillString(
+            token: String,
+            label: String,
+            font: UIFont,
+            tintColor: UIColor,
+            traitCollection: UITraitCollection
+        ) -> NSAttributedString {
+            let labelFont = UIFont.preferredFont(
+                forTextStyle: .subheadline,
+                compatibleWith: traitCollection
+            )
+            let labelAttributes: [NSAttributedString.Key: Any] = [
+                .font: labelFont,
+                .foregroundColor: tintColor,
+            ]
+            let labelSize = (label as NSString).size(withAttributes: labelAttributes)
+            let horizontalPadding: CGFloat = 8
+            let size = CGSize(
+                width: ceil(labelSize.width) + horizontalPadding * 2,
+                height: ceil(font.lineHeight)
+            )
+
+            let format = UIGraphicsImageRendererFormat(for: traitCollection)
+            let image = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+                let capsule = UIBezierPath(
+                    roundedRect: CGRect(origin: .zero, size: size),
+                    cornerRadius: size.height / 2
+                )
+                tintColor.withAlphaComponent(0.16).setFill()
+                capsule.fill()
+                (label as NSString).draw(
+                    at: CGPoint(x: horizontalPadding, y: (size.height - labelSize.height) / 2),
+                    withAttributes: labelAttributes
+                )
+            }
+
+            let attachment = NSTextAttachment(image: image)
+            attachment.bounds = CGRect(x: 0, y: font.descender, width: size.width, height: size.height)
+            attachment.accessibilityLabel = label
+
+            let pill = NSMutableAttributedString(attachment: attachment)
+            pill.addAttributes(
+                [.composerReferenceToken: token, .font: font],
+                range: NSRange(location: 0, length: pill.length)
+            )
+            return pill
         }
 
         private static func clampedRange(_ range: NSRange, length: Int) -> NSRange {
@@ -2206,45 +2455,31 @@ private struct NostrComposerTextView: UIViewRepresentable {
     }
 }
 
-private struct ComposerMentionSuggestionList: View {
-    let profiles: [ProfileSearchProfile]
-    let isSearching: Bool
-    let onSelect: (ProfileSearchProfile) -> Void
+/// The card of suggestions shown while typing a mention, a person or a
+/// hashtag: under the composer's text, and floating under a watcher's filters.
+/// One surface and one row style, so every completion looks the same.
+struct TypingSuggestionList<Item: Identifiable, Row: View>: View {
+    let items: [Item]
+    var isSearching = false
+    var searchingTitle = "Searching profiles…"
+    let accessibilityTitle: String
+    let onSelect: (Item) -> Void
+    @ViewBuilder let row: (Item) -> Row
 
     var body: some View {
         VStack(spacing: 0) {
-            ForEach(profiles) { profile in
+            ForEach(items) { item in
                 Button {
-                    onSelect(profile)
+                    onSelect(item)
                 } label: {
-                    HStack(spacing: 10) {
-                        AvatarView(publicKey: profile.publicKey, url: profile.avatarURL, size: 34)
-
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(displayName(for: profile))
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-
-                            Text(secondaryLabel(for: profile))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-
-                        Spacer(minLength: 8)
-
-                        Image(systemName: "at")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .contentShape(Rectangle())
+                    row(item)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
 
-                if profile.id != profiles.last?.id {
+                if item.id != items.last?.id {
                     Divider().padding(.leading, 54)
                 }
             }
@@ -2252,7 +2487,7 @@ private struct ComposerMentionSuggestionList: View {
             if isSearching {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("Searching profiles…")
+                    Text(searchingTitle)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -2263,7 +2498,69 @@ private struct ComposerMentionSuggestionList: View {
         }
         .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("Mention suggestions")
+        .accessibilityLabel(accessibilityTitle)
+    }
+}
+
+/// One suggestion: a 34-point leading mark, a title and a secondary line.
+struct TypingSuggestionRow<Leading: View>: View {
+    let title: String
+    let subtitle: String?
+    var trailingSystemImage: String? = nil
+    @ViewBuilder let leading: () -> Leading
+
+    var body: some View {
+        HStack(spacing: 10) {
+            leading()
+                .frame(width: 34, height: 34)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                if let subtitle {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if let trailingSystemImage {
+                Image(systemName: trailingSystemImage)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+/// Profiles to choose from while typing a name: the composer's @mentions and
+/// the people of a My Verse watcher.
+struct ComposerMentionSuggestionList: View {
+    let profiles: [ProfileSearchProfile]
+    let isSearching: Bool
+    let onSelect: (ProfileSearchProfile) -> Void
+
+    var body: some View {
+        TypingSuggestionList(
+            items: profiles,
+            isSearching: isSearching,
+            accessibilityTitle: "Mention suggestions",
+            onSelect: onSelect
+        ) { profile in
+            TypingSuggestionRow(
+                title: displayName(for: profile),
+                subtitle: secondaryLabel(for: profile),
+                trailingSystemImage: "at"
+            ) {
+                AvatarView(publicKey: profile.publicKey, url: profile.avatarURL, size: 34)
+            }
+        }
     }
 
     private func displayName(for profile: ProfileSearchProfile) -> String {
@@ -2276,6 +2573,134 @@ private struct ComposerMentionSuggestionList: View {
         let nip05 = profile.nip05.trimmingCharacters(in: .whitespacesAndNewlines)
         if !nip05.isEmpty { return nip05 }
         return (bech32_pubkey(profile.publicKey) ?? profile.publicKey).accordionString(index: 10)
+    }
+}
+
+/// A hashtag to complete, with how many recent cached notes use it.
+struct HashtagSuggestion: Identifiable, Equatable {
+    var id: String { hashtag }
+    let hashtag: String
+    let count: Int
+}
+
+/// Hashtags offered while typing `#`, in the composer and a watcher's filters.
+/// Nostr has no way to ask relays which hashtags exist or how often they are
+/// used, so they come from notes already cached from the person's relays.
+enum HashtagCompletion {
+    static let suggestionLimit = 8
+
+    /// How many of the most recent cached notes use each hashtag.
+    static func cachedCounts(in modelContext: ModelContext, noteLimit: Int = 1_000) -> [String: Int] {
+        var descriptor = FetchDescriptor<RTextNote>(
+            sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
+        )
+        descriptor.fetchLimit = noteLimit
+
+        var counts: [String: Int] = [:]
+        for note in (try? modelContext.fetch(descriptor)) ?? [] {
+            for hashtag in Set(note.taggedHashtags) where (2...32).contains(hashtag.count) {
+                counts[hashtag, default: 0] += 1
+            }
+        }
+        return counts
+    }
+
+    /// Cached hashtags most used first, then starter topics; those that start
+    /// with the typed text come before those that only contain it.
+    static func suggestions(
+        for query: String,
+        counts: [String: Int],
+        starters: [String] = WelcomeInterest.defaultTags,
+        excluding: Set<String> = [],
+        limit: Int = suggestionLimit
+    ) -> [HashtagSuggestion] {
+        var candidates = counts
+        for starter in starters where candidates[starter] == nil {
+            candidates[starter] = 0
+        }
+
+        return candidates
+            .filter { hashtag, _ in
+                !excluding.contains(hashtag) && hashtag != query
+                    && (query.isEmpty || hashtag.contains(query))
+            }
+            .sorted { lhs, rhs in
+                let lhsPrefix = lhs.key.hasPrefix(query)
+                let rhsPrefix = rhs.key.hasPrefix(query)
+                if lhsPrefix != rhsPrefix { return lhsPrefix }
+                if lhs.value != rhs.value { return lhs.value > rhs.value }
+                return lhs.key < rhs.key
+            }
+            .prefix(limit)
+            .map { HashtagSuggestion(hashtag: $0.key, count: $0.value) }
+    }
+}
+
+/// Hashtags to choose from while typing `#`.
+struct HashtagSuggestionList: View {
+    let suggestions: [HashtagSuggestion]
+    let onSelect: (HashtagSuggestion) -> Void
+
+    var body: some View {
+        TypingSuggestionList(
+            items: suggestions,
+            accessibilityTitle: "Hashtag suggestions",
+            onSelect: onSelect
+        ) { suggestion in
+            TypingSuggestionRow(
+                title: "#\(suggestion.hashtag)",
+                subtitle: subtitle(for: suggestion.count)
+            ) {
+                Image(systemName: "number")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 34, height: 34)
+                    .background(Color.secondary.opacity(0.12), in: Circle())
+            }
+        }
+    }
+
+    private func subtitle(for count: Int) -> String? {
+        switch count {
+        case 0: nil
+        case 1: "In 1 recent post"
+        default: "In \(count) recent posts"
+        }
+    }
+}
+
+/// The notes, events and addressable events the post's text quotes, shown
+/// as they will appear in the post. Publishing tags each one with `q`
+/// (NIP-18). They only preview here: tapping does not leave the composer.
+private struct ComposerQuotedReferenceList: View {
+    let content: String
+
+    var body: some View {
+        let embeds = EventContentParser.references(in: content).embeds
+        if !embeds.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(embeds, id: \.self) { embed in
+                    switch embed {
+                    case .event(let reference):
+                        EventReferencePreview(
+                            reference: reference,
+                            sourceEventID: "",
+                            missingTitle: "Quoted note not found.",
+                            unavailableTitle: "Quoted note unavailable.",
+                            loadingTitle: "Loading quoted note",
+                            accessibilityNoun: "quoted note"
+                        )
+                    case .article(let reference):
+                        ArticleReferencePreview(reference: reference)
+                    case .address(let reference):
+                        AddressableReferencePreview(reference: reference)
+                    case .youTube, .image, .video, .link:
+                        EmptyView()
+                    }
+                }
+            }
+            .allowsHitTesting(false)
+        }
     }
 }
 

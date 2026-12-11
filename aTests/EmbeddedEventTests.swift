@@ -722,6 +722,52 @@ final class EmbeddedEventTests: XCTestCase {
     return try JSONDecoder().decode(Event.self, from: data)
   }
 
+  func testPastedNoteAndAddressBecomeQuoteTagsOnceEach() throws {
+    let eventID = String(repeating: "e", count: 64)
+    let link = NostrEventReference(
+      id: eventID,
+      relayHints: ["wss://relay.example"],
+      kind: 1,
+      publicKey: alice
+    ).canonicalLink
+    let address = try naddr(kind: 30023, publicKey: alice, identifier: "post")
+    let draft = NIP01.textNote(content: "Look \(link) and nostr:\(address) and again \(link)")
+
+    let quoteTags = draft.tags.filter { $0.id == "q" }.map(\.otherInformation)
+    XCTAssertEqual(quoteTags, [
+      [eventID, "wss://relay.example", alice],
+      ["30023:\(alice):post", ""],
+    ])
+
+    let quoted = NIP01.textNote(
+      content: "Quoting \(link)",
+      quoteTarget: NIP18.QuoteTarget(eventID: eventID, publicKey: alice)
+    )
+    XCTAssertEqual(quoted.tags.filter { $0.id == "q" }.count, 1, "An explicit quote is not tagged twice")
+  }
+
+  func testPastedIdentifierIsAProfileANoteOrAnAddress() throws {
+    let npub = try XCTUnwrap(bech32_pubkey(alice))
+    XCTAssertEqual(NostrPastedIdentifier("nostr:\(npub)"), .profile(publicKey: alice))
+    XCTAssertEqual(NostrPastedIdentifier(alice.uppercased()), .profile(publicKey: alice))
+
+    let eventID = String(repeating: "e", count: 64)
+    let link = NostrEventReference(id: eventID).canonicalLink
+    guard case .event(let reference)? = NostrPastedIdentifier(" \(link) ") else {
+      return XCTFail("A note link is an event")
+    }
+    XCTAssertEqual(reference.id, eventID)
+
+    let address = try naddr(kind: 30023, publicKey: alice, identifier: "post")
+    guard case .address(let addressReference)? = NostrPastedIdentifier(address) else {
+      return XCTFail("An naddr is an address")
+    }
+    XCTAssertTrue(addressReference.isArticle)
+
+    XCTAssertNil(NostrPastedIdentifier("alice"))
+    XCTAssertNil(NostrPastedIdentifier("\(link) and more"))
+  }
+
   private func naddr(
     kind: Int,
     publicKey: String,
@@ -745,5 +791,349 @@ final class EmbeddedEventTests: XCTestCase {
   private func jsonObject(_ json: String) throws -> [String: Any] {
     let object = try JSONSerialization.jsonObject(with: Data(json.utf8))
     return try XCTUnwrap(object as? [String: Any])
+  }
+}
+
+/// The Search video grid: which notes are videos, how far a load reads, how
+/// likes are counted and which sources exist. See
+/// `docs/implementation-plans/search-video-grid.md`.
+final class VideoFeedTests: XCTestCase {
+  private let alice = String(repeating: "a1", count: 32)
+  private let bob = String(repeating: "b2", count: 32)
+
+  func testVideoLinksAndDeclaredVideosAreCandidates() {
+    XCTAssertTrue(
+      VideoNoteDetection.mayContainVideo(content: "watch https://cdn.example.com/clip.mp4", tags: [])
+    )
+    XCTAssertTrue(
+      VideoNoteDetection.mayContainVideo(
+        content: "https://blossom.example.com/3f9a",
+        tags: [NostrTag(id: "imeta", values: ["url https://blossom.example.com/3f9a", "m video/mp4"])]
+      )
+    )
+    XCTAssertFalse(
+      VideoNoteDetection.mayContainVideo(content: "https://cdn.example.com/photo.jpg", tags: [])
+    )
+    XCTAssertFalse(VideoNoteDetection.mayContainVideo(content: "just words", tags: []))
+  }
+
+  func testVideoItemsKeepOnePlayableVideoPerNoteNewestFirst() throws {
+    let video = note("video", at: 10, content: "look https://cdn.example.com/a.mp4")
+    let repostOfVideo = note(
+      "repost",
+      eventId: "video",
+      at: 20,
+      content: "look https://cdn.example.com/a.mp4",
+      repost: FeedRepost(eventId: "repost", publicKey: bob, createdAt: Date(), createdAtTimestamp: 20)
+    )
+    let newer = note("newer", at: 30, content: "https://cdn.example.com/b.mov")
+    let image = note("image", at: 40, content: "https://cdn.example.com/c.jpg")
+    let text = note("text", at: 50, content: "no media")
+
+    let items = VideoNoteDetection.videoItems(in: [video, repostOfVideo, newer, image, text])
+
+    XCTAssertEqual(items.map(\.id), ["newer", "video"])
+    XCTAssertEqual(items.first?.videoURL.absoluteString, "https://cdn.example.com/b.mov")
+  }
+
+  func testMergingKeepsOneEntryPerNoteNewestFirst() throws {
+    let a = try XCTUnwrap(VideoNoteDetection.videoItems(in: [note("a", at: 1, content: "https://x.example.com/a.mp4")]).first)
+    let b = try XCTUnwrap(VideoNoteDetection.videoItems(in: [note("b", at: 2, content: "https://x.example.com/b.mp4")]).first)
+
+    let merged = VideoNoteDetection.merged([a], adding: [b, a])
+
+    XCTAssertEqual(merged.map(\.id), ["b", "a"])
+  }
+
+  func testLoadStopsAtItsTargetItsPageBudgetOrTheRelaysEnd() {
+    var budget = VideoFeedLoadBudget(pagesPerLoad: 3, targetPerLoad: 5)
+    budget.record(videosAdded: 2)
+    XCTAssertTrue(budget.shouldContinue(relaysExhausted: false, hasCursor: true))
+    XCTAssertFalse(budget.shouldContinue(relaysExhausted: true, hasCursor: true))
+    XCTAssertFalse(budget.shouldContinue(relaysExhausted: false, hasCursor: false))
+
+    budget.record(videosAdded: 3)
+    XCTAssertFalse(budget.shouldContinue(relaysExhausted: false, hasCursor: true), "target reached")
+
+    var empty = VideoFeedLoadBudget(pagesPerLoad: 2, targetPerLoad: 5)
+    empty.record(videosAdded: 0)
+    XCTAssertTrue(empty.shouldContinue(relaysExhausted: false, hasCursor: true))
+    empty.record(videosAdded: 0)
+    XCTAssertFalse(empty.shouldContinue(relaysExhausted: false, hasCursor: true), "page budget")
+    XCTAssertEqual(empty.videosAdded, 0)
+  }
+
+  func testLikesCountDistinctPeopleForTheNoteOfTheLastETag() throws {
+    let target = String(repeating: "c", count: 64)
+    let other = String(repeating: "d", count: 64)
+    var tally = VideoLikeTally()
+    let ids: Set<String> = [target]
+
+    tally.record(try reaction(id: "1", by: alice, content: "+", eTags: [target]), among: ids)
+    tally.record(try reaction(id: "2", by: alice, content: "❤️", eTags: [target]), among: ids)
+    tally.record(try reaction(id: "3", by: bob, content: "-", eTags: [target]), among: ids)
+    tally.record(try reaction(id: "4", by: bob, content: "+", eTags: [target, other]), among: ids)
+    tally.record(try reaction(id: "5", by: bob, content: "+", eTags: [other, target]), among: ids)
+
+    XCTAssertEqual(tally.count(for: target), 2)
+    XCTAssertEqual(tally.count(for: other), 0)
+
+    tally.recordLike(eventID: target, reactorPublicKey: alice.uppercased())
+    XCTAssertEqual(tally.count(for: target), 2, "a stored like of the same person is not counted twice")
+  }
+
+  func testLikeQueryAsksReactionsOfTheGivenNotes() throws {
+    let json = try XCTUnwrap(VideoLikeCounter.filterJSON(eventIDs: ["x", "y"]))
+    let object = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+
+    XCTAssertEqual(object["kinds"] as? [Int], [7])
+    XCTAssertEqual(object["#e"] as? [String], ["x", "y"])
+    XCTAssertEqual(object["limit"] as? Int, VideoLikeCounter.reactionLimitPerQuery)
+  }
+
+  func testSourcesAreForYouThenEachEnabledWatcherWithTerms() throws {
+    let npub = try XCTUnwrap(bech32_pubkey(alice))
+    let music = VerseWatcher(ownerPublicKey: bob, title: "Music", termsText: "#music \(npub)")
+    let off = VerseWatcher(ownerPublicKey: bob, title: "Off", termsText: "#news", isEnabled: false)
+    let empty = VerseWatcher(ownerPublicKey: bob, title: "Empty", termsText: "")
+    let untitled = VerseWatcher(ownerPublicKey: bob, title: "  ", termsText: "#art")
+
+    let sources = VideoFeedSource.sources(for: [music, off, empty, untitled])
+
+    XCTAssertEqual(sources.map(\.title), ["For you", "Music", "My Verse"])
+    XCTAssertEqual(sources.first?.scope, .global)
+    XCTAssertEqual(sources[1].scope, .verse(authors: [alice], hashtags: ["music"]))
+    XCTAssertNotEqual(
+      sources[1].id,
+      VideoFeedSource.sources(for: [VerseWatcher(id: music.id, ownerPublicKey: bob, title: "Music", termsText: "#jazz")])[1].id,
+      "changing a watcher's terms makes it another source"
+    )
+  }
+
+  func testOnlyFailuresThatWillRecurHideAVideo() {
+    let deadHost = NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotFindHost)
+    let offline = NSError(domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet)
+    let timeout = NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut)
+    let notFound = NSError(
+      domain: AVFoundationErrorDomain,
+      code: -11800,
+      userInfo: [
+        NSUnderlyingErrorKey: NSError(
+          domain: VideoFailureClassifier.coreMediaErrorDomain,
+          code: VideoFailureClassifier.coreMediaHTTPNotFound
+        )
+      ]
+    )
+    let unreadable = NSError(
+      domain: AVFoundationErrorDomain,
+      code: AVError.Code.fileFormatNotRecognized.rawValue
+    )
+    let unknown = NSError(domain: "Somewhere", code: 1)
+
+    XCTAssertEqual(VideoFailureClassifier.kind(of: deadHost), .permanent)
+    XCTAssertEqual(VideoFailureClassifier.kind(of: notFound), .permanent, "found under the outer error")
+    XCTAssertEqual(VideoFailureClassifier.kind(of: unreadable), .permanent)
+    XCTAssertEqual(VideoFailureClassifier.kind(of: offline), .transient)
+    XCTAssertEqual(VideoFailureClassifier.kind(of: timeout), .transient)
+    XCTAssertEqual(VideoFailureClassifier.kind(of: unknown), .transient, "unknown causes never hide a video")
+  }
+
+  @MainActor
+  func testPermanentFailuresAreRememberedUntilTheyExpire() throws {
+    let suiteName = "VideoPlayabilityTests-\(UUID().uuidString)"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+    defer { defaults.removePersistentDomain(forName: suiteName) }
+    let dead = try XCTUnwrap(URL(string: "https://gone.example.com/a.mp4"))
+    let flaky = try XCTUnwrap(URL(string: "https://slow.example.com/b.mp4"))
+    let now = Date(timeIntervalSince1970: 1_000_000)
+
+    let store = VideoPlayabilityStore(defaults: defaults, now: now)
+    store.recordFailure(NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotFindHost), for: dead, now: now)
+    store.recordFailure(NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut), for: flaky, now: now)
+
+    XCTAssertTrue(store.isUnplayable(dead, now: now))
+    XCTAssertFalse(store.isUnplayable(flaky, now: now))
+
+    let later = now.addingTimeInterval(60)
+    let reopened = VideoPlayabilityStore(defaults: defaults, now: later)
+    XCTAssertTrue(reopened.isUnplayable(dead, now: later), "remembered across launches")
+
+    let expired = now.addingTimeInterval(VideoPlayabilityStore.permanentFailureLifetime + 1)
+    XCTAssertFalse(reopened.isUnplayable(dead, now: expired))
+    XCTAssertFalse(VideoPlayabilityStore(defaults: defaults, now: expired).isUnplayable(dead, now: expired))
+
+    reopened.recordPlayable(dead)
+    XCTAssertFalse(reopened.isUnplayable(dead, now: later), "a video that played is listed again")
+  }
+
+  func testVideoWithoutAShowablePictureIsAPermanentFailure() {
+    XCTAssertEqual(VideoFailureClassifier.kind(of: VideoPictureUnavailableError()), .permanent)
+  }
+
+  func testYouTubeLinkAloneIsNotAReelVideo() {
+    let item = note("yt-only", at: 100, content: "Listen https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    XCTAssertTrue(VideoNoteDetection.videoItems(in: [item]).isEmpty)
+  }
+
+  func testWatcherSummaryShowsHashtagsAndPeopleInOrderAndHowManyMore() throws {
+    let npub = try XCTUnwrap(bech32_pubkey(alice))
+    let watcher = VerseWatcher(ownerPublicKey: bob, termsText: "#music jazz \(npub), #art #film #news")
+    let summary = watcher.summary
+    XCTAssertEqual(summary.shownItems, [.hashtag("music"), .person(publicKey: alice), .hashtag("art")])
+    XCTAssertEqual(summary.moreCount, 2)
+    XCTAssertEqual(
+      summary.plainText(name: { $0 == self.alice ? "fer" : nil }),
+      "#music @fer #art +2 more"
+    )
+    XCTAssertEqual(
+      VerseWatcher(ownerPublicKey: bob, termsText: npub).summary.plainText(),
+      npub.accordionString(index: 8)
+    )
+    XCTAssertEqual(VerseWatcher(ownerPublicKey: bob, termsText: "jazz").summary.plainText(), "No filters")
+  }
+
+  func testTermQueryIsTheNameOrHashtagAtTheCaret() throws {
+    let text = "#music fe"
+    let person = try XCTUnwrap(VerseWatcher.termQuery(in: text, caret: text.endIndex))
+    XCTAssertEqual(person.kind, .person)
+    XCTAssertEqual(person.text, "fe")
+
+    let withAt = "#music, @fer"
+    XCTAssertEqual(VerseWatcher.termQuery(in: withAt, caret: withAt.endIndex)?.text, "fer")
+
+    let hashtag = try XCTUnwrap(VerseWatcher.termQuery(in: "#Mus", caret: "#Mus".endIndex))
+    XCTAssertEqual(hashtag.kind, .hashtag)
+    XCTAssertEqual(hashtag.text, "mus")
+
+    XCTAssertEqual(VerseWatcher.termQuery(in: "#", caret: "#".endIndex)?.kind, .hashtag)
+    XCTAssertEqual(VerseWatcher.termQuery(in: "#", caret: "#".endIndex)?.text, "")
+    XCTAssertNil(VerseWatcher.termQuery(in: "f", caret: "f".endIndex))
+    XCTAssertNil(VerseWatcher.termQuery(in: "npub1ab", caret: "npub1ab".endIndex))
+    let middle = "fernando"
+    XCTAssertNil(VerseWatcher.termQuery(in: middle, caret: middle.index(middle.startIndex, offsetBy: 3)))
+  }
+
+  func testChoosingASuggestionReplacesTheTypedWord() throws {
+    let npub = try XCTUnwrap(bech32_pubkey(alice))
+    let text = "#music @fe"
+    let query = try XCTUnwrap(VerseWatcher.termQuery(in: text, caret: text.endIndex))
+    let result = VerseWatcher.replacing(query, in: text, with: npub)
+    XCTAssertEqual(result.text, "#music \(npub) ")
+    XCTAssertEqual(result.caretOffset, result.text.count)
+
+    let inMiddle = "fe #art"
+    let middleQuery = try XCTUnwrap(
+      VerseWatcher.termQuery(in: inMiddle, caret: inMiddle.index(inMiddle.startIndex, offsetBy: 2))
+    )
+    let middleResult = VerseWatcher.replacing(middleQuery, in: inMiddle, with: npub)
+    XCTAssertEqual(middleResult.text, "\(npub) #art")
+    XCTAssertEqual(middleResult.caretOffset, npub.count + 1)
+    XCTAssertEqual(VerseWatcher(ownerPublicKey: bob, termsText: middleResult.text).publicKeys, [alice])
+
+    let tagText = "#bit"
+    let tagQuery = try XCTUnwrap(VerseWatcher.termQuery(in: tagText, caret: tagText.endIndex))
+    XCTAssertEqual(VerseWatcher.replacing(tagQuery, in: tagText, with: "#bitcoin").text, "#bitcoin ")
+  }
+
+  func testRelatedVideosShareMoreHashtagsFirstThenNewest() throws {
+    let url = try XCTUnwrap(URL(string: "https://example.com/v.mp4"))
+    func video(_ id: String, at timestamp: Int64, tags: [String]) -> VideoFeedItem {
+      VideoFeedItem(item: note(id, at: timestamp, content: "", hashtags: tags), videoURL: url)
+    }
+    let both = video("both", at: 10, tags: ["BTC", "#luxury"])
+    let newerOne = video("one-new", at: 30, tags: ["btc"])
+    let olderOne = video("one-old", at: 20, tags: ["luxury"])
+
+    let related = VideoNoteDetection.related([olderOne, newerOne, both], sharingHashtags: ["btc", "luxury"])
+    XCTAssertEqual(related.map(\.id), ["both", "one-new", "one-old"])
+
+    let seed = video("seed", at: 40, tags: ["btc", "luxury"])
+    let byAuthor = video("author", at: 50, tags: [])
+    let stages = ["author": 1, "one-old": 0, "both": 0, "one-new": 0]
+    func rank(_ video: VideoFeedItem) -> VideoReelRank {
+      VideoReelRank(video: video, stage: stages[video.id] ?? 0, seedHashtags: ["btc", "luxury"])
+    }
+    // The author's video came first, from the cache; better matches that
+    // arrive later go ahead of it, but the seed and the next page stay put.
+    let first = VideoReelRank.ordered([seed], adding: [byAuthor], fixedCount: 1, limit: 10, rank: rank)
+    XCTAssertEqual(first.map(\.id), ["seed", "author"])
+    let later = VideoReelRank.ordered(first, adding: [olderOne, both, newerOne], fixedCount: 1, limit: 10, rank: rank)
+    XCTAssertEqual(later.map(\.id), ["seed", "both", "one-new", "one-old", "author"])
+    let seenNext = VideoReelRank.ordered(first, adding: [both], fixedCount: 2, limit: 10, rank: rank)
+    XCTAssertEqual(seenNext.map(\.id), ["seed", "author", "both"], "Seen pages and the next one never move")
+    XCTAssertEqual(
+      VideoReelRank.ordered(later, adding: [both], fixedCount: 1, limit: 10, rank: rank).count,
+      5,
+      "Each video once"
+    )
+  }
+
+  func testWatcherFieldPillsPeopleAndTintsHashtags() throws {
+    let npub = try XCTUnwrap(bech32_pubkey(alice))
+    let text = "#music, \(npub) jazz #"
+    let length = (npub as NSString).length
+    XCTAssertEqual(VerseWatcher.termTokens(in: text).map(\.token), ["#music", npub, "jazz", "#"])
+    XCTAssertEqual(VerseWatcher.personRanges(in: text), [NSRange(location: 8, length: length)])
+    XCTAssertEqual(VerseWatcher.hashtagRanges(in: text), [NSRange(location: 0, length: 6)])
+    XCTAssertTrue(VerseWatcher.personRanges(in: String(npub.dropLast())).isEmpty)
+  }
+
+  func testHashtagSuggestionsWithoutQueryAreMostUsedThenStarters() {
+    let suggestions = HashtagCompletion.suggestions(
+      for: "",
+      counts: ["nostr": 4, "art": 9],
+      starters: ["music", "art"]
+    )
+    XCTAssertEqual(suggestions.map(\.hashtag), ["art", "nostr", "music"])
+  }
+
+  func testHashtagSuggestionsPreferPrefixThenUseThenStarters() {
+    let suggestions = HashtagCompletion.suggestions(
+      for: "bit",
+      counts: ["bitcoin": 9, "bitdevs": 2, "orbit": 30, "art": 5],
+      starters: ["bitart", "music"],
+      excluding: ["bitdevs"]
+    )
+    XCTAssertEqual(suggestions.map(\.hashtag), ["bitcoin", "bitart", "orbit"])
+    XCTAssertEqual(suggestions.map(\.count), [9, 0, 30])
+  }
+
+  private func note(
+    _ id: String,
+    eventId: String? = nil,
+    at timestamp: Int64,
+    content: String,
+    hashtags: [String] = [],
+    repost: FeedRepost? = nil
+  ) -> FeedItem {
+    FeedItem(
+      id: id,
+      eventId: eventId,
+      pubkey: alice,
+      createdAt: Date(timeIntervalSince1970: TimeInterval(timestamp)),
+      createdAtTimestamp: timestamp,
+      content: content,
+      tags: [],
+      replyTo: nil,
+      rootEventId: nil,
+      hashtags: hashtags,
+      isSensitiveContent: false,
+      sensitiveContentReason: "",
+      repost: repost
+    )
+  }
+
+  private func reaction(id: String, by publicKey: String, content: String, eTags: [String]) throws -> Event {
+    let object: [String: Any] = [
+      "id": String(repeating: id, count: 64),
+      "pubkey": publicKey,
+      "created_at": 1_700_000_000,
+      "kind": 7,
+      "tags": eTags.map { ["e", $0] },
+      "content": content,
+      "sig": String(repeating: "0", count: 128),
+    ]
+    let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
+    return try JSONDecoder().decode(Event.self, from: data)
   }
 }

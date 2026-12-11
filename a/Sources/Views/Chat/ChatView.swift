@@ -99,7 +99,7 @@ struct ChatView: View {
     }
     .sheet(isPresented: $showKeyGenerator) {
       NavigationStack {
-        KeyGen(initialMode: .generate)
+        KeyGen(initialMode: keyManager.keyCreationModeForSigning)
           .environmentObject(keyManager)
       }
     }
@@ -635,7 +635,7 @@ struct ChatView: View {
 
     guard let sender = currentSender else {
       ComposerAttachmentFileStore.remove(attachment.sourceURL)
-      showKeyGenerator = true
+      keyManager.requestSigningKey { showKeyGenerator = true }
       return
     }
 
@@ -683,7 +683,7 @@ struct ChatView: View {
     guard canSend else { return }
 
     guard let sender = currentSender else {
-      showKeyGenerator = true
+      keyManager.requestSigningKey { showKeyGenerator = true }
       return
     }
 

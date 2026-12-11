@@ -907,7 +907,8 @@ private enum WelcomeRoute: Hashable {
   case pendingIdentity
 }
 
-private enum WelcomeInterest {
+/// Starter topics: Welcome's interests and the first hashtags a watcher offers.
+enum WelcomeInterest {
   static let defaultTags = [
     "btc",
     "cars",

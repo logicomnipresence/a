@@ -8,36 +8,54 @@ struct SearchView: View {
   @EnvironmentObject private var nostrData: NostrData
   @EnvironmentObject var keyManager: KeyManager
   @EnvironmentObject private var contentSafety: ContentSafetyStore
+  @EnvironmentObject private var coordinator: Coordinator
   @Query private var contactLists: [RContactList]
+  @Query private var verseWatchers: [VerseWatcher]
 
   @State private var searchText = ""
-  @State private var profileResults: [ProfileSearchResult] = []
+  /// The system search field is active: people search replaces the grid.
+  @State private var isSearchPresented = false
+  @State private var selectedSourceID = VideoFeedStore.shared.selectedSourceID
+  @State private var isVerseEditorPresented = false
+  @State private var peopleSearch = ProfileSearchController()
   @State private var suggestions: [ProfileSearchResult] = []
   @State private var recommendedProfiles: [String: ProfileSearchProfile] = [:]
   @State private var recommendedProfileRequests: [ProfileSearchRequest] = []
-  @State private var remoteProfiles: [ProfileSearchProfile] = []
-  @State private var isSearchingRelays = false
-  @State private var profileSearchTask: Task<Void, Never>?
-  @State private var remoteSearchRequest: ProfileSearchRequest?
-  @State private var nip05LookupTask: Task<Void, Never>?
-  @State private var nip05MetadataRequest: ProfileSearchRequest?
-  @State private var searchGeneration = UUID()
 
   var body: some View {
-    List {
-      searchInputSection
-      directProfileSection
-
-      if trimmedSearchText.isEmpty {
-        suggestionsSection
+    Group {
+      if showsPeopleSearch {
+        peopleSearchList
       } else {
-        profileResultsSection
+        VideoGridView(
+          sources: videoSources,
+          selectedSourceID: $selectedSourceID,
+          controller: VideoFeedStore.shared.controller(for: selectedSource)
+        )
+        .id(selectedSource.id)
+        .environment(\.editVerse, editVerseAction)
       }
     }
-    .listStyle(.insetGrouped)
     .navigationTitle("Search")
     .navigationBarTitleDisplayMode(.inline)
+    .searchable(
+      text: $searchText,
+      isPresented: $isSearchPresented,
+      placement: .navigationBarDrawer(displayMode: .always),
+      prompt: "Name, npub, note, nevent"
+    )
+    .textInputAutocapitalization(.never)
+    .autocorrectionDisabled()
+    .onChange(of: selectedSourceID) { _, newValue in
+      VideoFeedStore.shared.selectedSourceID = newValue
+    }
+    .sheet(isPresented: $isVerseEditorPresented) {
+      if let activePublicKey {
+        VerseWatchersEditor(ownerPublicKey: activePublicKey, onChange: {})
+      }
+    }
     .onAppear {
+      peopleSearch.invalidateCaches()
       refreshSuggestions()
       refreshRecommendedAccounts()
       if let activePublicKey {
@@ -53,15 +71,51 @@ struct SearchView: View {
       scheduleProfileSearch()
     }
     .onDisappear {
-      profileSearchTask?.cancel()
-      remoteSearchRequest?.cancel()
-      nip05LookupTask?.cancel()
-      nip05MetadataRequest?.cancel()
+      peopleSearch.cancel()
       recommendedProfileRequests.forEach { $0.cancel() }
       recommendedProfileRequests = []
-      remoteSearchRequest = nil
-      nip05MetadataRequest = nil
     }
+  }
+
+  /// People search shows while the search field is active or has text; at
+  /// rest the screen is the video grid.
+  private var showsPeopleSearch: Bool {
+    isSearchPresented || !trimmedSearchText.isEmpty
+  }
+
+  private var peopleSearchList: some View {
+    List {
+      directProfileSection
+      directEventSection
+
+      if trimmedSearchText.isEmpty {
+        suggestionsSection
+      } else {
+        profileResultsSection
+      }
+    }
+    .listStyle(.insetGrouped)
+  }
+
+  /// "For you" and one source per enabled My Verse watcher of the active
+  /// identity.
+  private var videoSources: [VideoFeedSource] {
+    let owner = activePublicKey ?? PublicKeyIdentity.publicKeyHex(from: keyManager.pendingPublicKey)
+    let watchers = verseWatchers
+      .filter { $0.ownerPublicKey == owner }
+      .sorted { $0.createdAt < $1.createdAt }
+    return VideoFeedSource.sources(for: watchers)
+  }
+
+  /// Opens the My Verse watchers, for an identity that has them.
+  private var editVerseAction: (() -> Void)? {
+    guard activePublicKey != nil else { return nil }
+    return { isVerseEditorPresented = true }
+  }
+
+  /// The chosen source, or "For you" when its watcher was turned off.
+  private var selectedSource: VideoFeedSource {
+    videoSources.first { $0.id == selectedSourceID } ?? .forYou
   }
 
   private var activePublicKey: String? {
@@ -85,29 +139,43 @@ struct SearchView: View {
   }
 
   private var pastedPublicKey: String? {
-    let normalized = normalizedSearchText
-    guard !normalized.isEmpty else { return nil }
-
-    if case .pub(let publicKeyHex) = decode_bech32_key(normalized) {
-      return publicKeyHex
-    }
-
-    let hexCharacters = CharacterSet(charactersIn: "0123456789abcdef")
-    if normalized.count == 64,
-      normalized.unicodeScalars.allSatisfy({ hexCharacters.contains($0) })
-    {
-      return normalized
-    }
-
-    return nil
+    ProfileSearchController.pastedPublicKey(in: trimmedSearchText)
   }
 
-  private var searchInputSection: some View {
-    Section("Search") {
-      TextField("npub, name, keyword", text: $searchText, axis: .vertical)
-        .textInputAutocapitalization(.never)
-        .autocorrectionDisabled()
-        .lineLimit(1...3)
+  private var pastedIdentifier: NostrPastedIdentifier? {
+    NostrPastedIdentifier(trimmedSearchText)
+  }
+
+  /// A pasted note, event or addressable event, as it shows quoted in a post.
+  /// Tapping the card opens it.
+  @ViewBuilder
+  private var directEventSection: some View {
+    switch pastedIdentifier {
+    case .event(let reference)?:
+      Section("Open") {
+        EventReferencePreview(
+          reference: reference,
+          sourceEventID: "",
+          missingTitle: "Note not found on your relays.",
+          unavailableTitle: "Note unavailable.",
+          loadingTitle: "Loading note",
+          accessibilityNoun: "note"
+        )
+        .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+      }
+    case .address(let reference)?:
+      Section("Open") {
+        Group {
+          if reference.isArticle {
+            ArticleReferencePreview(reference: reference)
+          } else {
+            AddressableReferencePreview(reference: reference)
+          }
+        }
+        .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+      }
+    case .profile?, nil:
+      EmptyView()
     }
   }
 
@@ -123,7 +191,7 @@ struct SearchView: View {
           )
         }
 
-        if isSearchingRelays {
+        if peopleSearch.isSearchingRelays {
           searchProgressRow
         }
       }
@@ -139,7 +207,7 @@ struct SearchView: View {
         SearchEmptyState(
           systemImage: "safari",
           title: "Explore",
-          message: "Search by npub, profile name, or keyword."
+          message: "Search by name or NIP-05, or paste an npub, note, nevent or naddr."
         )
       }
       .listRowBackground(Color.clear)
@@ -174,13 +242,13 @@ struct SearchView: View {
 
   @ViewBuilder
   private var profileResultsSection: some View {
-    let filteredResults = profileResults.filter {
+    let filteredResults = peopleSearch.results.filter {
       $0.publicKey != pastedPublicKey && !contentSafety.isBlocked($0.publicKey)
     }
 
-    if pastedPublicKey != nil {
+    if pastedIdentifier != nil {
       EmptyView()
-    } else if !filteredResults.isEmpty || isSearchingRelays {
+    } else if !filteredResults.isEmpty || peopleSearch.isSearchingRelays {
       Section("Profiles") {
         ForEach(filteredResults) { result in
           NavigationLink(value: AppNavigation.Route.profile(publicKey: result.publicKey)) {
@@ -192,7 +260,7 @@ struct SearchView: View {
           }
         }
 
-        if isSearchingRelays {
+        if peopleSearch.isSearchingRelays {
           searchProgressRow
         }
       }
@@ -202,7 +270,7 @@ struct SearchView: View {
           SearchEmptyState(
             systemImage: "text.cursor",
             title: "Keep Typing",
-            message: "Enter at least two characters or paste a full npub."
+            message: "Enter at least two characters, or paste an npub, note, nevent or naddr."
           )
         } else if !nostrData.isNetworkEnabled {
           SearchEmptyState(
@@ -241,128 +309,23 @@ struct SearchView: View {
   }
 
   private func scheduleProfileSearch() {
-    profileSearchTask?.cancel()
-    remoteSearchRequest?.cancel()
-    nip05LookupTask?.cancel()
-    nip05MetadataRequest?.cancel()
-    remoteSearchRequest = nil
-    nip05MetadataRequest = nil
-
-    let generation = UUID()
-    searchGeneration = generation
-    remoteProfiles = []
-    isSearchingRelays = false
-
-    let query = normalizedSearchText
-    if let pastedPublicKey {
-      profileResults = []
-      guard !contentSafety.isBlocked(pastedPublicKey) else { return }
-      isSearchingRelays = true
-      beginRemoteSearch(
-        mode: .publicKey(pastedPublicKey),
-        query: query,
-        generation: generation
-      )
-      return
-    }
-
-    guard query.count >= 2 else {
-      profileResults = []
-      return
-    }
-
-    isSearchingRelays = true
-    profileSearchTask = Task {
-      try? await Task.sleep(for: .milliseconds(180))
-      guard !Task.isCancelled else { return }
-
-      await MainActor.run {
-        refreshProfileResults(for: query)
-      }
-
-      try? await Task.sleep(for: .milliseconds(120))
-      guard !Task.isCancelled else { return }
-
-      await MainActor.run {
-        guard searchGeneration == generation else { return }
-        beginRemoteSearch(mode: .text(trimmedSearchText), query: query, generation: generation)
-        beginNIP05Lookup(query: trimmedSearchText, generation: generation)
-      }
-    }
+    peopleSearch.search(searchText, context: peopleSearchContext)
   }
 
-  private func refreshProfileResults(for query: String) {
-    let profiles = mergedProfiles(cached: fetchProfiles(limit: 2_000), remote: remoteProfiles)
-    let scored = scoreProfiles(
-      profiles,
-      query: query,
-      remotePublicKeys: Set(remoteProfiles.map(\.publicKey))
+  private var peopleSearchContext: ProfileSearchController.Context {
+    let contentSafety = contentSafety
+    return ProfileSearchController.Context(
+      modelContext: modelContext,
+      nostrData: nostrData,
+      activePublicKey: activePublicKey,
+      isBlocked: { contentSafety.isBlocked($0) }
     )
-
-    profileResults = Array(scored.prefix(20))
-  }
-
-  private func beginRemoteSearch(
-    mode: ProfileSearchMode,
-    query: String,
-    generation: UUID
-  ) {
-    guard searchGeneration == generation else { return }
-
-    let repository = NostrProfileSearchRepository(nostrData: nostrData)
-    remoteSearchRequest = repository.search(mode: mode, limit: 20) { profiles in
-      Task { @MainActor in
-        guard searchGeneration == generation else { return }
-
-        remoteProfiles = mergedProfiles(cached: remoteProfiles, remote: profiles)
-        isSearchingRelays = false
-        remoteSearchRequest = nil
-
-        if !mode.isExactPublicKey {
-          refreshProfileResults(for: query)
-        }
-      }
-    }
-  }
-
-  private func beginNIP05Lookup(query: String, generation: UUID) {
-    guard NIP05.parse(ProfileSearchText.normalizedQuery(query)) != nil else { return }
-
-    nip05LookupTask = Task {
-      guard let resolvedProfile = await ProfileSearchText.resolvedNIP05Profile(for: query),
-        !Task.isCancelled
-      else {
-        return
-      }
-
-      await MainActor.run {
-        guard searchGeneration == generation else { return }
-        remoteProfiles = mergedProfiles(cached: remoteProfiles, remote: [resolvedProfile])
-        refreshProfileResults(for: ProfileSearchText.normalizedQuery(query))
-
-        let repository = NostrProfileSearchRepository(nostrData: nostrData)
-        nip05MetadataRequest = repository.search(
-          mode: .publicKey(resolvedProfile.publicKey),
-          limit: 1
-        ) { profiles in
-          Task { @MainActor in
-            guard searchGeneration == generation else { return }
-            remoteProfiles = mergedProfiles(
-              cached: remoteProfiles,
-              remote: profiles.isEmpty ? [resolvedProfile] : profiles
-            )
-            nip05MetadataRequest = nil
-            refreshProfileResults(for: ProfileSearchText.normalizedQuery(query))
-          }
-        }
-      }
-    }
   }
 
   private func refreshSuggestions() {
-    let profiles = fetchProfiles(limit: 220)
+    let profiles = ProfileSearchController.cachedProfiles(limit: 220, in: modelContext)
     suggestions = Array(
-      scoreProfiles(profiles, query: "")
+      ProfileSearchController.rank(profiles, query: "", context: peopleSearchContext)
         .filter { !Self.recommendedPublicKeys.contains($0.publicKey) }
         .prefix(18)
     )
@@ -424,274 +387,8 @@ struct SearchView: View {
     }
   }
 
-  private func scoreProfiles(
-    _ profiles: [ProfileSearchProfile],
-    query: String,
-    remotePublicKeys: Set<String> = []
-  ) -> [ProfileSearchResult] {
-    let activePublicKey = activePublicKey
-    let interactionScores = fetchInteractionScores(activePublicKey: activePublicKey)
-    let watcherTerms = fetchWatcherTerms(activePublicKey: activePublicKey)
-    let postSignals = fetchPostSignals(watcherTerms: watcherTerms)
-    let followingPublicKeys = fetchFollowingPublicKeys(activePublicKey: activePublicKey)
-
-    return profiles
-      .compactMap { profile -> ProfileSearchResult? in
-        guard profile.publicKey != activePublicKey else { return nil }
-        guard !contentSafety.isBlocked(profile.publicKey) else { return nil }
-
-        let npub = bech32_pubkey(profile.publicKey) ?? profile.publicKey
-        let searchableText = [
-          profile.name,
-          profile.about,
-          profile.nip05,
-          profile.publicKey,
-          npub,
-          postSignals.profileText[profile.publicKey] ?? "",
-        ]
-        .joined(separator: " ")
-        .lowercased()
-
-        let isRemoteResult = remotePublicKeys.contains(profile.publicKey)
-        guard query.isEmpty || searchableText.contains(query) || isRemoteResult else { return nil }
-
-        var score = 0
-        var reasons: [String] = []
-
-        if !query.isEmpty {
-          if profile.name.lowercased().contains(query) {
-            score += 80
-            reasons.append("Name")
-          }
-          if profile.nip05.lowercased().contains(query) {
-            score += 100
-            reasons.append("NIP-05")
-          }
-          if npub.lowercased().contains(query) || profile.publicKey.lowercased().contains(query) {
-            score += 70
-            reasons.append("Public Key")
-          }
-          if profile.about.lowercased().contains(query) {
-            score += 45
-            reasons.append("Bio")
-          }
-          if (postSignals.profileText[profile.publicKey] ?? "").lowercased().contains(query) {
-            score += 35
-            reasons.append("Posts")
-          }
-        }
-
-        let interactionScore = interactionScores[profile.publicKey, default: 0]
-        if interactionScore > 0 {
-          score += 40 + min(interactionScore, 40)
-          reasons.append("Interaction")
-        }
-
-        let likeScore = postSignals.likeScores[profile.publicKey, default: 0]
-        if likeScore > 0 {
-          score += min(likeScore, 50)
-          reasons.append("Liked Posts")
-        }
-
-        if followingPublicKeys.contains(profile.publicKey) {
-          score += 30
-          reasons.append("Following")
-        }
-
-        if postSignals.watcherMatches.contains(profile.publicKey) {
-          score += 25
-          reasons.append("My Verse")
-        }
-
-        if isRemoteResult {
-          score += 20
-        }
-
-        if profile.createdAt > .distantPast {
-          score += 4
-        }
-
-        guard !query.isEmpty || score > 0 || profile.hasMetadata else { return nil }
-
-        return ProfileSearchResult(
-          publicKey: profile.publicKey,
-          profile: profile,
-          score: score,
-          reason: reasons.first
-            ?? (isRemoteResult ? "Search" : (profile.hasMetadata ? "Cached" : "Profile"))
-        )
-      }
-      .sorted { lhs, rhs in
-        if lhs.score == rhs.score {
-          return profileSortTitle(lhs.profile, publicKey: lhs.publicKey)
-            .localizedCaseInsensitiveCompare(
-              profileSortTitle(rhs.profile, publicKey: rhs.publicKey)
-            ) == .orderedAscending
-        }
-
-        return lhs.score > rhs.score
-      }
-  }
-
-  private func fetchProfiles(limit: Int) -> [ProfileSearchProfile] {
-    var descriptor = FetchDescriptor<RUserProfile>(
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    descriptor.fetchLimit = limit
-    return ((try? modelContext.fetch(descriptor)) ?? [])
-      .compactMap(ProfileSearchProfile.init(cachedProfile:))
-  }
-
-  private func mergedProfiles(
-    cached: [ProfileSearchProfile],
-    remote: [ProfileSearchProfile]
-  ) -> [ProfileSearchProfile] {
-    var profilesByPublicKey = Dictionary(uniqueKeysWithValues: cached.map { ($0.publicKey, $0) })
-
-    for profile in remote {
-      if let existing = profilesByPublicKey[profile.publicKey],
-        existing.createdAt > profile.createdAt
-      {
-        continue
-      }
-      profilesByPublicKey[profile.publicKey] = profile
-    }
-
-    return Array(profilesByPublicKey.values)
-  }
-
-  private func fetchInteractionScores(activePublicKey: String?) -> [String: Int] {
-    guard let activePublicKey else { return [:] }
-
-    var scores: [String: Int] = [:]
-
-    var messageDescriptor = FetchDescriptor<RDirectMessage>(
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    messageDescriptor.fetchLimit = 160
-
-    for message in (try? modelContext.fetch(messageDescriptor)) ?? [] {
-      guard let peerPublicKey = message.peerPublicKey(for: activePublicKey) else { continue }
-      scores[peerPublicKey, default: 0] += 6
-    }
-
-    var reactionDescriptor = FetchDescriptor<RReaction>(
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    reactionDescriptor.fetchLimit = 240
-
-    for reaction in (try? modelContext.fetch(reactionDescriptor)) ?? [] {
-      if reaction.reactorPublicKey == activePublicKey {
-        scores[reaction.targetPublicKey, default: 0] += 4
-      } else if reaction.targetPublicKey == activePublicKey {
-        scores[reaction.reactorPublicKey, default: 0] += 5
-      }
-    }
-
-    var followDescriptor = FetchDescriptor<RFollowNotification>(
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    followDescriptor.fetchLimit = 120
-
-    for notification in (try? modelContext.fetch(followDescriptor)) ?? []
-      where notification.targetPublicKey == activePublicKey
-    {
-      scores[notification.followerPublicKey, default: 0] += 5
-    }
-
-    return scores
-  }
-
-  private struct PostSignals {
-    var likeScores: [String: Int] = [:]
-    var watcherMatches = Set<String>()
-    var profileText: [String: String] = [:]
-  }
-
-  private func fetchPostSignals(watcherTerms: [String]) -> PostSignals {
-    var noteDescriptor = FetchDescriptor<RTextNote>(
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    noteDescriptor.fetchLimit = 220
-    let notes = (try? modelContext.fetch(noteDescriptor)) ?? []
-
-    var likeScoresByEventID: [String: Int] = [:]
-    var reactionDescriptor = FetchDescriptor<RReaction>(
-      sortBy: [SortDescriptor(\.createdAt, order: .reverse)]
-    )
-    reactionDescriptor.fetchLimit = 600
-
-    for reaction in (try? modelContext.fetch(reactionDescriptor)) ?? [] where reaction.isLike {
-      likeScoresByEventID[reaction.reactedEventId, default: 0] += 1
-    }
-
-    var signals = PostSignals()
-
-    for note in notes where TextNoteFeedPolicy.accepts(content: note.content) {
-      signals.likeScores[note.publicKey, default: 0] += likeScoresByEventID[note.eventId, default: 0]
-
-      let normalizedContent = note.content.lowercased()
-      if watcherTerms.contains(where: { normalizedContent.contains($0) }) {
-        signals.watcherMatches.insert(note.publicKey)
-      }
-
-      if signals.profileText[note.publicKey, default: ""].count < 2_000 {
-        signals.profileText[note.publicKey, default: ""].append(" \(normalizedContent)")
-      }
-    }
-
-    return signals
-  }
-
-  private func fetchWatcherTerms(activePublicKey: String?) -> [String] {
-    guard let activePublicKey else { return [] }
-
-    let ownerPublicKey = activePublicKey
-    let descriptor = FetchDescriptor<VerseWatcher>(
-      predicate: #Predicate { $0.ownerPublicKey == ownerPublicKey && $0.isEnabled }
-    )
-
-    let watchers = (try? modelContext.fetch(descriptor)) ?? []
-    return watchers.flatMap(\.terms)
-  }
-
-  private func fetchFollowingPublicKeys(activePublicKey: String?) -> Set<String> {
-    guard let activePublicKey else { return [] }
-
-    let ownerPublicKey = activePublicKey
-    var descriptor = FetchDescriptor<RContactList>(
-      predicate: #Predicate { $0.publicKey == ownerPublicKey }
-    )
-    descriptor.fetchLimit = 1
-
-    guard let contactList = try? modelContext.fetch(descriptor).first else {
-      return []
-    }
-
-    return Set(contactList.effectiveFollowingPublicKeys)
-  }
-
   private func profile(for publicKey: String) -> ProfileSearchProfile? {
-    let remoteProfile = remoteProfiles.first { $0.publicKey == publicKey }
-    var descriptor = FetchDescriptor<RUserProfile>(
-      predicate: #Predicate { $0.publicKey == publicKey }
-    )
-    descriptor.fetchLimit = 1
-
-    let cachedProfile = (try? modelContext.fetch(descriptor).first)
-      .flatMap(ProfileSearchProfile.init(cachedProfile:))
-
-    guard let remoteProfile else { return cachedProfile }
-    guard let cachedProfile else { return remoteProfile }
-    return remoteProfile.createdAt >= cachedProfile.createdAt ? remoteProfile : cachedProfile
-  }
-
-  private func profileSortTitle(_ profile: ProfileSearchProfile?, publicKey: String) -> String {
-    if let name = profile?.name, name.isValidName() {
-      return name
-    }
-
-    return bech32_pubkey(publicKey) ?? publicKey
+    peopleSearch.profile(for: publicKey, in: modelContext)
   }
 
   private static let recommendedAccounts = [
@@ -712,14 +409,6 @@ private struct RecommendedAccount: Identifiable {
   var id: String { publicKey }
   let publicKey: String
   let fallbackName: String
-}
-
-private struct ProfileSearchResult: Identifiable {
-  var id: String { publicKey }
-  let publicKey: String
-  let profile: ProfileSearchProfile?
-  let score: Int
-  let reason: String
 }
 
 private struct SearchProfileRow: View {
@@ -792,7 +481,7 @@ private struct SearchProfileRow: View {
   }
 }
 
-private struct SearchEmptyState: View {
+struct SearchEmptyState: View {
   let systemImage: String
   let title: String
   let message: String
@@ -821,6 +510,7 @@ struct SearchView_Previews: PreviewProvider {
   static var previews: some View {
     NavigationStack {
       SearchView()
+        .environmentObject(Coordinator())
         .environmentObject(KeyManager())
         .environmentObject(ContentSafetyStore())
         .environmentObject(NostrData.shared.initPreview())

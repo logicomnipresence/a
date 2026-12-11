@@ -234,17 +234,25 @@ class EfimerousManager: ObservableObject {
 
   @Published var messages: [EphemeralMessage] = []
 
+  /// How long a message stays: two seconds, and more for a longer sentence so
+  /// it can be read, up to five.
+  static func visibleDuration(for message: String) -> TimeInterval {
+    min(5, max(visibleDuration, Double(message.count) * 0.06))
+  }
+
   func showMessage(_ message: String) {
     let ephemeralMessage = EphemeralMessage(content: message)
 
     DispatchQueue.main.async {
+      // Repeating an action does not stack the same message.
+      guard !self.messages.contains(where: { $0.content == message }) else { return }
       withAnimation(Self.animation) {
         self.messages.append(ephemeralMessage)
       }
       AccessibilityNotification.Announcement(message).post()
     }
 
-    DispatchQueue.main.asyncAfter(deadline: .now() + Self.visibleDuration) {
+    DispatchQueue.main.asyncAfter(deadline: .now() + Self.visibleDuration(for: message)) {
       withAnimation(Self.animation) {
         self.messages.removeAll { $0.id == ephemeralMessage.id }
       }

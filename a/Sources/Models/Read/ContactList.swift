@@ -658,13 +658,176 @@ class VerseWatcher {
       .uniqued()
   }
 
-  var summaryText: String {
-    let users = publicKeys
-      .prefix(2)
-      .map { bech32_pubkey($0)?.accordionString(index: 8) ?? $0.accordionString(index: 8) }
-    let tags = hashtags.prefix(3).map { "#\($0)" }
-    let summary = (users + tags).joined(separator: " ")
-    return summary.isEmpty ? "No filters" : summary
+  /// What the watcher's row shows: its first hashtags and people in the
+  /// order they were written, and how many are left out. Only hashtags and
+  /// people filter My Verse, so words without `#` are not shown as if they did.
+  var summary: Summary {
+    Summary(terms: terms)
+  }
+
+  struct Summary: Equatable {
+    enum Item: Equatable {
+      case hashtag(String)
+      case person(publicKey: String)
+    }
+
+    static let itemLimit = 3
+
+    let shownItems: [Item]
+    let moreCount: Int
+
+    init(items: [Item]) {
+      shownItems = Array(items.prefix(Self.itemLimit))
+      moreCount = max(0, items.count - Self.itemLimit)
+    }
+
+    init(terms: [String]) {
+      var items: [Item] = []
+      for term in terms {
+        let item: Item
+        if let publicKey = VerseWatcher.normalizedPublicKey(term) {
+          item = .person(publicKey: publicKey)
+        } else if term.hasPrefix("#") {
+          let hashtag = String(term.drop(while: { $0 == "#" }))
+          guard !hashtag.isEmpty else { continue }
+          item = .hashtag(hashtag)
+        } else {
+          continue
+        }
+        if !items.contains(item) {
+          items.append(item)
+        }
+      }
+      self.init(items: items)
+    }
+
+    var isEmpty: Bool { shownItems.isEmpty }
+
+    var moreText: String? {
+      moreCount > 0 ? "+\(moreCount) more" : nil
+    }
+
+    /// "#bitcoin" or "@name"; a person without a usable name shows a short npub.
+    static func text(for item: Item, name: (String) -> String?) -> String {
+      switch item {
+      case .hashtag(let hashtag):
+        return "#\(hashtag)"
+      case .person(let publicKey):
+        if let name = name(publicKey)?.trimmingCharacters(in: .whitespacesAndNewlines),
+          name.isValidName()
+        {
+          return "@\(name)"
+        }
+        return (bech32_pubkey(publicKey) ?? publicKey).accordionString(index: 8)
+      }
+    }
+
+    /// "#bitcoin @fer #nostr +2 more"
+    func plainText(name: (String) -> String? = { _ in nil }) -> String {
+      guard !isEmpty else { return "No filters" }
+      let items = shownItems.map { Self.text(for: $0, name: name) }
+      return (items + [moreText].compactMap { $0 }).joined(separator: " ")
+    }
+  }
+
+  /// The word at the caret while typing filters: a person's name, or a
+  /// hashtag. Choosing a suggestion replaces it with the npub or the hashtag.
+  struct TermQuery: Equatable {
+    enum Kind: Equatable {
+      case person
+      case hashtag
+    }
+
+    let kind: Kind
+    let range: Range<String.Index>
+    /// The typed text without its leading `@` or `#`.
+    let text: String
+  }
+
+  static let personQueryMinimumLength = 2
+
+  /// Each term of the filters with where it is (UTF-16), in order.
+  static func termTokens(in text: String) -> [(range: NSRange, token: String)] {
+    var tokens: [(range: NSRange, token: String)] = []
+    var start: String.Index?
+    var index = text.startIndex
+    while index <= text.endIndex {
+      let isSeparator = index == text.endIndex || isTermSeparator(text[index])
+      if isSeparator {
+        if let tokenStart = start {
+          tokens.append((NSRange(tokenStart..<index, in: text), String(text[tokenStart..<index])))
+          start = nil
+        }
+      } else if start == nil {
+        start = index
+      }
+      guard index < text.endIndex else { break }
+      index = text.index(after: index)
+    }
+    return tokens
+  }
+
+  /// People (npub or hex key) in the filters: the field draws them as pills.
+  static func personRanges(in text: String) -> [NSRange] {
+    termTokens(in: text)
+      .filter { normalizedPublicKey($0.token) != nil }
+      .map(\.range)
+  }
+
+  /// Hashtags in the filters: the field draws them in the tint color.
+  static func hashtagRanges(in text: String) -> [NSRange] {
+    termTokens(in: text)
+      .filter { $0.token.hasPrefix("#") && $0.token.count > 1 }
+      .map(\.range)
+  }
+
+  private static func isTermSeparator(_ character: Character) -> Bool {
+    character == "," || character.isWhitespace
+  }
+
+  static func termQuery(in text: String, caret: String.Index) -> TermQuery? {
+    guard caret >= text.startIndex, caret <= text.endIndex else { return nil }
+    if caret < text.endIndex, !isTermSeparator(text[caret]) { return nil }
+
+    var start = caret
+    while start > text.startIndex {
+      let previous = text.index(before: start)
+      if isTermSeparator(text[previous]) { break }
+      start = previous
+    }
+
+    let token = String(text[start..<caret])
+    if token.hasPrefix("#") {
+      // A bare `#` already offers the most used hashtags.
+      let hashtag = String(token.drop(while: { $0 == "#" }))
+      return TermQuery(kind: .hashtag, range: start..<caret, text: hashtag.lowercased())
+    }
+
+    let name = token.hasPrefix("@") ? String(token.dropFirst()) : token
+    guard name.count >= personQueryMinimumLength,
+      normalizedPublicKey(token) == nil,
+      !name.lowercased().hasPrefix("npub1")
+    else {
+      return nil
+    }
+    return TermQuery(kind: .person, range: start..<caret, text: name)
+  }
+
+  /// The filters with the typed word replaced by `term` and a space, and the
+  /// caret's offset after it.
+  static func replacing(
+    _ query: TermQuery,
+    in text: String,
+    with term: String
+  ) -> (text: String, caretOffset: Int) {
+    let followsSeparator = query.range.upperBound < text.endIndex
+      && isTermSeparator(text[query.range.upperBound])
+    let insertion = followsSeparator ? term : term + " "
+    var updated = text
+    updated.replaceSubrange(query.range, with: insertion)
+    let caretOffset = text.distance(from: text.startIndex, to: query.range.lowerBound)
+      + insertion.count + (followsSeparator ? 1 : 0)
+    return (updated, caretOffset)
   }
 
   static func defaultID(forPublicKey publicKey: String) -> String {
