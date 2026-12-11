@@ -266,7 +266,7 @@ struct VideoLikeTally: Equatable {
 @MainActor
 final class VideoLikeCounter: ObservableObject {
   static let chunkSize = 40
-  static let reactionLimitPerQuery = 500
+  nonisolated static let reactionLimitPerQuery = 500
 
   @Published private(set) var tally = VideoLikeTally()
   private var requestedIDs = Set<String>()
@@ -321,7 +321,8 @@ final class VideoLikeCounter: ObservableObject {
     self.tally = tally
   }
 
-  static func filterJSON(eventIDs: [String]) -> String? {
+  /// Pure, so it is usable from any context (tests included).
+  nonisolated static func filterJSON(eventIDs: [String]) -> String? {
     let object: [String: Any] = [
       "kinds": [7],
       "#e": eventIDs,
