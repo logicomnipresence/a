@@ -747,6 +747,7 @@ final class HomeFeedBackpressureTests: XCTestCase {
     XCTAssertEqual(item.kind, .follow)
     XCTAssertEqual(item.id, "follow:event")
     XCTAssertEqual(item.route, .profile(publicKey: follower))
+    XCTAssertFalse(item.showsTime, "A contact list's time is not when the follow happened")
   }
 
   @MainActor

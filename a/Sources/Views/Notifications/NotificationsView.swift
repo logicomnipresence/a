@@ -672,10 +672,12 @@ private struct ActivityNotificationRow: View {
             .font(.body.weight(.semibold))
             .lineLimit(1)
 
-          Text(dateLabel)
-            .font(.subheadline)
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
+          if item.showsTime {
+            Text(dateLabel)
+              .font(.subheadline)
+              .foregroundStyle(.secondary)
+              .lineLimit(1)
+          }
         }
 
         Text(item.context)
