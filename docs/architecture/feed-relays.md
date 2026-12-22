@@ -45,6 +45,15 @@ control their own copies.
 - Empty completed pages are successful `upToDate` results, not failures.
 - A feed relay page that times out or is refused may contribute verified items.
   It supplies neither an exhausted result nor a cursor for that source.
+  The author outbox applies this per write relay: a relay that refused the
+  request or whose connection failed leaves the cursor of the relays that
+  answered in place, because a write-only relay refuses every read. A write
+  relay that timed out keeps the outbox page without a cursor. A write relay
+  that closes the request with NIP-01's `restricted:` never serves reads, so
+  once another write relay answered it no longer keeps the history open.
+- A profile's Reposts filter is its own scope: the store and every relay are
+  asked for kinds 6 and 16 only, with their own rows and cursor. The other
+  profile filters share one scope and select from its loaded posts.
 
 ## Relay connections
 
@@ -340,6 +349,12 @@ protection is enabled.
 
 - Advancing a cursor must not create gaps across relays with different latency.
 - Deduplication is by stable event identity and does not change cursor coverage.
+- A relay that holds few of the requested posts answers with much older ones.
+  When an older page finishes, rows streamed from below its oldest row are
+  withdrawn and return with the page that covers them. They never become the
+  tail or the cursor that the next page starts from.
+- An older page that finishes adds to the rows already waiting to be shown. It
+  never replaces them: the first page can finish during the same request.
 - Older pages that add no visible rows may advance automatically only with a
   strictly earlier cursor and within the current load's boundary budget. At
   the budget limit, the footer lets the reader continue. A request that
@@ -484,6 +499,10 @@ protection is enabled.
 - A profile's follower scan reports the accounts that follow it without
   producing an Activity row or a foreground notification.
 - A slow relay responds after a fast relay without losing intermediate events.
+- A profile whose NIP-65 list names a write-only relay still pages down to its
+  older reposts; when none of its relays answers, the reader can retry.
+- Choosing Reposts on a profile shows a repost that lies below hundreds of
+  notes on its first page, without paging through the notes.
 - More relay URLs than the concurrency limit still cover every author.
 - Crew reach uses an inline single-selection picker. The status rows and
   Recalculate Now button stay in order during a refresh. A pending snapshot

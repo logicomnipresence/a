@@ -1100,6 +1100,13 @@ enum PublishedRelayListHarvester {
 struct NostrOneShotResult {
   let outcome: SourceOutcome
   let events: [Event]
+  /// The relay refused with NIP-01's `restricted:`, so asking again gives the
+  /// same answer. A write-only relay refuses every read this way.
+  var deniesReads = false
+
+  static func deniesReads(closedMessage values: [String]) -> Bool {
+    values.count > 2 && values[2].lowercased().hasPrefix("restricted:")
+  }
 
   /// The relay finished its answer (EOSE).
   var didComplete: Bool { outcome == .answered }
@@ -1181,6 +1188,7 @@ private final class NostrOneShotRequest: @unchecked Sendable {
   private var socket: RelaySocket?
   private var eventsByID: [String: Event] = [:]
   private var finishedOutcome: SourceOutcome?
+  private var deniesReads = false
 
   init(
     requestMessage: String,
@@ -1257,6 +1265,7 @@ private final class NostrOneShotRequest: @unchecked Sendable {
         if values.count >= 2, values[1] == subscriptionID, values[0] == "EOSE" {
           finish(.answered)
         } else if values.count >= 2, values[1] == subscriptionID, values[0] == "CLOSED" {
+          deniesReads = NostrOneShotResult.deniesReads(closedMessage: values)
           finish(.refused)
         }
       case .notice:
@@ -1274,7 +1283,9 @@ private final class NostrOneShotRequest: @unchecked Sendable {
     socket?.close()
     socket = nil
     continuation?.resume(
-      returning: NostrOneShotResult(outcome: outcome, events: Array(eventsByID.values))
+      returning: NostrOneShotResult(
+        outcome: outcome, events: Array(eventsByID.values), deniesReads: deniesReads
+      )
     )
     continuation = nil
   }
@@ -1472,6 +1483,9 @@ final class CrewRelayCooldown: @unchecked Sendable {
 /// Crew always routes this way (its documented exception); a profile does only
 /// when External Relay Reads allows it.
 enum AuthorOutboxFeed {
+  /// One REQ against one write relay. Tests answer it without a network.
+  typealias RelayQuery = @Sendable (EventFilter, URL) async -> NostrOneShotResult
+
   static let maximumRelayConnections = 8
   static let maximumWriteRelaysPerAuthor = 4
   static let maximumAuthorsPerQuery = 160
@@ -1489,7 +1503,7 @@ enum AuthorOutboxFeed {
     switch scope {
     case .crew(let pubkeys):
       authors = pubkeys
-    case .profile(let pubkey):
+    case .profile(let pubkey, _):
       guard allowsExternalRelayReads else { return [] }
       authors = [pubkey]
     case .global, .verse:
@@ -1544,7 +1558,8 @@ enum AuthorOutboxFeed {
     discoveryRelayURLs: [URL],
     excludingRelayURLs: [URL],
     modelContainer: ModelContainer,
-    onItems: (@MainActor @Sendable ([FeedItem]) -> Void)? = nil
+    onItems: (@MainActor @Sendable ([FeedItem]) -> Void)? = nil,
+    query: RelayQuery? = nil
   ) async -> FeedPage<FeedItem> {
     let authors = authors(for: scope, allowsExternalRelayReads: allowsExternalRelayReads)
     guard !authors.isEmpty else {
@@ -1593,6 +1608,15 @@ enum AuthorOutboxFeed {
     let timestamp = until.map(Timestamp.init(date:))
     let useCooldown: Bool
     if case .crew = scope { useCooldown = until == nil } else { useCooldown = false }
+    let query = query ?? { filter, relayURL in
+      if useCooldown {
+        await CrewRelayCooldown.shared.events(
+          matching: filter, from: relayURL, for: .posts, timeout: requestTimeout
+        )
+      } else {
+        await NostrOneShotQuery.events(matching: filter, from: relayURL, timeout: requestTimeout)
+      }
+    }
     let result = await withTaskGroup(of: RelayPageResult.self) { group in
       var pendingGroups = groups.makeIterator()
       for _ in 0..<min(maximumRelayConnections, groups.count) {
@@ -1600,15 +1624,15 @@ enum AuthorOutboxFeed {
         group.addTask {
           await fetchItems(
             for: relayGroup, until: timestamp, limit: limit,
-            includeReplies: scope.includesReplies, useCooldown: useCooldown
+            includeReplies: scope.includesReplies, eventKinds: scope.requestedEventKinds, query: query
           )
         }
       }
 
       var itemsByID: [String: FeedItem] = [:]
-      var answered = true
+      var coverage = PageCoverage()
       while let page = await group.next() {
-        answered = answered && page.answered
+        coverage.merge(page.coverage)
         for item in page.items { itemsByID[item.id] = item }
         if let onItems {
           let matching = page.items.filter { scope.textNoteFeedScope.matches($0) }
@@ -1620,12 +1644,13 @@ enum AuthorOutboxFeed {
           group.addTask {
             await fetchItems(
               for: relayGroup, until: timestamp, limit: limit,
-              includeReplies: scope.includesReplies, useCooldown: useCooldown
+              includeReplies: scope.includesReplies, eventKinds: scope.requestedEventKinds, query: query
             )
           }
         }
       }
-      return RelayPageResult(items: Array(itemsByID.values), answered: answered && !Task.isCancelled)
+      if Task.isCancelled { coverage.add(.cancelled) }
+      return RelayPageResult(items: Array(itemsByID.values), coverage: coverage)
     }
 
     let items = result.items
@@ -1635,18 +1660,63 @@ enum AuthorOutboxFeed {
         return $0.createdAtTimestamp > $1.createdAtTimestamp
       }
     let pageItems = Array(items.prefix(limit))
-    let cursor = result.answered ? pageItems.last.map {
-      FeedCursor(until: max(0, $0.createdAtTimestamp - 1))
-    } : nil
+    let coverage = result.coverage
+    // Never move past what an answering relay covered, nor past rows the
+    // limit left out.
+    let oldestCovered = coverage.oldestAnswered.flatMap { oldest in
+      pageItems.last.map { items.count > limit ? max(oldest, $0.createdAtTimestamp) : oldest }
+    }
+    let cursor = coverage.isPending ? nil : oldestCovered.map { FeedCursor(until: max(0, $0 - 1)) }
     return FeedPage(
-      items: pageItems, cursor: cursor, exhausted: result.answered && items.isEmpty,
-      hasUnansweredSources: !result.answered
+      items: pageItems, cursor: cursor, exhausted: !coverage.hasUnanswered && items.isEmpty,
+      hasUnansweredSources: coverage.hasUnanswered
     )
   }
 
   private struct RelayPageResult: Sendable {
     let items: [FeedItem]
-    let answered: Bool
+    let coverage: PageCoverage
+  }
+
+  /// How much of a page its relays covered. A relay that refused the request
+  /// or whose connection failed supplies no cursor of its own, but does not
+  /// take away the cursor of the relays that answered: a write-only relay in
+  /// an author's NIP-65 list refuses every read. One that timed out may still
+  /// hold posts of this page, so the page is asked again. A relay that denies
+  /// reads is left out once another relay answered: it never will, so it must
+  /// not keep the end of the history open.
+  private struct PageCoverage: Sendable {
+    private var hasAnswer = false
+    private var hasDeniedReads = false
+    private var hasFailure = false
+    var hasUnanswered: Bool { hasFailure || (hasDeniedReads && !hasAnswer) }
+    private(set) var isPending = false
+    /// The oldest item from a relay that finished its answer.
+    private(set) var oldestAnswered: Int64?
+
+    mutating func add(_ outcome: SourceOutcome, items: [FeedItem] = [], deniesReads: Bool = false) {
+      switch outcome {
+      case .answered:
+        hasAnswer = true
+        let oldest = items.map(\.createdAtTimestamp).min()
+        oldestAnswered = [oldestAnswered, oldest].compactMap { $0 }.min()
+      case .refused where deniesReads:
+        hasDeniedReads = true
+      case .refused, .failed:
+        hasFailure = true
+      case .timedOut, .deferred, .cancelled:
+        hasFailure = true
+        isPending = true
+      }
+    }
+
+    mutating func merge(_ other: PageCoverage) {
+      hasAnswer = hasAnswer || other.hasAnswer
+      hasDeniedReads = hasDeniedReads || other.hasDeniedReads
+      hasFailure = hasFailure || other.hasFailure
+      isPending = isPending || other.isPending
+      oldestAnswered = [oldestAnswered, other.oldestAnswered].compactMap { $0 }.min()
+    }
   }
 
   private static func fetchItems(
@@ -1654,37 +1724,32 @@ enum AuthorOutboxFeed {
     until timestamp: Timestamp?,
     limit: Int,
     includeReplies: Bool,
-    useCooldown: Bool
+    eventKinds: [EventKind]?,
+    query: RelayQuery
   ) async -> RelayPageResult {
     var itemsByID: [String: FeedItem] = [:]
-    var answered = true
+    var coverage = PageCoverage()
     for authors in authorChunks(relayGroup.authors) {
       if Task.isCancelled {
-        answered = false
+        coverage.add(.cancelled)
         break
       }
       let filter = EventFilter(
         authors: authors,
-        eventKinds: includeReplies ? TextNoteFeedPolicy.eventKinds : TextNoteFeedPolicy.homeEventKinds,
+        eventKinds: eventKinds
+          ?? (includeReplies ? TextNoteFeedPolicy.eventKinds : TextNoteFeedPolicy.homeEventKinds),
         until: timestamp,
         limit: limit
       )
-      let result = if useCooldown {
-        await CrewRelayCooldown.shared.events(
-          matching: filter, from: relayGroup.relayURL, for: .posts, timeout: requestTimeout
-        )
-      } else {
-        await NostrOneShotQuery.events(matching: filter, from: relayGroup.relayURL, timeout: requestTimeout)
-      }
-      answered = answered && result.didComplete
+      let result = await query(filter, relayGroup.relayURL)
       let expectedAuthors = Set(authors)
-      for event in result.events where expectedAuthors.contains(event.publicKey.lowercased()) {
-        if let item = FeedItem(networkEvent: event, includeReplies: includeReplies) {
-          itemsByID[item.id] = item
-        }
-      }
+      let items = result.events
+        .filter { expectedAuthors.contains($0.publicKey.lowercased()) }
+        .compactMap { FeedItem(networkEvent: $0, includeReplies: includeReplies) }
+      coverage.add(result.outcome, items: items, deniesReads: result.deniesReads)
+      for item in items { itemsByID[item.id] = item }
     }
-    return RelayPageResult(items: Array(itemsByID.values), answered: answered)
+    return RelayPageResult(items: Array(itemsByID.values), coverage: coverage)
   }
 
   @MainActor

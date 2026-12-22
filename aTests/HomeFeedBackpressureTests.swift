@@ -118,6 +118,202 @@ final class HomeFeedBackpressureTests: XCTestCase {
     XCTAssertEqual(groups[1].authors, [alice])
   }
 
+  /// A profile whose write relays are two readable relays and one that
+  /// refuses every REQ, with ten notes above its only repost.
+  @MainActor
+  private func outboxPage(
+    filter profileFilter: ProfileFeedFilter = .all,
+    until: Date? = nil,
+    limit: Int = 5,
+    outcomes: [String: SourceOutcome],
+    deniesReads: Bool = false
+  ) async throws -> (page: FeedPage<FeedItem>, events: [Event]) {
+    let privateKey = String(repeating: "1", count: 64)
+    let now = Date(timeIntervalSince1970: 1_790_000_000)
+    let notes = try (0..<10).map {
+      try storedNote(by: privateKey, content: "Note \($0)", at: now.addingTimeInterval(-Double($0) * 60))
+    }
+    // The original is neither embedded nor stored anywhere.
+    let repost = try NostrEventFactory.signedEvent(
+      privateKeyHex: privateKey, kind: .custom(6),
+      tags: [EventTag(id: "e", otherInformation: String(repeating: "f", count: 64))], content: "",
+      createdAt: Timestamp(date: now.addingTimeInterval(-600))
+    )
+    let events = notes + [repost]
+    let container = try ModelContainer(
+      for: RPublishedRelayObservation.self,
+      configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+    )
+    let author = repost.publicKey
+    try PublishedRelayListStore.persist(
+      [
+        PublishedRelayListEvent(
+          eventID: String(repeating: "e", count: 64), publicKey: author,
+          kind: PublishedRelayListPolicy.outboxKind, createdAt: now,
+          tags: try outcomes.keys.map {
+            PublishedRelayTag(url: try XCTUnwrap(URL(string: $0)), role: .write)
+          }
+        )
+      ],
+      in: ModelContext(container)
+    )
+    let page = await AuthorOutboxFeed.fetchPage(
+      scope: profileFilter.scope(publicKey: author), until: until, limit: limit,
+      allowsExternalRelayReads: true, discoveryRelayURLs: [], excludingRelayURLs: [],
+      modelContainer: container,
+      query: { filter, url in
+        let outcome = outcomes[url.absoluteString] ?? .failed
+        guard outcome == .answered else {
+          return NostrOneShotResult(outcome: outcome, events: [], deniesReads: deniesReads)
+        }
+        let kinds = filter.eventKinds?.map(\.integerValue) ?? []
+        let matching = events.filter { event in
+          kinds.contains(event.kind.integerValue)
+            && filter.until.map { event.createdAt.timestamp <= $0.timestamp } ?? true
+        }
+        return NostrOneShotResult(outcome: .answered, events: Array(matching.prefix(limit)))
+      }
+    )
+    return (page, events)
+  }
+
+  @MainActor
+  func testRefusingWriteRelayDoesNotStopProfilePagingBeforeOlderReposts() async throws {
+    for outcome in [SourceOutcome.refused, .failed] {
+      let outcomes = ["wss://readable.example": SourceOutcome.answered, "wss://write-only.example": outcome]
+      var until: Date?
+      var ids: [String] = []
+      var expected: [String] = []
+      for _ in 0..<3 {
+        let (page, events) = try await outboxPage(until: until, outcomes: outcomes)
+        expected = events.map(\.id)
+        ids += page.items.map(\.id)
+        XCTAssertFalse(page.exhausted)
+        XCTAssertTrue(page.hasUnansweredSources)
+        until = try XCTUnwrap(page.cursor, "The relay that answered must supply a cursor (\(outcome))").date
+      }
+      XCTAssertEqual(ids, expected, "The unresolved repost below the notes is reached")
+    }
+  }
+
+  @MainActor
+  func testRepostsTabAsksTheAuthorsRelaysOnlyForReposts() async throws {
+    let (page, events) = try await outboxPage(filter: .reposts, outcomes: ["wss://a.example": .answered])
+    XCTAssertEqual(page.items.map(\.id), [events.last?.id], "The first page reaches the repost below ten notes")
+  }
+
+  @MainActor
+  func testRepostsTabAsksConfiguredRelaysOnlyForReposts() throws {
+    let container = try ModelContainer(
+      for: RUserProfile.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+    )
+    let url = try XCTUnwrap(URL(string: "wss://relay.example.com"))
+    let relay = NostrRelay(
+      urlString: url.absoluteString,
+      modelContainer: container,
+      persistenceActor: RelayPersistenceActor(modelContainer: container),
+      zapReceiptValidator: ZapReceiptValidator(modelContainer: container),
+      eventIngester: RelayEventIngester(store: try makeStore()),
+      homeLiveAdmission: { _, _, _ in fatalError("No live events in this test") }
+    )
+    let socket = RecordingRelayConnection(url: url)
+    relay.connection = socket
+    relay.connected = true
+    defer { relay.disconnect() }
+
+    func requestedKinds(_ filter: ProfileFeedFilter) throws -> [[Int]] {
+      let scope = filter.scope(publicKey: String(repeating: "a", count: 64))
+      let sent = socket.sentMessages.count
+      relay.subscribeLatestFeedItems(
+        limit: 20, scope: scope.textNoteFeedScope, includeReplies: scope.includesReplies,
+        eventKinds: scope.requestedEventKinds, completion: { _ in }
+      )
+      relay.subscribeOlderFeedItems(
+        until: Date(), limit: 20, scope: scope.textNoteFeedScope, includeReplies: scope.includesReplies,
+        eventKinds: scope.requestedEventKinds, completion: { _ in }
+      )
+      return try socket.sentMessages[sent...].map { message in
+        let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(message.utf8)) as? [Any])
+        return try XCTUnwrap((fields.last as? [String: Any])?["kinds"] as? [Int])
+      }
+    }
+
+    XCTAssertEqual(try requestedKinds(.reposts), [[6, 16], [6, 16]])
+    XCTAssertEqual(
+      try requestedKinds(.all), [TextNoteFeedPolicy.rawEventKinds, TextNoteFeedPolicy.rawEventKinds]
+    )
+  }
+
+  /// Choosing Reposts shows a repost far below the profile's notes at once,
+  /// and coming back finds the other filters' posts and position as they were.
+  @MainActor
+  func testRepostsTabHasItsOwnRowsAndPagingPosition() async throws {
+    let store = try makeStore()
+    let privateKey = String(repeating: "1", count: 64)
+    let now = Date()
+    let notes = try (0..<60).map {
+      try storedNote(by: privateKey, content: "Note \($0)", at: now.addingTimeInterval(-Double($0) * 60))
+    }
+    let repost = try NostrEventFactory.signedEvent(
+      privateKeyHex: privateKey, kind: .custom(6),
+      tags: [EventTag(id: "e", otherInformation: String(repeating: "f", count: 64))], content: "",
+      createdAt: Timestamp(date: now.addingTimeInterval(-7200))
+    )
+    try await store.insert(notes + [repost])
+    let controller = HomeFeedController(
+      store: store, ingester: RelayEventIngester(store: store),
+      loadOlderPage: { _, _, _, _, _, _ in FeedPage(items: [], cursor: nil, exhausted: true) }
+    )
+    controller.configure(nostrData: .shared, allowsExternalRelayReads: false)
+    controller.setScope(ProfileFeedFilter.all.scope(publicKey: repost.publicKey), bootstrapImmediately: false)
+    await controller.restoreCachedPage()
+    let allRows = controller.visibleItems.map(\.id)
+    XCTAssertEqual(allRows, notes.prefix(12).map(\.id))
+
+    controller.setScope(ProfileFeedFilter.reposts.scope(publicKey: repost.publicKey), bootstrapImmediately: false)
+    await controller.restoreCachedPage()
+    XCTAssertEqual(controller.visibleItems.map(\.id), [repost.id])
+
+    controller.setScope(ProfileFeedFilter.mentions.scope(publicKey: repost.publicKey), bootstrapImmediately: false)
+    XCTAssertEqual(controller.visibleItems.map(\.id), allRows)
+  }
+
+  @MainActor
+  func testRelayThatDeniesReadsDoesNotKeepTheEndOfTheHistoryOpen() async throws {
+    XCTAssertTrue(NostrOneShotResult.deniesReads(
+      closedMessage: ["CLOSED", "id", "restricted: this relay does not accept REQs"]
+    ))
+    XCTAssertFalse(NostrOneShotResult.deniesReads(closedMessage: ["CLOSED", "id", "rate-limited: slow down"]))
+    XCTAssertFalse(NostrOneShotResult.deniesReads(closedMessage: ["CLOSED", "id"]))
+
+    let beforeHistory = Date(timeIntervalSince1970: 1_000_000)
+    let readable = ["wss://a.example": SourceOutcome.answered, "wss://b.example": .refused]
+    let end = try await outboxPage(until: beforeHistory, outcomes: readable, deniesReads: true).page
+    XCTAssertTrue(end.exhausted)
+    // Any other refusal may be temporary, and with no answer nothing is known.
+    let refused = try await outboxPage(until: beforeHistory, outcomes: readable).page
+    XCTAssertFalse(refused.exhausted)
+    let denied = try await outboxPage(outcomes: ["wss://b.example": .refused], deniesReads: true).page
+    XCTAssertFalse(denied.exhausted)
+    XCTAssertTrue(denied.hasUnansweredSources)
+  }
+
+  @MainActor
+  func testProfilePagingStaysAtTheSamePlaceWhenItsRelaysDoNotAnswer() async throws {
+    let unanswered: [[String: SourceOutcome]] = [
+      ["wss://a.example": .refused, "wss://b.example": .failed],
+      ["wss://a.example": .timedOut],
+      // A timeout is no answer: the slow relay may hold posts of this page.
+      ["wss://a.example": .answered, "wss://b.example": .timedOut],
+    ]
+    for outcomes in unanswered {
+      let (page, _) = try await outboxPage(outcomes: outcomes)
+      XCTAssertNil(page.cursor)
+      XCTAssertFalse(page.exhausted)
+      XCTAssertTrue(page.hasUnansweredSources)
+    }
+  }
+
   func testAuthorOutboxConnectionLimitDoesNotTruncateRelayCoverage() throws {
     let authors = (0..<12).map { index in
       String(format: "%064x", index + 1)
@@ -1132,6 +1328,115 @@ final class HomeFeedBackpressureTests: XCTestCase {
       controller.visibleItems.map(\.id),
       [initial.id, intermediate.id, firstOlder.id, tailOlder.id, lateOlder.id]
     )
+  }
+
+  /// Posts of one author, newest first, one minute apart.
+  private func history(_ count: Int) throws -> [FeedItem] {
+    let now = Date()
+    return try (0..<count).map { index in
+      let event = try storedNote(
+        by: String(repeating: "1", count: 64), content: "Post \(index)",
+        at: now.addingTimeInterval(TimeInterval(-60 * index)))
+      return try XCTUnwrap(FeedItem(networkEvent: event))
+    }
+  }
+
+  /// Pages through 61 posts while a relay that holds only post 50 answers the
+  /// first older request together with the relay that holds them all.
+  @MainActor
+  private func postsShownWithSparseRelay(settlesEarly: Bool) async throws -> (shown: [String], all: [String]) {
+    let posts = try history(61)
+    let sparse = posts[50]
+    let store = try makeStore()
+    let controller = HomeFeedController(
+      store: store,
+      ingester: RelayEventIngester(store: store),
+      streamingOlderPageLoader: { _, _, cursor, limit, _, _, onItems, onSettled in
+        let until = cursor?.until ?? .max
+        let rest = posts.filter { $0.createdAtTimestamp <= until }
+        if rest.contains(where: { $0.id == sparse.id }) { onItems([sparse]) }
+        let items = Array(rest.prefix(limit))
+        onItems(items)
+        if settlesEarly { onSettled() }
+        return FeedPage(
+          items: items, cursor: items.last.map { FeedCursor(until: $0.createdAtTimestamp - 1) },
+          exhausted: items.isEmpty)
+      },
+      loadLatestPage: { _, _, _, _, _, _ in
+        FeedPage(
+          items: Array(posts.prefix(12)),
+          cursor: FeedCursor(until: posts[11].createdAtTimestamp - 1), exhausted: false)
+      }
+    )
+    controller.configure(nostrData: .shared, allowsExternalRelayReads: false)
+    controller.setScope(.profile(pubkey: posts[0].pubkey), bootstrapImmediately: false)
+    _ = await controller.bootstrapLatestPage()
+    XCTAssertEqual(controller.visibleItems.count, 12)
+
+    for _ in 0..<20 where !controller.hasReachedOlderEnd {
+      controller.loadOlder()
+      while controller.isLoadingOlder || controller.isOlderNetworkRequestInFlight { await Task.yield() }
+    }
+    return (controller.visibleItems.map(\.id), posts.map(\.id))
+  }
+
+  @MainActor
+  func testRelayWithFewPostsDoesNotMakePagingSkipTheOnesInBetween() async throws {
+    let result = try await postsShownWithSparseRelay(settlesEarly: false)
+    XCTAssertEqual(result.shown, result.all)
+  }
+
+  @MainActor
+  func testRowsSettledFromARelayWithFewPostsDoNotMakePagingSkip() async throws {
+    let result = try await postsShownWithSparseRelay(settlesEarly: true)
+    XCTAssertEqual(result.shown, result.all)
+  }
+
+  @MainActor
+  func testOlderPageKeepsTheRowsTheFirstPageLeftWaiting() async throws {
+    let posts = try history(40)
+    let store = try makeStore()
+    let (hold, release) = AsyncStream.makeStream(of: Void.self)
+    let started = expectation(description: "Older page requested")
+    var olderCalls = 0
+    let controller = HomeFeedController(
+      store: store,
+      ingester: RelayEventIngester(store: store),
+      streamingOlderPageLoader: { _, _, cursor, limit, _, _, _, _ in
+        olderCalls += 1
+        if olderCalls == 1 {
+          started.fulfill()
+          for await _ in hold { break }
+        }
+        let until = cursor?.until ?? .max
+        let items = Array(posts.filter { $0.createdAtTimestamp <= until }.prefix(limit))
+        return FeedPage(
+          items: items, cursor: items.last.map { FeedCursor(until: $0.createdAtTimestamp - 1) },
+          exhausted: items.isEmpty)
+      },
+      loadLatestPage: { _, _, limit, _, _, _ in
+        FeedPage(
+          items: Array(posts.prefix(limit)),
+          cursor: FeedCursor(until: posts[limit - 1].createdAtTimestamp - 1), exhausted: false)
+      }
+    )
+    controller.configure(nostrData: .shared, allowsExternalRelayReads: false)
+    controller.setScope(.profile(pubkey: posts[0].pubkey), bootstrapImmediately: false)
+
+    // The list asks for older posts before the first page has finished.
+    controller.loadOlder()
+    await fulfillment(of: [started], timeout: 1)
+    _ = await controller.bootstrapLatestPage()
+    XCTAssertEqual(controller.visibleItems.count, 12)
+    release.yield()
+    release.finish()
+    while controller.isLoadingOlder || controller.isOlderNetworkRequestInFlight { await Task.yield() }
+
+    for _ in 0..<20 where !controller.hasReachedOlderEnd {
+      controller.loadOlder()
+      while controller.isLoadingOlder || controller.isOlderNetworkRequestInFlight { await Task.yield() }
+    }
+    XCTAssertEqual(controller.visibleItems.map(\.id), posts.map(\.id))
   }
 
   @MainActor
