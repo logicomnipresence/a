@@ -181,15 +181,29 @@ final class FeedStoreReaderTests: XCTestCase {
 
     XCTAssertNil(try repost([EventTag(id: "a", otherInformation: "30023:not-a-key:\(articleIdentifier)")]))
     XCTAssertNil(try repost([EventTag(id: "a", otherInformation: "30023:\(articleAuthor)")]))
-    XCTAssertNil(try repost([EventTag(id: "a", otherInformation: "30311:\(articleAuthor):live")]))
+    XCTAssertNil(try repost([EventTag(id: "a", otherInformation: "1:\(articleAuthor):not-addressable")]))
     XCTAssertNil(try repost(kind: 6, [EventTag(id: "a", otherInformation: articleCoordinate)]))
+
+    let liveCoordinate = "30311:\(articleAuthor):live"
+    let liveAddressOnly = try XCTUnwrap(try repost([
+      EventTag(id: "a", otherInformation: liveCoordinate, "wss://live.example"),
+    ]))
+    XCTAssertNil(liveAddressOnly.repostedArticle)
+    guard case .address(let liveAddress)? = liveAddressOnly.repostedAddress else {
+      return XCTFail("Expected a generic addressable repost")
+    }
+    XCTAssertEqual(liveAddress.coordinate, liveCoordinate)
+    XCTAssertEqual(liveAddress.relayHints, ["wss://live.example"])
+    XCTAssertEqual(liveAddressOnly.kind, 30311)
 
     let liveEvent = try XCTUnwrap(try repost([
       EventTag(id: "e", otherInformation: noteID),
-      EventTag(id: "a", otherInformation: "30311:\(articleAuthor):live"),
+      EventTag(id: "k", otherInformation: "30311"),
+      EventTag(id: "a", otherInformation: liveCoordinate),
     ]))
     XCTAssertNil(liveEvent.repostedArticle)
-    XCTAssertEqual(liveEvent.unresolvedRepostReference?.id, noteID)
+    XCTAssertEqual(liveEvent.repostedAddress, .address(NostrAddressReference(coordinate: liveCoordinate)!))
+    XCTAssertNil(liveEvent.unresolvedRepostReference)
 
     let mismatchedKind = try XCTUnwrap(try repost([
       EventTag(id: "e", otherInformation: noteID),
@@ -197,7 +211,16 @@ final class FeedStoreReaderTests: XCTestCase {
       EventTag(id: "a", otherInformation: articleCoordinate),
     ]))
     XCTAssertNil(mismatchedKind.repostedArticle)
+    XCTAssertNil(mismatchedKind.repostedAddress)
     XCTAssertEqual(mismatchedKind.unresolvedRepostReference?.kind, 1)
+
+    let mismatchedLiveKind = try XCTUnwrap(try repost([
+      EventTag(id: "e", otherInformation: noteID),
+      EventTag(id: "k", otherInformation: "1"),
+      EventTag(id: "a", otherInformation: liveCoordinate),
+    ]))
+    XCTAssertNil(mismatchedLiveKind.repostedAddress)
+    XCTAssertEqual(mismatchedLiveKind.unresolvedRepostReference?.kind, 1)
   }
 
   func testNoteRepostsDoNotBecomeArticleRows() throws {

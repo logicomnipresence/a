@@ -1782,7 +1782,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
   /// and applying it here made every quoted or answered reply read as "not found".
   static func lookedUpItems(_ events: [Event], eventID: String) -> [FeedItem] {
     events
-      .filter { $0.id == eventID && !$0.content.isEmpty }
+      .filter { $0.id == eventID }
       .compactMap { FeedItem(networkEvent: $0, includeReplies: true) ?? FeedItem(commentEvent: $0) }
   }
 
@@ -3049,9 +3049,8 @@ final class NostrRelay: NSObject, @unchecked Sendable {
         let isEventLookupEvent = lookupIndex != nil
         let pageScope = pageIndex.map { textNotePageSubs[$0].scope }
 
-        if let lookupIndex,
-          !event.content.isEmpty
-        {
+        // A note asked for by id is returned even when it has no text.
+        if let lookupIndex {
           eventLookupSubs[lookupIndex].receivedEvents.append(event)
         }
 

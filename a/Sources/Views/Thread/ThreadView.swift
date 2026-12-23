@@ -947,18 +947,14 @@ private enum ThreadItemPreviewText {
   static func authorName(
     for item: ThreadItem,
     profile: RUserProfile?,
-    isHidden: Bool,
-    fallbackToPublicKey: Bool = false
+    isHidden: Bool
   ) -> String {
     guard !isHidden else { return "Hidden note" }
     if let name = profile?.name, name.isValidName() {
       return name
     }
-    if fallbackToPublicKey {
-      return bech32_pubkey(item.publicKey)?.accordionString(index: 8)
-        ?? item.publicKey.accordionString(index: 8)
-    }
-    return "Anonymous"
+    return bech32_pubkey(item.publicKey)?.accordionString(index: 8)
+      ?? item.publicKey.accordionString(index: 8)
   }
 
   static func bodyText(
@@ -993,18 +989,10 @@ private enum ThreadItemPreviewText {
   }
 
   private static func fallbackMediaText(for item: ThreadItem) -> String {
-    switch item.typedContent {
-    case .picture(let post):
-      let title = post.title.trimmingCharacters(in: .whitespacesAndNewlines)
-      return title.isEmpty ? "Picture" : title
-    case .voiceMessage:
-      return "Voice message"
-    case .poll(let poll):
-      let question = poll.question.trimmingCharacters(in: .whitespacesAndNewlines)
-      return question.isEmpty ? "Poll" : question
-    case nil:
-      return "Media"
+    if let typedContent = item.typedContent {
+      return typedContent.summaryText
     }
+    return "Media"
   }
 }
 
@@ -1153,8 +1141,7 @@ private struct ThreadReplyComposerBar: View {
     let author = ThreadItemPreviewText.authorName(
       for: item,
       profile: authorProfile,
-      isHidden: isHidden,
-      fallbackToPublicKey: true
+      isHidden: isHidden
     )
     let snippet = ThreadItemPreviewText.bodyText(
       for: item,

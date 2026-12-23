@@ -155,7 +155,7 @@ struct SearchView: View {
   private var directEventSection: some View {
     switch pastedIdentifier {
     case .event(let reference)?:
-      Section("Open") {
+      Section {
         EventReferencePreview(
           reference: reference,
           sourceEventID: "",
@@ -170,7 +170,7 @@ struct SearchView: View {
         .listRowBackground(Color.clear)
       }
     case .address(let reference)?:
-      Section("Open") {
+      Section {
         Group {
           if reference.isArticle {
             ArticleReferencePreview(reference: reference)
@@ -190,7 +190,7 @@ struct SearchView: View {
   @ViewBuilder
   private var directProfileSection: some View {
     if let pastedPublicKey, !contentSafety.isBlocked(pastedPublicKey) {
-      Section("Open") {
+      Section {
         NavigationLink(value: AppNavigation.Route.profile(publicKey: pastedPublicKey)) {
           SearchProfileRow(
             publicKey: pastedPublicKey,

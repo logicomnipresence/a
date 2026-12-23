@@ -23,6 +23,8 @@ struct EmbeddedAuthorLabel: View {
   let publicKey: String
   let avatarSize: CGFloat
   var allowsExternalRelayReads: Bool = false
+  /// The header of an embed card: the name stands out and carries its badge.
+  var isProminent = false
 
   @EnvironmentObject private var nostrData: NostrData
   @Query private var profiles: [RUserProfile]
@@ -30,9 +32,11 @@ struct EmbeddedAuthorLabel: View {
   init(
     publicKey: String,
     avatarSize: CGFloat = EmbeddedAuthorLabel.defaultAvatarSize,
-    allowsExternalRelayReads: Bool = false
+    allowsExternalRelayReads: Bool = false,
+    isProminent: Bool = false
   ) {
     let key = publicKey.lowercased()
+    self.isProminent = isProminent
     self.publicKey = key
     self.avatarSize = avatarSize
     self.allowsExternalRelayReads = allowsExternalRelayReads
@@ -43,11 +47,20 @@ struct EmbeddedAuthorLabel: View {
 
   var body: some View {
     HStack(spacing: Self.avatarSpacing) {
-      AvatarView(publicKey: publicKey, url: profiles.first?.avatarUrl, size: avatarSize)
+      AvatarView(
+        publicKey: publicKey, url: profiles.first?.avatarUrl,
+        size: isProminent ? EmbedCardLayout.avatarSize : avatarSize
+      )
       Text(displayName)
-        .font(.footnote)
-        .foregroundStyle(.secondary)
+        .font(isProminent ? .subheadline.weight(.semibold) : .footnote)
+        .foregroundStyle(isProminent ? .primary : .secondary)
         .lineLimit(1)
+      if isProminent, profiles.first?.verifiedNIP05 != nil {
+        Image(systemName: "checkmark.seal.fill")
+          .font(.caption2.weight(.semibold))
+          .foregroundStyle(.tint)
+          .accessibilityLabel("Verified")
+      }
     }
     .task(id: "\(profiles.first?.hasFeedDisplayMetadata == true)|\(allowsExternalRelayReads)") {
       requestProfileIfNeeded()
@@ -139,6 +152,7 @@ struct ArticleReferencePreview: View {
 
   @EnvironmentObject private var nostrData: NostrData
   @EnvironmentObject private var keyManager: KeyManager
+  @EnvironmentObject private var navigation: AppNavigation
   @Environment(\.openURL) private var openURL
 
   @State private var phase: Phase
@@ -180,13 +194,14 @@ struct ArticleReferencePreview: View {
     case .loading:
       AddressableEmbedSkeleton(
         accessibilityLabel: "Loading article",
-        textSpacing: AddressableEmbedLayout.spacing
+        showsSummary: false
       )
     case .resolved(let article):
       ArticleCard(article: article) {
         EmbeddedAuthorLabel(
           publicKey: article.publicKey,
-          allowsExternalRelayReads: externalRelayReadsAreAllowed
+          allowsExternalRelayReads: externalRelayReadsAreAllowed,
+          isProminent: true
         )
       }
     case .externalRelayAuthorization(let relayURLs):
@@ -253,8 +268,8 @@ struct ArticleReferencePreview: View {
       authorizeExternalRelayRead()
     } else if let onOpenRepost {
       onOpenRepost()
-    } else if let url = reference.webURL {
-      openURL(url)
+    } else {
+      navigation.push(.article(.address(reference)))
     }
   }
 
@@ -270,13 +285,40 @@ struct ArticleReferencePreview: View {
   }
 }
 
+/// The article of a thread screen as the card the feed uses; the reader
+/// opens from it.
+struct ThreadArticleCard: View {
+  let address: NostrAddressReference
+  let article: NostrArticle
+
+  @EnvironmentObject private var navigation: AppNavigation
+  @EnvironmentObject private var keyManager: KeyManager
+
+  var body: some View {
+    Button {
+      navigation.push(.article(.address(address)))
+    } label: {
+      ArticleCard(article: article) {
+        EmbeddedAuthorLabel(
+          publicKey: article.publicKey,
+          allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads,
+          isProminent: true
+        )
+      }
+      .embedCard()
+    }
+    .buttonStyle(.plain)
+    .accessibilityHint("Opens the article")
+  }
+}
+
 struct RepostedArticlePreview: View {
   let article: RepostedArticle
   var isFramed = true
   var onOpenRepost: (() -> Void)?
 
   @EnvironmentObject private var keyManager: KeyManager
-  @Environment(\.openURL) private var openURL
+  @EnvironmentObject private var navigation: AppNavigation
 
   var body: some View {
     switch article {
@@ -284,18 +326,19 @@ struct RepostedArticlePreview: View {
       ArticleReferencePreview(
         reference: reference, isFramed: isFramed, onOpenRepost: onOpenRepost
       )
-    case .version(_, let version):
+    case .version(let reference, let version):
       Button {
         if let onOpenRepost {
           onOpenRepost()
-        } else if let url = article.webURL {
-          openURL(url)
+        } else {
+          navigation.push(.article(.version(reference)))
         }
       } label: {
         let card = ArticleCard(article: version) {
           EmbeddedAuthorLabel(
             publicKey: version.publicKey,
-            allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads
+            allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads,
+            isProminent: true
           )
         }
         if isFramed {
@@ -341,6 +384,56 @@ extension View {
   }
 }
 
+private enum EmbedCardLayout {
+  static let avatarSize: CGFloat = 30
+}
+
+/// The top line of an embed card: who published it and when.
+private struct EmbedCardHeader<Author: View>: View {
+  let date: Date
+  @ViewBuilder let author: Author
+
+  var body: some View {
+    HStack(spacing: 8) {
+      author
+      Spacer(minLength: 8)
+      Text(EventDateFormatting.calendarDate(for: date))
+        .font(.footnote)
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+    }
+  }
+}
+
+/// The bottom line of an embed card: what it is, and what tapping it does.
+private struct EmbedCardFooter: View {
+  let systemImage: String
+  let kind: String
+  /// Nil when tapping the card does nothing.
+  let action: LocalizedStringKey?
+
+  var body: some View {
+    HStack(spacing: AddressableEmbedLayout.footerSpacing) {
+      HStack(spacing: 6) {
+        Image(systemName: systemImage)
+          .accessibilityHidden(true)
+        Text(kind)
+      }
+      .font(.footnote)
+      .foregroundStyle(.secondary)
+      .lineLimit(1)
+      Spacer(minLength: 8)
+      if let action {
+        Text(action)
+          .font(.subheadline.weight(.semibold))
+          .foregroundStyle(.tint)
+          .lineLimit(1)
+      }
+    }
+    .padding(.top, AddressableEmbedLayout.footerTopPadding)
+  }
+}
+
 private enum AddressableEmbedLayout {
   static let spacing: CGFloat = 10
   static let summarySpacing: CGFloat = 4
@@ -350,7 +443,7 @@ private enum AddressableEmbedLayout {
 
 private struct AddressableEmbedSkeleton: View {
   let accessibilityLabel: String
-  var textSpacing = AddressableEmbedLayout.summarySpacing
+  var showsSummary = true
 
   @ScaledMetric(relativeTo: .footnote) private var metadataHeight: CGFloat = 16
   @ScaledMetric(relativeTo: .headline) private var titleHeight: CGFloat = 21
@@ -358,37 +451,36 @@ private struct AddressableEmbedSkeleton: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: AddressableEmbedLayout.spacing) {
-      HStack {
-        Capsule().fill(SkeletonTone.strong).frame(width: 64, height: 10)
+      HStack(spacing: EmbeddedAuthorLabel.avatarSpacing) {
+        Circle()
+          .fill(SkeletonTone.strong)
+          .frame(width: EmbedCardLayout.avatarSize, height: EmbedCardLayout.avatarSize)
+        Capsule().fill(SkeletonTone.medium).frame(width: 88, height: 10)
         Spacer()
         Capsule().fill(SkeletonTone.soft).frame(width: 44, height: 10)
       }
-      .frame(height: metadataHeight)
 
-      VStack(alignment: .leading, spacing: textSpacing) {
+      VStack(alignment: .leading, spacing: AddressableEmbedLayout.summarySpacing) {
         Capsule()
           .fill(SkeletonTone.strong)
           .frame(maxWidth: 192)
           .frame(height: 13)
           .frame(height: titleHeight)
-        Capsule()
-          .fill(SkeletonTone.medium)
-          .frame(maxWidth: 230)
-          .frame(height: 10)
-          .frame(height: summaryHeight)
+        if showsSummary {
+          Capsule()
+            .fill(SkeletonTone.medium)
+            .frame(maxWidth: 230)
+            .frame(height: 10)
+            .frame(height: summaryHeight)
+        }
       }
 
-      HStack(spacing: EmbeddedAuthorLabel.avatarSpacing) {
-        Circle()
-          .fill(SkeletonTone.strong)
-          .frame(
-            width: EmbeddedAuthorLabel.defaultAvatarSize,
-            height: EmbeddedAuthorLabel.defaultAvatarSize
-          )
-        Capsule().fill(SkeletonTone.medium).frame(width: 88, height: 10)
+      HStack {
+        Capsule().fill(SkeletonTone.medium).frame(width: 120, height: 10)
         Spacer()
-        Capsule().fill(SkeletonTone.soft).frame(width: 48, height: 10)
+        Capsule().fill(SkeletonTone.soft).frame(width: 72, height: 10)
       }
+      .frame(height: metadataHeight)
       .padding(.top, AddressableEmbedLayout.footerTopPadding)
     }
     .skeletonShimmer()
@@ -403,44 +495,20 @@ struct ArticleCard<Author: View>: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: AddressableEmbedLayout.spacing) {
-      HStack(alignment: .firstTextBaseline, spacing: 6) {
-        Label("Article", systemImage: "doc.text")
-          .font(.footnote.weight(.semibold))
-        Text("· \(article.readingMinutes) min read")
-          .font(.footnote)
-          .foregroundStyle(.secondary)
-        Spacer(minLength: 8)
-        Text(EventDateFormatting.calendarDate(for: article.publishedAt))
-          .font(.footnote)
-          .foregroundStyle(.secondary)
-      }
-      .lineLimit(1)
+      EmbedCardHeader(date: article.publishedAt) { author }
 
       Text(article.title)
         .font(.headline)
         .foregroundStyle(.primary)
         .lineLimit(3)
         .multilineTextAlignment(.leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
 
-      if !article.summary.isEmpty {
-        Text(article.summary)
-          .font(.subheadline)
-          .foregroundStyle(.secondary)
-          .lineLimit(3)
-          .multilineTextAlignment(.leading)
-      }
-
-      HStack(spacing: AddressableEmbedLayout.footerSpacing) {
-        author
-        Spacer(minLength: 8)
-        HStack(spacing: 4) {
-          Text("Read article")
-          Image(systemName: "arrow.right")
-        }
-        .font(.footnote.weight(.semibold))
-        .foregroundStyle(.primary)
-      }
-      .padding(.top, AddressableEmbedLayout.footerTopPadding)
+      EmbedCardFooter(
+        systemImage: "doc.text",
+        kind: "Article · \(article.readingMinutes) min read",
+        action: "Read Article"
+      )
     }
     .accessibilityElement(children: .combine)
     .accessibilityAddTraits(.isLink)
@@ -449,12 +517,11 @@ struct ArticleCard<Author: View>: View {
 
 struct ArticleUnavailableCard: View {
   var body: some View {
-    VStack(alignment: .leading, spacing: 6) {
-      Label("Article", systemImage: "doc.text")
-        .font(.footnote.weight(.semibold))
-      Text("Article details aren't on your relays. Open it on the web.")
+    VStack(alignment: .leading, spacing: AddressableEmbedLayout.spacing) {
+      Text("Article details aren't on your relays.")
         .font(.subheadline)
         .foregroundStyle(.secondary)
+      EmbedCardFooter(systemImage: "doc.text", kind: "Article", action: "Read Article")
     }
     .accessibilityElement(children: .combine)
     .accessibilityAddTraits(.isLink)
@@ -475,6 +542,8 @@ struct AddressableReferencePreview: View {
   }
 
   let reference: NostrAddressReference
+  private let isFramed: Bool
+  private let onOpenRepost: (() -> Void)?
 
   @EnvironmentObject private var nostrData: NostrData
   @EnvironmentObject private var keyManager: KeyManager
@@ -485,8 +554,14 @@ struct AddressableReferencePreview: View {
   @State private var externalRelayApprovalPublicKey: String?
   @State private var isAuthorizingExternalRelay = false
 
-  init(reference: NostrAddressReference) {
+  init(
+    reference: NostrAddressReference,
+    isFramed: Bool = true,
+    onOpenRepost: (() -> Void)? = nil
+  ) {
     self.reference = reference
+    self.isFramed = isFramed
+    self.onOpenRepost = onOpenRepost
     _phase = State(
       initialValue: EmbeddedEventLookup.cachedAddressable(for: reference).map(Phase.resolved)
         ?? .loading
@@ -495,36 +570,48 @@ struct AddressableReferencePreview: View {
 
   var body: some View {
     Button(action: performPrimaryAction) {
-      Group {
-        switch phase {
-        case .loading:
-          AddressableEmbedSkeleton(accessibilityLabel: "Loading linked event")
-        case .resolved(let summary):
-          AddressableCard(
-            summary: summary,
-            loadsImage: coordinator.selectedAttachmentLoadingMode == .automatically
-          ) {
-            EmbeddedAuthorLabel(
-              publicKey: reference.publicKey,
-              allowsExternalRelayReads: externalRelayReadsAreAllowed
-            )
-          }
-        case .externalRelayAuthorization(let relayURLs):
-          ExternalRelayApprovalCard(
-            relayURLs: relayURLs,
-            isAuthenticating: isAuthorizingExternalRelay
-          )
-        case .notFound:
-          AddressableUnavailableCard()
-        }
+      if isFramed {
+        label.embedCard()
+      } else {
+        label
       }
-      .embedCard()
     }
     .buttonStyle(.plain)
-    .accessibilityHint("Opens the event on the web")
+    .accessibilityHint(accessibilityHint)
     .task(id: lookupTaskID) {
       await resolve()
     }
+  }
+
+  @ViewBuilder
+  private var label: some View {
+    switch phase {
+    case .loading:
+      AddressableEmbedSkeleton(accessibilityLabel: "Loading linked event")
+    case .resolved(let summary):
+      AddressableCard(
+        summary: summary,
+        loadsImage: coordinator.selectedAttachmentLoadingMode == .automatically
+      ) {
+        EmbeddedAuthorLabel(
+          publicKey: reference.publicKey,
+          allowsExternalRelayReads: externalRelayReadsAreAllowed,
+          isProminent: true
+        )
+      }
+    case .externalRelayAuthorization(let relayURLs):
+      ExternalRelayApprovalCard(
+        relayURLs: relayURLs,
+        isAuthenticating: isAuthorizingExternalRelay
+      )
+    case .notFound:
+      AddressableUnavailableCard()
+    }
+  }
+
+  private var accessibilityHint: LocalizedStringKey {
+    if case .externalRelayAuthorization = phase { return "Authenticates and loads the linked event" }
+    return onOpenRepost == nil ? "Opens the event on the web" : "Opens the repost"
   }
 
   @MainActor
@@ -574,6 +661,8 @@ struct AddressableReferencePreview: View {
   private func performPrimaryAction() {
     if case .externalRelayAuthorization = phase {
       authorizeExternalRelayRead()
+    } else if let onOpenRepost {
+      onOpenRepost()
     } else if let url = reference.webURL {
       openURL(url)
     }
@@ -591,6 +680,51 @@ struct AddressableReferencePreview: View {
   }
 }
 
+struct RepostedAddressPreview: View {
+  let address: RepostedAddress
+  var isFramed = true
+  var onOpenRepost: (() -> Void)?
+
+  @EnvironmentObject private var keyManager: KeyManager
+  @EnvironmentObject private var coordinator: Coordinator
+  @Environment(\.openURL) private var openURL
+
+  var body: some View {
+    switch address {
+    case .address(let reference):
+      AddressableReferencePreview(
+        reference: reference, isFramed: isFramed, onOpenRepost: onOpenRepost
+      )
+    case .version(_, let summary):
+      Button {
+        if let onOpenRepost {
+          onOpenRepost()
+        } else if let url = address.webURL {
+          openURL(url)
+        }
+      } label: {
+        let card = AddressableCard(
+          summary: summary,
+          loadsImage: coordinator.selectedAttachmentLoadingMode == .automatically
+        ) {
+          EmbeddedAuthorLabel(
+            publicKey: summary.publicKey,
+            allowsExternalRelayReads: !keyManager.requiresAuthenticationForExternalRelayReads,
+            isProminent: true
+          )
+        }
+        if isFramed {
+          card.embedCard()
+        } else {
+          card
+        }
+      }
+      .buttonStyle(.plain)
+      .accessibilityHint(onOpenRepost == nil ? "Opens the event on the web" : "Opens the repost")
+    }
+  }
+}
+
 struct AddressableCard<Author: View>: View {
   let summary: NostrAddressableSummary
   /// Whether the picture may be fetched: the attachment-loading setting.
@@ -599,15 +733,7 @@ struct AddressableCard<Author: View>: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: AddressableEmbedLayout.spacing) {
-      HStack(alignment: .firstTextBaseline, spacing: 6) {
-        Label(summary.kindLabel, systemImage: summary.systemImage)
-          .font(.footnote.weight(.semibold))
-        Spacer(minLength: 8)
-        Text(EventDateFormatting.calendarDate(for: summary.updatedAt))
-          .font(.footnote)
-          .foregroundStyle(.secondary)
-      }
-      .lineLimit(1)
+      EmbedCardHeader(date: summary.updatedAt) { author }
 
       HStack(alignment: .top, spacing: 12) {
         if let imageURL = summary.imageURL {
@@ -636,17 +762,11 @@ struct AddressableCard<Author: View>: View {
         .frame(maxWidth: .infinity, alignment: .leading)
       }
 
-      HStack(spacing: AddressableEmbedLayout.footerSpacing) {
-        author
-        Spacer(minLength: 8)
-        HStack(spacing: 4) {
-          Text("Open")
-          Image(systemName: "arrow.right")
-        }
-        .font(.footnote.weight(.semibold))
-        .foregroundStyle(.primary)
-      }
-      .padding(.top, AddressableEmbedLayout.footerTopPadding)
+      EmbedCardFooter(
+        systemImage: summary.systemImage,
+        kind: summary.kindLabel,
+        action: "Open on Web"
+      )
     }
     .accessibilityElement(children: .combine)
     .accessibilityAddTraits(.isLink)
@@ -691,15 +811,51 @@ private struct AddressableThumbnail: View {
 
 struct AddressableUnavailableCard: View {
   var body: some View {
-    VStack(alignment: .leading, spacing: 6) {
-      Label("Linked event", systemImage: "square.stack")
-        .font(.footnote.weight(.semibold))
-      Text("Event details aren't on your relays. Open it on the web.")
+    VStack(alignment: .leading, spacing: AddressableEmbedLayout.spacing) {
+      Text("Event details aren't on your relays.")
         .font(.subheadline)
         .foregroundStyle(.secondary)
+      EmbedCardFooter(systemImage: "square.stack", kind: "Linked event", action: "Open on Web")
     }
     .accessibilityElement(children: .combine)
     .accessibilityAddTraits(.isLink)
+  }
+}
+
+// MARK: - Unsupported event
+
+/// An event of a kind the app cannot read; it opens on the web.
+struct UnsupportedEventCard: View {
+  let kind: Int
+  let opensOnWeb: Bool
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: AddressableEmbedLayout.spacing) {
+      Text("This event isn't supported yet.")
+        .font(.subheadline)
+        .foregroundStyle(.secondary)
+      EmbedCardFooter(
+        systemImage: "questionmark.square.dashed",
+        kind: "Event kind \(kind)",
+        action: opensOnWeb ? "Open on Web" : nil
+      )
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .accessibilityElement(children: .combine)
+  }
+}
+
+/// The body of a quoted or searched note that has no text; its card opens it
+/// on the web.
+struct BlankNoteNotice: View {
+  var body: some View {
+    VStack(alignment: .leading, spacing: AddressableEmbedLayout.spacing) {
+      Text("This note has no text.")
+        .font(.subheadline)
+        .foregroundStyle(.secondary)
+      EmbedCardFooter(systemImage: "text.bubble", kind: "Note", action: "Open on Web")
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
   }
 }
 
@@ -1017,10 +1173,45 @@ enum NostrPollTallyCache {
   }
 }
 
-// MARK: - Voice message
+// MARK: - Typed post bodies & interactions
 
-/// A NIP-A0 voice message in a post: the chat's player, fed by the remote file
-/// and the waveform the event carries.
+struct TypedPostBody: View {
+  let content: LookupOnlyEvent.Content?
+  let sourceEventID: String
+  var descriptionLineLimit: Int? = nil
+  var showsSourceCard = true
+
+  var body: some View {
+    switch content {
+    case .picture(let post):
+      PicturePostCaption(post: post, descriptionLineLimit: descriptionLineLimit)
+    case .video(let post):
+      MediaPostCaption(
+        title: post.title,
+        description: post.description,
+        descriptionLineLimit: descriptionLineLimit
+      )
+    case .fileMetadata(let file):
+      if !file.description.isEmpty {
+        Text(file.description)
+          .font(.subheadline)
+          .lineLimit(descriptionLineLimit)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
+    case .highlight(let highlight):
+      NostrHighlightView(
+        highlight: highlight,
+        sourceEventID: sourceEventID,
+        lineLimit: descriptionLineLimit,
+        showsSourceCard: showsSourceCard
+      )
+    case .poll, .voiceMessage, nil:
+      EmptyView()
+    }
+  }
+}
+
+/// Interactive controls for typed post kinds: polls, voice/audio playback and non-media files.
 struct TypedPostInteraction: View {
   let content: LookupOnlyEvent.Content?
 
@@ -1030,8 +1221,37 @@ struct TypedPostInteraction: View {
       NostrPollView(poll: poll)
     case .voiceMessage(let message):
       VoiceMessageEmbed(message: message)
-    case .picture, nil:
+    case .fileMetadata(let file):
+      switch file.mediaKind {
+      case .audio:
+        VoiceMessageEmbed(message: NostrVoiceMessage(url: file.url))
+      case .file:
+        FileMetadataCard(file: file)
+      case .image, .video:
+        EmptyView()
+      }
+    case .picture, .video, .highlight, nil:
       EmptyView()
+    }
+  }
+}
+
+struct MediaPostCaption: View {
+  let title: String
+  let description: String
+  var descriptionLineLimit: Int? = nil
+
+  var body: some View {
+    if !title.isEmpty {
+      Text(title)
+        .font(.subheadline.weight(.semibold))
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+    if !description.isEmpty {
+      Text(description)
+        .font(.subheadline)
+        .lineLimit(descriptionLineLimit)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
   }
 }
@@ -1041,17 +1261,300 @@ struct PicturePostCaption: View {
   var descriptionLineLimit: Int? = nil
 
   var body: some View {
-    if !post.title.isEmpty {
-      Text(post.title)
-        .font(.subheadline.weight(.semibold))
-        .frame(maxWidth: .infinity, alignment: .leading)
+    MediaPostCaption(
+      title: post.title,
+      description: post.description,
+      descriptionLineLimit: descriptionLineLimit
+    )
+  }
+}
+
+/// The highlighted fragment in bold inside its context. Collapsed, it keeps the
+/// fragment in view: context that would push it past the limit is left out.
+private struct HighlightPassageText: View {
+  private static let collapsedLineLimit = 6
+
+  let passage: HighlightPassage
+  let sourceEventID: String
+  /// Set by compact previews, which truncate and offer no expansion.
+  let lineLimit: Int?
+
+  /// Keyed by event, so a reused row does not inherit another one's expansion.
+  @State private var expandedEventID: String?
+  @State private var fullHeight: CGFloat = 0
+  @State private var limitHeight: CGFloat = 0
+  @State private var leadHeight: CGFloat = 0
+
+  private var isExpanded: Bool { expandedEventID == sourceEventID }
+  private var visibleLineLimit: Int { lineLimit ?? Self.collapsedLineLimit }
+
+  private var hidesLeadingContext: Bool {
+    !passage.before.isEmpty && limitHeight > 0
+      && EventTextExpansionPolicy.isTruncated(fullHeight: leadHeight, collapsedHeight: limitHeight)
+  }
+
+  private var canToggleExpansion: Bool {
+    lineLimit == nil && limitHeight > 0
+      && EventTextExpansionPolicy.isTruncated(fullHeight: fullHeight, collapsedHeight: limitHeight)
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      styledText(
+        text(
+          before: !isExpanded && hidesLeadingContext ? "… " : passage.before,
+          after: passage.after
+        )
+      )
+      .lineLimit(isExpanded ? nil : visibleLineLimit)
+      .fixedSize(horizontal: false, vertical: true)
+      .background(alignment: .topLeading) { measurements }
+
+      if canToggleExpansion {
+        Button {
+          withAnimation(.easeOut(duration: 0.16)) {
+            expandedEventID = isExpanded ? nil : sourceEventID
+          }
+        } label: {
+          Text(isExpanded ? "Show Less" : "Read More")
+        }
+        .buttonStyle(.inlineAction)
+        .accessibilityLabel(isExpanded ? "Collapse highlight" : "Read full highlight")
+      }
     }
-    if !post.description.isEmpty {
-      Text(post.description)
-        .font(.subheadline)
-        .lineLimit(descriptionLineLimit)
-        .frame(maxWidth: .infinity, alignment: .leading)
+    .frame(maxWidth: .infinity, alignment: .leading)
+  }
+
+  private func text(before: String, after: String) -> AttributedString {
+    var leading = AttributedString(before)
+    leading.font = .subheadline
+    leading.foregroundColor = .secondary
+    var fragment = AttributedString(passage.fragment)
+    fragment.font = .subheadline.weight(.semibold)
+    fragment.foregroundColor = .primary
+    var trailing = AttributedString(after)
+    trailing.font = .subheadline
+    trailing.foregroundColor = .secondary
+    return leading + fragment + trailing
+  }
+
+  private func styledText(_ content: AttributedString) -> some View {
+    Text(content)
+      .multilineTextAlignment(.leading)
+      .frame(maxWidth: .infinity, alignment: .leading)
+  }
+
+  /// Hidden copies laid out at the visible width: the whole passage, the passage
+  /// at the line limit, and everything up to the end of the fragment.
+  private var measurements: some View {
+    ZStack(alignment: .topLeading) {
+      measured(text(before: passage.before, after: passage.after), lineLimit: nil) {
+        fullHeight = $0
+      }
+      measured(text(before: passage.before, after: passage.after), lineLimit: visibleLineLimit) {
+        limitHeight = $0
+      }
+      measured(text(before: passage.before, after: ""), lineLimit: nil) {
+        leadHeight = $0
+      }
     }
+    .hidden()
+    .allowsHitTesting(false)
+    .accessibilityHidden(true)
+  }
+
+  private func measured(
+    _ content: AttributedString,
+    lineLimit: Int?,
+    onHeight: @escaping (CGFloat) -> Void
+  ) -> some View {
+    styledText(content)
+      .lineLimit(lineLimit)
+      .fixedSize(horizontal: false, vertical: true)
+      .onGeometryChange(for: CGFloat.self) { proxy in
+        proxy.size.height
+      } action: { height in
+        onHeight(height)
+      }
+  }
+}
+
+struct NostrHighlightView: View {
+  let highlight: NostrHighlight
+  let sourceEventID: String
+  var lineLimit: Int? = nil
+  var showsSourceCard = true
+
+  @EnvironmentObject private var navigation: AppNavigation
+  @Environment(\.openURL) private var openURL
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 10) {
+      if !highlight.comment.isEmpty {
+        Text(highlight.comment)
+          .font(.subheadline)
+          .foregroundStyle(.primary)
+          .lineLimit(lineLimit)
+          .multilineTextAlignment(.leading)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
+
+      if !highlight.quote.isEmpty {
+        HStack(alignment: .top, spacing: 10) {
+          RoundedRectangle(cornerRadius: 2, style: .continuous)
+            .fill(.tint)
+            .frame(width: 3)
+
+          HighlightPassageText(
+            passage: HighlightPassage(quote: highlight.quote, context: highlight.context),
+            sourceEventID: sourceEventID,
+            lineLimit: lineLimit
+          )
+        }
+        .embedCard()
+      }
+
+      if let source = highlight.source {
+        sourceView(for: source)
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+  }
+
+  @ViewBuilder
+  private func sourceView(for source: NostrHighlight.Source) -> some View {
+    if showsSourceCard {
+      switch source {
+      case .address(let address):
+        if address.isArticle {
+          ArticleReferencePreview(reference: address)
+        } else {
+          AddressableReferencePreview(reference: address)
+        }
+      case .event(let reference):
+        EventReferencePreview(
+          reference: reference,
+          sourceEventID: sourceEventID,
+          showsEventActions: true
+        )
+      case .web(let url):
+        webSourceButton(url: url)
+          .embedCard()
+      }
+    } else {
+      compactSourceLabel(for: source)
+    }
+  }
+
+  @ViewBuilder
+  private func compactSourceLabel(for source: NostrHighlight.Source) -> some View {
+    switch source {
+    case .address(let address):
+      let label = address.isArticle ? "Highlighted from article" : "Highlighted from \(NostrAddressableSummary.label(kind: address.kind).title.lowercased())"
+      Label(label, systemImage: address.isArticle ? "doc.text" : NostrAddressableSummary.label(kind: address.kind).systemImage)
+        .font(.caption.weight(.medium))
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+    case .event:
+      Label("Highlighted from post", systemImage: "quote.opening")
+        .font(.caption.weight(.medium))
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+    case .web(let url):
+      Label(url.host ?? url.absoluteString, systemImage: "safari")
+        .font(.caption.weight(.medium))
+        .foregroundStyle(.secondary)
+        .lineLimit(1)
+    }
+  }
+
+  private func webSourceButton(url: URL) -> some View {
+    Button {
+      openURL(url)
+    } label: {
+      HStack(spacing: 10) {
+        Image(systemName: "safari")
+          .font(.title3)
+          .foregroundStyle(.secondary)
+          .accessibilityHidden(true)
+
+        VStack(alignment: .leading, spacing: 2) {
+          Text(url.host ?? "Web page")
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+          Text(url.absoluteString)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+
+        Image(systemName: "arrow.up.right")
+          .font(.footnote.weight(.semibold))
+          .foregroundStyle(.secondary)
+          .accessibilityHidden(true)
+      }
+    }
+    .buttonStyle(.plain)
+    .accessibilityAddTraits(.isLink)
+  }
+}
+
+struct FileMetadataCard: View {
+  let file: NostrFileMetadata
+
+  @Environment(\.openURL) private var openURL
+
+  private var subtitle: String {
+    var parts: [String] = []
+    if let mime = file.mimeType {
+      parts.append(mime)
+    }
+    if let byteCount = file.byteCount {
+      parts.append(ByteCountFormatter.string(fromByteCount: byteCount, countStyle: .file))
+    }
+    if parts.isEmpty, let host = file.url.host {
+      parts.append(host)
+    }
+    return parts.joined(separator: " · ")
+  }
+
+  var body: some View {
+    Button {
+      openURL(file.url)
+    } label: {
+      HStack(spacing: 12) {
+        Image(systemName: "doc")
+          .font(.title3)
+          .foregroundStyle(.secondary)
+          .accessibilityHidden(true)
+
+        VStack(alignment: .leading, spacing: 2) {
+          Text(file.displayName)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+
+          if !subtitle.isEmpty {
+            Text(subtitle)
+              .font(.caption)
+              .foregroundStyle(.secondary)
+              .lineLimit(1)
+          }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+
+        Image(systemName: "arrow.up.right")
+          .font(.footnote.weight(.semibold))
+          .foregroundStyle(.tint)
+          .accessibilityHidden(true)
+      }
+      .embedCard()
+    }
+    .buttonStyle(.plain)
+    .accessibilityAddTraits(.isLink)
+    .accessibilityLabel(file.altText ?? file.displayName)
   }
 }
 
@@ -1127,17 +1630,34 @@ struct VoiceMessageEmbed: View {
       description: "The coast before the rain.",
       pictures: [.init(url: URL(string: "https://media.example/coast.jpg")!, altText: "A coastal path")]
     )
+
+    static let highlight = NostrHighlight(
+      quote: "Psychopath-proof, so nobody has to defend against parasites.",
+      comment: "Key takeaway from Nostrocket:",
+      context: "Psychopath-proof, so nobody has to defend against parasites. "
+        + "That is the whole design goal.",
+      source: .web(URL(string: "https://nostrocket.org/overview")!)
+    )
+
+    static let file = NostrFileMetadata(
+      url: URL(string: "https://files.example/nostr-spec.pdf")!,
+      mimeType: "application/pdf",
+      description: "Full protocol specification PDF.",
+      byteCount: 1_420_000
+    )
   }
 
-  #Preview("Voice and picture post content") {
+  #Preview("Voice, picture, highlight and file content") {
     VStack(alignment: .leading, spacing: 20) {
       TypedPostInteraction(content: .voiceMessage(EmbedFixtures.voice))
-      TypedPostInteraction(content: .voiceMessage(EmbedFixtures.voice))
-        .embedCard()
+      TypedPostBody(content: .highlight(EmbedFixtures.highlight), sourceEventID: "")
+      TypedPostBody(content: .fileMetadata(EmbedFixtures.file), sourceEventID: "")
+      TypedPostInteraction(content: .fileMetadata(EmbedFixtures.file))
       PicturePostCaption(post: EmbedFixtures.picture)
     }
     .padding()
     .environmentObject(Coordinator())
+    .environmentObject(AppNavigation())
   }
 
   #Preview("Article card") {

@@ -38,6 +38,17 @@ struct HomeFeedRefreshJob: Job {
   }
 }
 
+struct HomeFeedBootstrapJob: Job {
+  typealias Step = HomeFeedRefreshJob.Step
+
+  let key: JobKey
+  let bootstrap: @MainActor (JobContext) async -> Int
+
+  func run(_ context: JobContext) async -> Int {
+    await bootstrap(context)
+  }
+}
+
 /// Crew membership can change while the reader stays in the same account
 /// and section. The relay scope still includes the complete author set.
 enum HomeFeedListIdentity: Hashable {
@@ -59,6 +70,11 @@ private struct HomeFeedRefreshPresentation {
   let onReady: @MainActor (Bool) -> Void
   var displayedIDs = Set<String>()
   var didFinishForeground = false
+  var activity: JobState?
+}
+
+private struct HomeFeedBootstrapPresentation {
+  let generation: Int
   var activity: JobState?
 }
 
@@ -240,6 +256,7 @@ final class HomeFeedController: ObservableObject {
   @Published private(set) var isBootstrappingLatest = false
   @Published private(set) var isLoadingNewer = false
   @Published private var latestRefreshPresentation: HomeFeedRefreshPresentation?
+  @Published private var latestBootstrapPresentation: HomeFeedBootstrapPresentation?
   @Published private var nextPostPresentation: HomeNextPostPresentation?
   @Published private(set) var loadingProgress: FeedPageProgress?
   @Published private(set) var hasReachedOlderEnd = false
@@ -266,6 +283,7 @@ final class HomeFeedController: ObservableObject {
   private let customOlderPageLoader: OlderPageLoader?
   private let streamingOlderPageLoader: StreamingOlderPageLoader
   private let loadLatestPage: LatestPageLoader
+  private let latestBootstrapJobs = JobRunner()
   private let latestRefreshJobs = JobRunner()
   /// The committed scope whose rows `visibleItems` holds.
   private(set) var scope: FeedScope = .global
@@ -372,6 +390,10 @@ final class HomeFeedController: ObservableObject {
     latestRefreshPresentation?.activity
   }
 
+  var latestBootstrapActivity: JobState? {
+    latestBootstrapPresentation?.activity
+  }
+
   var canPresentPendingNewerItems: Bool {
     !isLoadingNewer || nextPostPresentation?.didPresent == true
   }
@@ -418,6 +440,17 @@ final class HomeFeedController: ObservableObject {
       return isLoadingOlder ? .loading : olderPageWhenIdle
     }
     return hasReachedOlderEnd ? .reachedEnd : .hidden
+  }
+
+  /// Resolves the footer pagination state for views displaying `visibleItems`
+  /// or a filtered projection of them (such as Profile tabs). While the initial
+  /// bootstrap job is active and no matching rows are visible yet, `.loading`
+  /// is reported rather than an idle empty prompt.
+  func footerPageState(isEmpty: Bool) -> FeedOlderPageState {
+    if isEmpty, latestBootstrapActivity?.isRunning == true || isBootstrappingLatest {
+      return .loading
+    }
+    return olderPageState
   }
 
   var needsLatestRebase: Bool {
@@ -481,6 +514,8 @@ final class HomeFeedController: ObservableObject {
     isBootstrappingLatest = false
     isLoadingNewer = false
     latestRefreshPresentation = nil
+    latestBootstrapGeneration = nil
+    latestBootstrapPresentation = nil
     nextPostPresentation = nil
     loadingProgress = nil
     didFailInitialLoad = false
@@ -688,15 +723,45 @@ final class HomeFeedController: ObservableObject {
     let generation = feedGeneration
     let requestedScope = scope
     latestBootstrapGeneration = generation
+    latestBootstrapPresentation = HomeFeedBootstrapPresentation(generation: generation)
     defer {
       if latestBootstrapGeneration == generation {
         latestBootstrapGeneration = nil
+        latestBootstrapPresentation = nil
         isBootstrappingLatest = false
       }
     }
+
+    let job = HomeFeedBootstrapJob(key: JobKey("home-feed-bootstrap:\(generation)")) { context in
+      await self.performLatestBootstrap(
+        nostrData: nostrData,
+        generation: generation,
+        requestedScope: requestedScope,
+        context: context
+      )
+    }
+    return await latestBootstrapJobs.run(job) { state in
+      if latestBootstrapPresentation?.generation == generation {
+        latestBootstrapPresentation?.activity = state
+      }
+    }
+  }
+
+  private func performLatestBootstrap(
+    nostrData: NostrData,
+    generation: Int,
+    requestedScope: FeedScope,
+    context: JobContext
+  ) async -> Int {
+    var jobOutcome: JobOutcome = .cancelled
+    defer { context.report(.finished(Task.isCancelled ? .cancelled : jobOutcome)) }
+
+    context.report(.stepStarted(HomeFeedBootstrapJob.Step.readingCache.rawValue))
     await restoreCachedPage()
     guard generation == feedGeneration, isViewportActive, !Task.isCancelled else { return 0 }
 
+    let readingSources = HomeFeedBootstrapJob.Step.readingSources.rawValue
+    context.report(.stepStarted(readingSources))
     let page = await loadLatestPage(
       nostrData, requestedScope, relayFetchPageSize, allowsExternalRelayReads,
       { [weak self] progress in
@@ -704,16 +769,20 @@ final class HomeFeedController: ObservableObject {
           return
         }
         self.loadingProgress = progress
+        if context.state.step == readingSources, progress.completedSources >= context.state.done {
+          context.report(.progress(done: progress.completedSources, total: progress.totalSources))
+        }
       },
       {}
     )
 
     guard generation == feedGeneration, requestedScope == scope else { return 0 }
-    guard isViewportActive else {
+    guard isViewportActive, !Task.isCancelled else {
       loadingProgress = nil
       return 0
     }
 
+    context.report(.stepStarted(HomeFeedBootstrapJob.Step.updatingFeed.rawValue))
     let presentation = Self.initialPagePresentation(
       cachedItems: visibleItems + olderBuffer,
       relayItems: page.items,
@@ -732,12 +801,17 @@ final class HomeFeedController: ObservableObject {
     if visibleItems.isEmpty {
       if let cursor = page.cursor {
         olderCursor = cursor
+        jobOutcome = page.hasUnansweredSources ? .incomplete : .complete
         loadOlder(trigger: "bootstrap-filtered-page")
       } else if page.exhausted {
         hasReachedOlderEnd = true
+        jobOutcome = .complete
       } else {
         didFailInitialLoad = true
+        jobOutcome = .failed
       }
+    } else {
+      jobOutcome = page.hasUnansweredSources ? .incomplete : .complete
     }
 
     logDebug(
@@ -753,6 +827,8 @@ final class HomeFeedController: ObservableObject {
     bootstrapQueue.clearPending()
     feedGeneration += 1
     latestRefreshPresentation = nil
+    latestBootstrapGeneration = nil
+    latestBootstrapPresentation = nil
     nextPostPresentation = nil
     clearCurrentPresentation()
     isLoadingOlder = false
@@ -832,6 +908,8 @@ final class HomeFeedController: ObservableObject {
       cancelActiveOlderNetworkRequest()
       isLoadingOlder = false
       isBootstrappingLatest = false
+      latestBootstrapGeneration = nil
+      latestBootstrapPresentation = nil
       loadingProgress = nil
     }
     logDebug(
@@ -2135,6 +2213,8 @@ final class HomeFeedController: ObservableObject {
     cancelActiveOlderNetworkRequest()
     feedGeneration += 1
     latestRefreshPresentation = nil
+    latestBootstrapGeneration = nil
+    latestBootstrapPresentation = nil
     nextPostPresentation = nil
     isLoadingOlder = false
     isBootstrappingLatest = false

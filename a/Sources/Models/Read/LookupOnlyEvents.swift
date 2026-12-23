@@ -14,8 +14,18 @@ enum LookupOnlyEventKind {
   static let voiceReply = 1244
   /// NIP-68 picture post.
   static let picture = 20
+  /// NIP-71 normal/horizontal video post.
+  static let video = 21
+  /// NIP-71 short/vertical video post.
+  static let shortVideo = 22
+  /// NIP-94 file metadata event.
+  static let fileMetadata = 1063
+  /// NIP-84 highlight event.
+  static let highlight = 9802
 
-  static let all: [Int] = [poll, voiceMessage, voiceReply, picture]
+  static let all: [Int] = [
+    poll, voiceMessage, voiceReply, picture, video, shortVideo, fileMetadata, highlight,
+  ]
 
   static func contains(_ kind: Int) -> Bool {
     all.contains(kind)
@@ -36,6 +46,9 @@ struct LookupOnlyEvent: Hashable, Sendable, Identifiable {
     case poll(NostrPoll)
     case voiceMessage(NostrVoiceMessage)
     case picture(NostrPicturePost)
+    case video(NostrVideoPost)
+    case fileMetadata(NostrFileMetadata)
+    case highlight(NostrHighlight)
 
     var eventKind: Int {
       switch self {
@@ -43,12 +56,49 @@ struct LookupOnlyEvent: Hashable, Sendable, Identifiable {
       case .voiceMessage(let voice):
         return voice.isReply ? LookupOnlyEventKind.voiceReply : LookupOnlyEventKind.voiceMessage
       case .picture: return LookupOnlyEventKind.picture
+      case .video(let video):
+        return video.isShort ? LookupOnlyEventKind.shortVideo : LookupOnlyEventKind.video
+      case .fileMetadata: return LookupOnlyEventKind.fileMetadata
+      case .highlight: return LookupOnlyEventKind.highlight
       }
     }
 
     var poll: NostrPoll? {
       guard case .poll(let poll) = self else { return nil }
       return poll
+    }
+
+    var isHighlight: Bool {
+      if case .highlight = self { return true }
+      return false
+    }
+
+    var summaryText: String {
+      switch self {
+      case .poll(let poll):
+        let question = poll.question.trimmingCharacters(in: .whitespacesAndNewlines)
+        return question.isEmpty ? "Poll" : question
+      case .voiceMessage:
+        return "Voice message"
+      case .picture(let post):
+        let title = post.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !title.isEmpty { return title }
+        let description = post.description.trimmingCharacters(in: .whitespacesAndNewlines)
+        return description.isEmpty ? "Picture" : description
+      case .video(let post):
+        let title = post.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !title.isEmpty { return title }
+        let description = post.description.trimmingCharacters(in: .whitespacesAndNewlines)
+        return description.isEmpty ? (post.isShort ? "Short video" : "Video") : description
+      case .fileMetadata(let file):
+        let description = file.description.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !description.isEmpty { return description }
+        return file.displayName
+      case .highlight(let highlight):
+        if !highlight.comment.isEmpty { return highlight.comment }
+        if !highlight.quote.isEmpty { return highlight.quote }
+        return "Highlight"
+      }
     }
   }
 
@@ -108,6 +158,12 @@ struct LookupOnlyEvent: Hashable, Sendable, Identifiable {
       return NostrVoiceMessage(event: event).map(Content.voiceMessage)
     case LookupOnlyEventKind.picture:
       return NostrPicturePost(event: event).map(Content.picture)
+    case LookupOnlyEventKind.video, LookupOnlyEventKind.shortVideo:
+      return NostrVideoPost(event: event).map(Content.video)
+    case LookupOnlyEventKind.fileMetadata:
+      return NostrFileMetadata(event: event).map(Content.fileMetadata)
+    case LookupOnlyEventKind.highlight:
+      return NostrHighlight(event: event).map(Content.highlight)
     default:
       return nil
     }
@@ -468,12 +524,368 @@ struct NostrPicturePost: Hashable, Sendable {
   }
 
   /// An `imeta` tag's `key value` fields.
-  private static func fields(of tag: NostrTag) -> [String: String] {
+  fileprivate static func fields(of tag: NostrTag) -> [String: String] {
     var fields: [String: String] = [:]
     for value in tag.values {
       let parts = value.split(separator: " ", maxSplits: 1).map(String.init)
       if parts.count == 2, fields[parts[0]] == nil { fields[parts[0]] = parts[1] }
     }
     return fields
+  }
+}
+
+// MARK: - NIP-71 video posts
+
+/// A NIP-71 video event (`kind: 21` normal video, `kind: 22` short/vertical video).
+/// Reads `imeta` video entries first and falls back to top-level `url`/`m`/`dim` tags.
+struct NostrVideoPost: Hashable, Sendable {
+  let url: URL
+  let title: String
+  let description: String
+  let altText: String?
+  let previewImageURL: URL?
+  let width: Int?
+  let height: Int?
+  let duration: TimeInterval?
+  let isShort: Bool
+
+  init(
+    url: URL,
+    title: String = "",
+    description: String = "",
+    altText: String? = nil,
+    previewImageURL: URL? = nil,
+    width: Int? = nil,
+    height: Int? = nil,
+    duration: TimeInterval? = nil,
+    isShort: Bool = false
+  ) {
+    self.url = url
+    self.title = title
+    self.description = description
+    self.altText = altText
+    self.previewImageURL = previewImageURL
+    self.width = width
+    self.height = height
+    self.duration = duration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+    self.isShort = isShort
+  }
+
+  init?(event: Event) {
+    let kind = event.kind.integerValue
+    guard kind == LookupOnlyEventKind.video || kind == LookupOnlyEventKind.shortVideo else {
+      return nil
+    }
+    let tags = event.tags.map(NostrTag.init(eventTag:))
+    func tagValue(_ name: String) -> String? {
+      tags.first { $0.id == name }?.values.first?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var resolvedURL: URL?
+    var altText: String?
+    var previewImageURL: URL?
+    var dimensions: (width: Int, height: Int)?
+    var duration: TimeInterval?
+
+    for tag in tags where tag.id == "imeta" {
+      let fields = NostrPicturePost.fields(of: tag)
+      guard let candidate = fields["url"].flatMap(Self.webURL),
+        fields["m"].map(Self.isVideoMIMEType) ?? true
+      else { continue }
+      resolvedURL = candidate
+      let alt = fields["alt"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+      altText = alt?.isEmpty == false ? alt : nil
+      previewImageURL = fields["image"].flatMap(Self.webURL) ?? fields["thumb"].flatMap(Self.webURL)
+      dimensions = fields["dim"].flatMap(Self.parseDimensions)
+      duration = fields["duration"].flatMap(TimeInterval.init)
+      break
+    }
+
+    if resolvedURL == nil {
+      guard let candidate = tagValue("url").flatMap(Self.webURL),
+        tagValue("m").map(Self.isVideoMIMEType) ?? true
+      else { return nil }
+      resolvedURL = candidate
+      let alt = tagValue("alt")
+      altText = alt?.isEmpty == false ? alt : nil
+      previewImageURL = tagValue("thumb").flatMap(Self.webURL) ?? tagValue("image").flatMap(Self.webURL)
+      dimensions = tagValue("dim").flatMap(Self.parseDimensions)
+      duration = tagValue("duration").flatMap(TimeInterval.init)
+    }
+
+    guard let url = resolvedURL else { return nil }
+    self.init(
+      url: url,
+      title: tagValue("title") ?? "",
+      description: event.content.trimmingCharacters(in: .whitespacesAndNewlines),
+      altText: altText,
+      previewImageURL: previewImageURL,
+      width: dimensions?.width,
+      height: dimensions?.height,
+      duration: duration,
+      isShort: kind == LookupOnlyEventKind.shortVideo
+    )
+  }
+
+  fileprivate static func isVideoMIMEType(_ raw: String) -> Bool {
+    let lowered = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return lowered.hasPrefix("video/")
+      || lowered == "application/x-mpegurl"
+      || lowered == "application/vnd.apple.mpegurl"
+  }
+
+  fileprivate static func webURL(_ raw: String) -> URL? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.contains(where: \.isWhitespace),
+      let url = URL(string: trimmed),
+      let scheme = url.scheme?.lowercased(),
+      ["http", "https"].contains(scheme),
+      url.host?.isEmpty == false
+    else { return nil }
+    return url
+  }
+
+  fileprivate static func parseDimensions(_ raw: String) -> (width: Int, height: Int)? {
+    let parts = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      .split(separator: "x", maxSplits: 1)
+    guard parts.count == 2,
+      let width = Int(parts[0]),
+      let height = Int(parts[1]),
+      width > 0,
+      height > 0
+    else { return nil }
+    return (width, height)
+  }
+}
+
+// MARK: - NIP-94 file metadata
+
+/// A NIP-94 file metadata event (`kind: 1063`): `url` names the shared asset,
+/// `m` gives its MIME type, `dim` and `size` describe its geometry and byte size,
+/// and `content` provides the caption.
+struct NostrFileMetadata: Hashable, Sendable {
+  enum MediaKind: Hashable, Sendable {
+    case image
+    case video
+    case audio
+    case file
+  }
+
+  let url: URL
+  let mimeType: String?
+  let mediaKind: MediaKind
+  let description: String
+  let altText: String?
+  let width: Int?
+  let height: Int?
+  let byteCount: Int64?
+
+  var displayName: String {
+    let last = url.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !last.isEmpty, last != "/" { return last }
+    return url.host ?? url.absoluteString
+  }
+
+  init(
+    url: URL,
+    mimeType: String? = nil,
+    description: String = "",
+    altText: String? = nil,
+    width: Int? = nil,
+    height: Int? = nil,
+    byteCount: Int64? = nil
+  ) {
+    let normalizedMIME = mimeType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let cleanMIME = normalizedMIME?.isEmpty == false ? normalizedMIME : nil
+    self.url = url
+    self.mimeType = cleanMIME
+    self.mediaKind = Self.classify(mimeType: cleanMIME, url: url)
+    self.description = description
+    self.altText = altText
+    self.width = width
+    self.height = height
+    self.byteCount = byteCount.flatMap { $0 > 0 ? $0 : nil }
+  }
+
+  init?(event: Event) {
+    guard event.kind.integerValue == LookupOnlyEventKind.fileMetadata else { return nil }
+    let tags = event.tags.map(NostrTag.init(eventTag:))
+    func tagValue(_ name: String) -> String? {
+      tags.first { $0.id == name }?.values.first?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    guard let url = tagValue("url").flatMap(NostrVideoPost.webURL) else { return nil }
+    let dimensions = tagValue("dim").flatMap(NostrVideoPost.parseDimensions)
+    let alt = tagValue("alt")
+    self.init(
+      url: url,
+      mimeType: tagValue("m"),
+      description: event.content.trimmingCharacters(in: .whitespacesAndNewlines),
+      altText: alt?.isEmpty == false ? alt : nil,
+      width: dimensions?.width,
+      height: dimensions?.height,
+      byteCount: tagValue("size").flatMap(Int64.init)
+    )
+  }
+
+  private static func classify(mimeType: String?, url: URL) -> MediaKind {
+    if let mimeType {
+      if mimeType.hasPrefix("image/") { return .image }
+      if NostrVideoPost.isVideoMIMEType(mimeType) { return .video }
+      if mimeType.hasPrefix("audio/") { return .audio }
+      return .file
+    }
+    switch url.pathExtension.lowercased() {
+    case "jpg", "jpeg", "png", "gif", "webp", "avif", "heic", "svg":
+      return .image
+    case "mp4", "mov", "m4v", "webm", "m3u8":
+      return .video
+    case "mp3", "m4a", "aac", "ogg", "oga", "opus", "wav", "flac":
+      return .audio
+    default:
+      return .file
+    }
+  }
+}
+
+// MARK: - NIP-84 highlights
+
+/// A NIP-84 highlight (`kind: 9802`): `content` carries the highlighted passage,
+/// `comment` adds quote-highlight commentary, `context` supplies surrounding prose,
+/// and `a`, `e` or `r` names the highlighted article, Nostr event or web page.
+struct NostrHighlight: Hashable, Sendable {
+  enum Source: Hashable, Sendable {
+    case address(NostrAddressReference)
+    case event(NostrEventReference)
+    case web(URL)
+  }
+
+  let quote: String
+  let comment: String
+  let context: String?
+  let source: Source?
+  let sourceAuthorPublicKey: String?
+
+  init(
+    quote: String,
+    comment: String = "",
+    context: String? = nil,
+    source: Source? = nil,
+    sourceAuthorPublicKey: String? = nil
+  ) {
+    self.quote = quote
+    self.comment = comment
+    self.context = context
+    self.source = source
+    self.sourceAuthorPublicKey = sourceAuthorPublicKey?.lowercased()
+  }
+
+  init?(event: Event) {
+    guard event.kind.integerValue == LookupOnlyEventKind.highlight else { return nil }
+    let tags = event.tags.map(NostrTag.init(eventTag:))
+    let quote = event.content.trimmingCharacters(in: .whitespacesAndNewlines)
+    let comment = tags.first { $0.id == "comment" }?.values.first?
+      .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    guard !quote.isEmpty || !comment.isEmpty else { return nil }
+
+    let rawContext = tags.first { $0.id == "context" }?.values.first?
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    let context = (rawContext?.isEmpty == false && rawContext != quote) ? rawContext : nil
+
+    let pTags = tags.filter { $0.id == "p" }
+    let explicitAuthor = pTags.first { tag in
+      tag.values.dropFirst(2).first?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "author"
+    }?.values.first.flatMap(Self.normalizedPublicKey)
+
+    let singleAuthorFallback: String? = {
+      guard pTags.count == 1, let only = pTags.first else { return nil }
+      let role = only.values.dropFirst(2).first?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      guard role == nil || role?.isEmpty == true || role == "author" else { return nil }
+      return only.values.first.flatMap(Self.normalizedPublicKey)
+    }()
+
+    let addressSource = tags.lazy.filter { $0.id == "a" }.compactMap { tag -> NostrAddressReference? in
+      guard let coordinate = tag.values.first else { return nil }
+      return NostrAddressReference(
+        coordinate: coordinate.trimmingCharacters(in: .whitespacesAndNewlines),
+        relayHint: tag.values.dropFirst().first
+      )
+    }.first
+
+    let sourceAuthor = explicitAuthor ?? addressSource?.publicKey ?? singleAuthorFallback
+
+    let source: Source?
+    if let addressSource {
+      source = .address(addressSource)
+    } else if let eventTag = tags.first(where: {
+      $0.id == "e" && ($0.values.first.flatMap(Self.normalizedEventID) != nil)
+    }), let targetID = eventTag.values.first.flatMap(Self.normalizedEventID) {
+      let relayHint = eventTag.values.dropFirst().first?
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      let relayHints = (relayHint?.isEmpty == false) ? [relayHint!] : []
+      let tagAuthor = eventTag.values.dropFirst(2).prefix(2).compactMap(Self.normalizedPublicKey).first
+      source = .event(
+        NostrEventReference(
+          id: targetID,
+          relayHints: relayHints,
+          kind: nil,
+          publicKey: tagAuthor ?? sourceAuthor
+        )
+      )
+    } else if let webURL = tags.lazy.filter({ $0.id == "r" })
+      .compactMap({ $0.values.first.flatMap(NostrVideoPost.webURL) }).first
+    {
+      source = .web(webURL)
+    } else {
+      source = nil
+    }
+
+    self.init(
+      quote: quote,
+      comment: comment,
+      context: context,
+      source: source,
+      sourceAuthorPublicKey: sourceAuthor
+    )
+  }
+
+  private static func normalizedPublicKey(_ raw: String) -> String? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return hex_decode(trimmed)?.count == 32 ? trimmed : nil
+  }
+
+  private static func normalizedEventID(_ raw: String) -> String? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return hex_decode(trimmed)?.count == 32 ? trimmed : nil
+  }
+}
+
+// MARK: - NIP-84 highlight passage
+
+/// The one block of text a highlight shows: the highlighted fragment and, when
+/// `context` contains it, the text around it. Without a match only the
+/// fragment is left.
+struct HighlightPassage: Hashable, Sendable {
+  let before: String
+  let fragment: String
+  let after: String
+
+  init(quote: String, context: String?) {
+    // Clients may wrap the two tags differently, so any run of whitespace in
+    // the quote matches any run of whitespace in the context.
+    let pattern = quote.split(whereSeparator: \.isWhitespace)
+      .map { NSRegularExpression.escapedPattern(for: String($0)) }
+      .joined(separator: "\\s+")
+    if let context, !pattern.isEmpty,
+      let match = context.range(of: pattern, options: .regularExpression)
+    {
+      before = String(context[..<match.lowerBound])
+      fragment = String(context[match])
+      after = String(context[match.upperBound...])
+    } else {
+      before = ""
+      fragment = quote
+      after = ""
+    }
   }
 }

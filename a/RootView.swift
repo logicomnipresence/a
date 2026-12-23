@@ -1358,6 +1358,8 @@ struct AppRouteDestination: View {
       }
     case .thread(let target):
       ThreadView(target: target)
+    case .article(let target):
+      ArticleReaderView(target: target)
     case .notifications:
       NotificationsView()
     case .keyManager:

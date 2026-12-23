@@ -525,7 +525,8 @@ enum FeedScope: Hashable, Sendable {
 
   func accepts(_ item: FeedItem) -> Bool {
     if case .profile(_, repostsOnly: true) = self, item.repost == nil { return false }
-    return TextNoteFeedPolicy.accepts(content: item.content)
+    return !item.isBlankNote
+      && TextNoteFeedPolicy.accepts(content: item.content)
       && (includesReplies || item.repost != nil || !item.isReply)
   }
 
@@ -671,6 +672,10 @@ struct NostrEventReference: Hashable, Sendable, Identifiable {
 
   var url: URL? {
     URL(string: canonicalLink)
+  }
+
+  var webURL: URL? {
+    encodedIdentifier.flatMap { URL(string: "https://njump.me/\($0)") }
   }
 
   private static func decodeNEvent(
@@ -838,12 +843,15 @@ struct FeedItem: Identifiable, Hashable, Sendable {
   let unresolvedRepostReference: NostrEventReference?
   /// The address or signed edition of the article in a kind 16 repost.
   let repostedArticle: RepostedArticle?
+  /// The address or signed edition of a non-article addressable event in a kind 16 repost.
+  let repostedAddress: RepostedAddress?
   let typedContent: LookupOnlyEvent.Content?
   let nativeThreadTarget: ThreadTarget?
   let nativeReplyContext: ThreadReplyContext?
 
   var kind: Int {
     if repostedArticle != nil { return NostrAddressReference.articleKind }
+    if let repostedAddress { return repostedAddress.kind }
     if let unresolvedRepostReference {
       return unresolvedRepostReference.kind ?? repost?.kind ?? 1
     }
@@ -864,8 +872,20 @@ struct FeedItem: Identifiable, Hashable, Sendable {
   }
 
   var isEligibleForFeed: Bool {
-    TextNoteFeedPolicy.accepts(content: content)
-      && (repost != nil || !isReply)
+    let acceptsContent = typedContent?.isHighlight == true
+      ? !TextNoteFeedPolicy.isTechnicalTransportEnvelope(content)
+      : TextNoteFeedPolicy.accepts(content: content)
+    return !isBlankNote && acceptsContent && (repost != nil || !isReply)
+  }
+
+  /// A plain note with nothing to show, such as the empty `kind: 1` events that
+  /// software publishes to announce itself in tags. Typed posts, reposts still
+  /// being resolved, quotes and attached media are not blank.
+  var isBlankNote: Bool {
+    typedContent == nil && unresolvedRepostReference == nil
+      && repostedArticle == nil && repostedAddress == nil
+      && !content.isValidName()
+      && !tags.contains { $0.id == "q" || $0.id == "imeta" }
   }
 
   var isReply: Bool {
@@ -890,6 +910,7 @@ struct FeedItem: Identifiable, Hashable, Sendable {
     repost: FeedRepost? = nil,
     unresolvedRepostReference: NostrEventReference? = nil,
     repostedArticle: RepostedArticle? = nil,
+    repostedAddress: RepostedAddress? = nil,
     poll: NostrPoll? = nil,
     typedContent: LookupOnlyEvent.Content? = nil,
     nativeThreadTarget: ThreadTarget? = nil,
@@ -912,6 +933,7 @@ struct FeedItem: Identifiable, Hashable, Sendable {
     self.repost = repost
     self.unresolvedRepostReference = unresolvedRepostReference
     self.repostedArticle = repostedArticle
+    self.repostedAddress = repostedAddress
     self.typedContent = typedContent ?? poll.map(LookupOnlyEvent.Content.poll)
     self.nativeThreadTarget = nativeThreadTarget
     self.nativeReplyContext = nativeReplyContext
@@ -959,7 +981,10 @@ struct FeedItem: Identifiable, Hashable, Sendable {
       self.init(textNoteEvent: event)
       guard includeReplies || isEligibleForFeed else { return nil }
     case .custom(let kind) where TextNoteFeedPolicy.typedPostKinds.contains(kind):
-      guard TextNoteFeedPolicy.accepts(content: event.content),
+      let acceptsContent = kind == LookupOnlyEventKind.highlight
+        ? !TextNoteFeedPolicy.isTechnicalTransportEnvelope(event.content)
+        : TextNoteFeedPolicy.accepts(content: event.content)
+      guard acceptsContent,
         let thread = ThreadItem(event: event), let typedContent = thread.typedContent
       else { return nil }
       let timestamp = Int64(event.createdAt.timestamp)
@@ -1052,7 +1077,9 @@ struct FeedItem: Identifiable, Hashable, Sendable {
   /// without repost wrapper metadata, so reply-parent and quote cards can reuse
   /// notes already visible in the same feed or profile.
   var standaloneNoteItem: FeedItem? {
-    guard typedContent == nil, unresolvedRepostReference == nil, repostedArticle == nil else { return nil }
+    guard typedContent == nil, unresolvedRepostReference == nil, repostedArticle == nil, repostedAddress == nil else {
+      return nil
+    }
     if repost == nil { return self }
     return FeedItem(
       id: eventId,
@@ -1094,6 +1121,23 @@ struct FeedItem: Identifiable, Hashable, Sendable {
       )
       return
     }
+    if let address = NIP18.repostedAddress(from: repostEvent) {
+      let eventID = NIP18.repostTargetEventID(from: repostEvent)
+        .flatMap { hex_decode($0)?.count == 32 ? $0.lowercased() : nil }
+      let originalReference = NostrEventReference(
+        id: eventID ?? address.coordinate, relayHints: address.relayHints,
+        kind: address.kind, publicKey: address.publicKey
+      )
+      self.init(
+        id: repostEvent.id, eventId: eventID ?? address.coordinate, pubkey: address.publicKey,
+        createdAt: date, eventCreatedAt: date, createdAtTimestamp: timestamp,
+        content: "", tags: [], replyTo: nil, rootEventId: nil, hashtags: [],
+        isSensitiveContent: false, sensitiveContentReason: "",
+        repost: FeedRepost(repostEvent: repostEvent, originalReference: originalReference),
+        repostedAddress: .address(address)
+      )
+      return
+    }
     guard let reference = NIP18.repostOriginalReference(from: repostEvent) else { return nil }
     if let originalEvent,
       NIP18.targetsArticleVersion(repostEvent, original: originalEvent),
@@ -1115,6 +1159,29 @@ struct FeedItem: Identifiable, Hashable, Sendable {
         isSensitiveContent: warning.isSensitive, sensitiveContentReason: warning.reason,
         repost: FeedRepost(repostEvent: repostEvent, originalReference: version),
         repostedArticle: .version(version, article)
+      )
+      return
+    }
+    if let originalEvent,
+      NIP18.targetsAddressableVersion(repostEvent, original: originalEvent)
+    {
+      guard !NIP40.hasExpired(NIP40.expiration(of: originalEvent)) else { return nil }
+      let tags = originalEvent.tags.map(NostrTag.init(eventTag:))
+      let warning = Self.contentWarning(from: tags)
+      let version = NostrEventReference(
+        id: originalEvent.id, relayHints: reference.relayHints,
+        kind: originalEvent.kind.integerValue, publicKey: originalEvent.publicKey
+      )
+      let summary = NostrAddressableSummary(event: originalEvent)
+      self.init(
+        id: repostEvent.id, eventId: originalEvent.id, pubkey: originalEvent.publicKey,
+        createdAt: date,
+        eventCreatedAt: Date(timeIntervalSince1970: TimeInterval(originalEvent.createdAt.timestamp)),
+        createdAtTimestamp: timestamp, content: "", tags: tags, replyTo: nil, rootEventId: nil,
+        hashtags: Self.hashtags(from: tags),
+        isSensitiveContent: warning.isSensitive, sensitiveContentReason: warning.reason,
+        repost: FeedRepost(repostEvent: repostEvent, originalReference: version),
+        repostedAddress: .version(version, summary)
       )
       return
     }
@@ -1318,6 +1385,27 @@ extension NIP18 {
     return article
   }
 
+  /// A non-article replaceable or addressable coordinate (`10000..<20000` or
+  /// `30000..<40000`, excluding `30023`) targeted by a generic repost (`kind: 16`).
+  /// Nil for `kind: 6`, malformed coordinates, or when a `k` tag names a different kind.
+  static func repostedAddress(from event: Event) -> NostrAddressReference? {
+    guard event.kind.integerValue == 16,
+      let tag = event.tags.first(where: { $0.id == "a" }),
+      let coordinate = tag.otherInformation.first,
+      let address = NostrAddressReference(
+        coordinate: coordinate.trimmingCharacters(in: .whitespacesAndNewlines),
+        relayHint: tag.otherInformation.dropFirst().first
+      ),
+      address.usesSummaryCard
+    else { return nil }
+    if let kindTag = event.tags.first(where: { $0.id == "k" })?.otherInformation.first,
+      Int(kindTag) != address.kind
+    {
+      return nil
+    }
+    return address
+  }
+
   /// The reposted note as a reference with the repost's relay hints, to be
   /// looked up when the repost does not embed it.
   static func repostOriginalReference(from event: Event) -> NostrEventReference? {
@@ -1366,17 +1454,42 @@ extension NIP18 {
       && (originalKind(of: repost).map { $0 == NostrAddressReference.articleKind } ?? true)
   }
 
-  /// The signed original in a repost, bound to its target ID and tagged author.
-  static func embeddedRepostEvent(from repostEvent: Event) -> Event? {
+  static func targetsAddressableVersion(_ repost: Event, original: Event) -> Bool {
+    let kind = original.kind.integerValue
+    let isNonArticleAddressable =
+      kind != NostrAddressReference.articleKind
+      && ((10_000..<20_000).contains(kind) || (30_000..<40_000).contains(kind))
+    return repost.kind.integerValue == 16
+      && isNonArticleAddressable
+      && !repost.tags.contains { $0.id == "a" }
+      && repostTargetEventID(from: repost) == original.id
+      && matchesRepostAuthor(original, repost: repost)
+      && (originalKind(of: repost).map { $0 == kind } ?? true)
+  }
+
+  /// Cryptographically valid signed original embedded in a repost's content,
+  /// bound to its `e` target ID and tagged author, before kind filtering.
+  static func verifiedEmbeddedEvent(from repostEvent: Event) -> Event? {
     guard !repostEvent.content.isEmpty, let data = repostEvent.content.data(using: .utf8),
       let event = try? JSONDecoder().decode(Event.self, from: data),
       repostKinds.contains(repostEvent.kind.integerValue),
-      TextNoteFeedPolicy.repostableKinds.contains(event.kind.integerValue)
-        || targetsArticleVersion(repostEvent, original: event),
       event.id == repostTargetEventID(from: repostEvent),
       matchesRepostAuthor(event, repost: repostEvent),
       !event.tags.contains(where: { $0.id == "-" }),
       NostrEventVerifier.shared.isValid(event)
+    else {
+      return nil
+    }
+    return event
+  }
+
+  /// The signed original in a repost, bound to its target ID and tagged author,
+  /// when its kind can be rendered as a reposted post or addressable card.
+  static func embeddedRepostEvent(from repostEvent: Event) -> Event? {
+    guard let event = verifiedEmbeddedEvent(from: repostEvent),
+      TextNoteFeedPolicy.repostableKinds.contains(event.kind.integerValue)
+        || targetsArticleVersion(repostEvent, original: event)
+        || targetsAddressableVersion(repostEvent, original: event)
     else {
       return nil
     }

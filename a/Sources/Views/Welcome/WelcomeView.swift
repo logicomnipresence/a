@@ -29,6 +29,7 @@ struct WelcomeView: View {
   @State private var relayCandidates: [WelcomeRelayCandidate] = []
   @State private var officialRecommendedRelays: [OfficialRecommendedRelay] = []
   @State private var selectedRelayAddresses = Set<String>()
+  @State private var showsRelayOptions = false
   @State private var isDiscoveringIdentity = false
   @State private var isLoadingOfficialRecommendations = true
   @State private var isConfirmingRelays = false
@@ -138,27 +139,9 @@ struct WelcomeView: View {
   private var relaySelectionView: some View {
     List {
       Section {
-        if isLoadingOfficialRecommendations && !foundPublishedRelayList {
-          Label {
-            Text("Loading Suggested Relays…")
-          } icon: {
-            ProgressView()
-              .controlSize(.small)
-          }
-          .foregroundStyle(.secondary)
-        } else if displayedRelayCandidates.isEmpty {
-          Label("No suggested relays available", systemImage: "antenna.radiowaves.left.and.right")
-            .foregroundStyle(.secondary)
-        } else {
-          ForEach(displayedRelayCandidates) { relay in
-            Toggle(isOn: relaySelectionBinding(relay.address)) {
-              relayRow(relay)
-            }
-            .toggleStyle(.switch)
-          }
-        }
+        relaySummaryRow
       } header: {
-        Text(foundPublishedRelayList ? "Your Published Relays" : "Suggested Relays")
+        Text(foundPublishedRelayList ? "Published Relays" : "Suggested Relays")
       } footer: {
         Text(
           foundPublishedRelayList
@@ -169,34 +152,70 @@ struct WelcomeView: View {
       .listRowBackground(Color(.secondarySystemGroupedBackground))
 
       Section {
-        HStack(spacing: 8) {
-          TextField("wss://one.example, wss://two.example", text: $customRelay)
-            .textInputAutocapitalization(.never)
-            .autocorrectionDisabled()
-            .submitLabel(.go)
-            .focused($customRelayFieldIsFocused)
-            .onSubmit {
-              guard hasRelaySelection else { return }
-              confirmSelectedRelays()
+        DisclosureGroup(isExpanded: $showsRelayOptions) {
+          if isLoadingOfficialRecommendations && !foundPublishedRelayList {
+            Label {
+              Text("Loading Suggested Relays…")
+            } icon: {
+              ProgressView()
+                .controlSize(.small)
             }
-
-          if !customRelay.isEmpty {
-            Button {
-              customRelay = ""
-            } label: {
-              Image(systemName: "xmark.circle.fill")
-                .foregroundStyle(.secondary)
+            .foregroundStyle(.secondary)
+          } else if displayedRelayCandidates.isEmpty {
+            Label("No suggested relays available", systemImage: "antenna.radiowaves.left.and.right")
+              .foregroundStyle(.secondary)
+          } else {
+            ForEach(displayedRelayCandidates) { relay in
+              Toggle(isOn: relaySelectionBinding(relay.address)) {
+                relayRow(relay)
+              }
+              .toggleStyle(.switch)
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Clear relay")
+          }
+        } label: {
+          HStack {
+            Text(foundPublishedRelayList ? "Published Relays" : "Customize Relays")
+              .foregroundStyle(.primary)
+            Spacer()
+            Text(relayOptionsSummaryLabel)
+              .font(.subheadline)
+              .foregroundStyle(.secondary)
           }
         }
-      } header: {
-        Text("Custom")
-      } footer: {
-        Text("Paste one relay, or several separated by commas.")
       }
       .listRowBackground(Color(.secondarySystemGroupedBackground))
+
+      if showsRelayOptions {
+        Section {
+          HStack(spacing: 8) {
+            TextField("wss://one.example, wss://two.example", text: $customRelay)
+              .textInputAutocapitalization(.never)
+              .autocorrectionDisabled()
+              .submitLabel(.go)
+              .focused($customRelayFieldIsFocused)
+              .onSubmit {
+                guard hasRelaySelection else { return }
+                confirmSelectedRelays()
+              }
+
+            if !customRelay.isEmpty {
+              Button {
+                customRelay = ""
+              } label: {
+                Image(systemName: "xmark.circle.fill")
+                  .foregroundStyle(.secondary)
+              }
+              .buttonStyle(.plain)
+              .accessibilityLabel("Clear relay")
+            }
+          }
+        } header: {
+          Text("Custom")
+        } footer: {
+          Text("Paste one relay, or several separated by commas.")
+        }
+        .listRowBackground(Color(.secondarySystemGroupedBackground))
+      }
 
       if let relayErrorMessage {
         Section {
@@ -225,9 +244,99 @@ struct WelcomeView: View {
       .padding(.vertical, 10)
       .background(.bar)
     }
-    .onChange(of: customRelay) { _, address in
+    .onChange(of: customRelay) { _, _ in
       relayErrorMessage = nil
     }
+    .onChange(of: showsRelayOptions) { _, isExpanded in
+      if !isExpanded {
+        customRelayFieldIsFocused = false
+      }
+    }
+  }
+
+  @ViewBuilder
+  private var relaySummaryRow: some View {
+    if isLoadingOfficialRecommendations && !foundPublishedRelayList && relayCandidates.isEmpty {
+      HStack(spacing: 12) {
+        ProgressView()
+          .controlSize(.small)
+          .frame(width: 24)
+
+        VStack(alignment: .leading, spacing: 2) {
+          Text("Preparing Recommended Relays…")
+            .font(.body.weight(.semibold))
+            .foregroundStyle(.primary)
+          Text("Choosing default relays so you can get started right away.")
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
+      .padding(.vertical, 4)
+    } else {
+      let selectedCount = activeSelectedRelayAddresses.count
+      HStack(alignment: .top, spacing: 12) {
+        Image(systemName: hasRelaySelection ? "checkmark.circle.fill" : "antenna.radiowaves.left.and.right")
+          .font(.title3)
+          .foregroundStyle(hasRelaySelection ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+          .frame(width: 24)
+          .padding(.top, 2)
+
+        VStack(alignment: .leading, spacing: 4) {
+          Text(relaySummaryTitle(selectedCount: selectedCount))
+            .font(.body.weight(.semibold))
+            .foregroundStyle(.primary)
+
+          Text(relaySummaryMessage)
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+        }
+      }
+      .padding(.vertical, 4)
+    }
+  }
+
+  private var activeSelectedRelayAddresses: Set<String> {
+    var addresses = Set(
+      displayedRelayCandidates
+        .map(\.address)
+        .filter { selectedRelayAddresses.contains($0) }
+    )
+    for customURL in PublishedRelayListPolicy.normalizedRelayURLs(from: customRelay) {
+      addresses.insert(customURL.absoluteString)
+    }
+    return addresses
+  }
+
+  private var relayOptionsSummaryLabel: String {
+    if isLoadingOfficialRecommendations && !foundPublishedRelayList && relayCandidates.isEmpty {
+      return "Loading…"
+    }
+    let count = activeSelectedRelayAddresses.count
+    return "\(count) selected"
+  }
+
+  private func relaySummaryTitle(selectedCount: Int) -> String {
+    guard hasRelaySelection else {
+      return activeSelectedRelayAddresses.isEmpty ? "No Relays Selected" : "Choose a Relay for Posts"
+    }
+    if foundPublishedRelayList {
+      return selectedCount == 1 ? "1 Published Relay Ready" : "\(selectedCount) Published Relays Ready"
+    }
+    return selectedCount == 1 ? "1 Relay Ready" : "\(selectedCount) Relays Ready"
+  }
+
+  private var relaySummaryMessage: String {
+    guard hasRelaySelection else {
+      return foundPublishedRelayList
+        ? "Expand Published Relays below to turn on at least one relay or enter a custom address."
+        : "Expand Customize Relays below to choose from the recommended list or add a custom relay address."
+    }
+    if foundPublishedRelayList {
+      return "Your identity's relays are already selected. Tap Use These Relays below to continue, or expand Published Relays to review them or add a custom address."
+    }
+    return "Recommended relays are already selected so you can start right away. Tap Continue below to accept them, or expand Customize Relays if you want to pick different ones or add your own."
   }
 
   private var displayedRelayCandidates: [WelcomeRelayCandidate] {
@@ -809,10 +918,14 @@ struct WelcomeView: View {
         isDMInbox: recommendation.directMessages
       )
     }
-    let defaultRelay = relayCandidates.first { $0.reads || $0.writes } ?? relayCandidates.first
-    selectedRelayAddresses = Set(defaultRelay.map { [$0.address] } ?? [])
+    selectedRelayAddresses = WelcomeRelaySelectionPolicy.defaultSelectedAddresses(
+      from: relayCandidates
+    )
     foundPublishedRelayList = false
     isDiscoveringIdentity = false
+    if !isLoadingOfficialRecommendations && relayCandidates.isEmpty {
+      showsRelayOptions = true
+    }
   }
 
   @MainActor
@@ -873,7 +986,23 @@ enum WelcomeFlowMode: Hashable {
   }
 }
 
-private struct WelcomeRelayCandidate: Identifiable, Hashable {
+enum WelcomeRelaySelectionPolicy {
+  static let defaultRecommendedSelectionCount = 2
+
+  /// Pre-selects the first two recommended relays while ensuring at least one
+  /// selected relay can handle posts when any candidate supports them.
+  static func defaultSelectedAddresses(from candidates: [WelcomeRelayCandidate]) -> Set<String> {
+    var selected = Array(candidates.prefix(defaultRecommendedSelectionCount))
+    if !selected.contains(where: { $0.reads || $0.writes }),
+      let postCandidate = candidates.first(where: { $0.reads || $0.writes })
+    {
+      selected.append(postCandidate)
+    }
+    return Set(selected.map(\.address))
+  }
+}
+
+struct WelcomeRelayCandidate: Identifiable, Hashable {
   var id: String { address }
   let address: String
   let reads: Bool

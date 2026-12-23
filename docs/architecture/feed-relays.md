@@ -7,6 +7,9 @@ and 16) through the existing scope and relay plan. Profile and NIP-22 thread
 queries also request standalone voice replies. A repost can refer to a voice
 reply or a NIP-22 comment. Cached and live rows apply the same scope and reply rules.
 
+A plain note with no visible text, quote or attached media (`FeedItem.isBlankNote`)
+is not listed in any feed. It stays stored.
+
 ## Post deletion delivery
 
 A full keypair can request deletion of its own supported regular posts,
@@ -49,8 +52,9 @@ control their own copies.
   request or whose connection failed leaves the cursor of the relays that
   answered in place, because a write-only relay refuses every read. A write
   relay that timed out keeps the outbox page without a cursor. A write relay
-  that closes the request with NIP-01's `restricted:` never serves reads, so
-  once another write relay answered it no longer keeps the history open.
+  that closes the request with NIP-01's `restricted:` or an explicit `"does not
+  accept REQs"` refusal never serves reads, so once another write relay answered
+  it no longer keeps the history open.
 - A profile's Reposts filter is its own scope: the store and every relay are
   asked for kinds 6 and 16 only, with their own rows and cursor. The other
   profile filters share one scope and select from its loaded posts.

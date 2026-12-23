@@ -693,9 +693,13 @@ final class EmbeddedEventTests: XCTestCase {
   // MARK: Lookup-only events
 
   func testTypedPostKindsSupportedByReferenceLookup() {
-    XCTAssertEqual(LookupOnlyEventKind.all, [1068, 1222, 1244, 20])
+    XCTAssertEqual(LookupOnlyEventKind.all, [1068, 1222, 1244, 20, 21, 22, 1063, 9802])
     XCTAssertTrue(LookupOnlyEventKind.contains(1068))
     XCTAssertTrue(LookupOnlyEventKind.contains(20))
+    XCTAssertTrue(LookupOnlyEventKind.contains(21))
+    XCTAssertTrue(LookupOnlyEventKind.contains(22))
+    XCTAssertTrue(LookupOnlyEventKind.contains(1063))
+    XCTAssertTrue(LookupOnlyEventKind.contains(9802))
     XCTAssertFalse(LookupOnlyEventKind.contains(1))
     XCTAssertFalse(LookupOnlyEventKind.contains(1111))
   }
@@ -703,7 +707,7 @@ final class EmbeddedEventTests: XCTestCase {
   func testLookupOnlyFilterSelectsOneIDOfTheseKinds() throws {
     let filter = try jsonObject(try XCTUnwrap(LookupOnlyEventKind.filterJSON(id: pollID)))
     XCTAssertEqual(filter["ids"] as? [String], [pollID])
-    XCTAssertEqual(filter["kinds"] as? [Int], [1068, 1222, 1244, 20])
+    XCTAssertEqual(filter["kinds"] as? [Int], [1068, 1222, 1244, 20, 21, 22, 1063, 9802])
     XCTAssertEqual(filter["limit"] as? Int, 1)
   }
 
@@ -952,6 +956,85 @@ final class EmbeddedEventTests: XCTestCase {
     )
   }
 
+  func testArticleDocumentReadsBlocksAddressAndConversationReference() throws {
+    let author = String(repeating: "a", count: 64)
+    let markdown = """
+      # Heading
+
+      First line
+      continues here.
+
+      > quoted
+      > text
+
+      - one
+      - two
+        more
+
+      1. first
+      2. second
+
+      ```
+      let x = 1
+      ```
+
+      ![Cover](https://cdn.example.com/p.png)
+      ![Local](file:///etc/passwd)
+
+      ---
+      Tail
+      """
+    let document = try XCTUnwrap(NostrArticleDocument(
+      id: String(repeating: "b", count: 64), publicKey: author, kind: 30023,
+      createdAt: Date(timeIntervalSince1970: 100),
+      tags: [
+        NostrTag(id: "d", values: ["on-relays"]),
+        NostrTag(id: "title", values: ["On relays"]),
+        NostrTag(id: "image", values: ["https://cdn.example.com/cover.jpg"]),
+        NostrTag(id: "published_at", values: ["50"]),
+      ],
+      content: markdown
+    ))
+    XCTAssertEqual(document.title, "On relays")
+    XCTAssertEqual(document.imageURL?.absoluteString, "https://cdn.example.com/cover.jpg")
+    XCTAssertEqual(document.publishedAt, Date(timeIntervalSince1970: 50))
+    XCTAssertEqual(document.address?.coordinate, "30023:\(author):on-relays")
+    XCTAssertEqual(
+      document.blocks,
+      [
+        .heading(level: 1, text: "Heading"),
+        .paragraph("First line continues here."),
+        .quote("quoted text"),
+        .list(ordered: false, items: ["one", "two more"]),
+        .list(ordered: true, items: ["first", "second"]),
+        .code("let x = 1"),
+        .image(url: URL(string: "https://cdn.example.com/p.png")!, alt: "Cover"),
+        .paragraph("![Local](file:///etc/passwd)"),
+        .rule,
+        .paragraph("Tail"),
+      ]
+    )
+    // The conversation of the article is its address, not one edition.
+    guard case .address(let coordinate, let eventID, let kind, _, _) = document.threadReference
+    else { return XCTFail("Expected an address thread") }
+    XCTAssertEqual(coordinate, "30023:\(author):on-relays")
+    XCTAssertEqual(eventID, document.eventID)
+    XCTAssertEqual(kind, 30023)
+    XCTAssertNil(NostrArticleDocument(
+      id: "x", publicKey: author, kind: 1, createdAt: Date(), tags: [], content: "note"))
+  }
+
+  func testArticleThreadItemUsesTheArticleAddressAsRoot() throws {
+    let article = try event(
+      id: pollID, kind: 30023, publicKey: alice, createdAt: 1_700_000_000,
+      tags: [["d", "slug"], ["title", "T"]], content: "Body"
+    )
+    let item = try XCTUnwrap(ThreadItem(event: article))
+    XCTAssertEqual(item.reference.canonicalKey, "a:30023:\(alice):slug")
+    XCTAssertEqual(item.reference.eventID, pollID)
+    XCTAssertEqual(item.target.commentProtocol, .nip22)
+  }
+
   func testMalformedLookupOnlyEventsAreUnsupported() throws {
     // One option is not a poll.
     XCTAssertNil(
@@ -963,6 +1046,188 @@ final class EmbeddedEventTests: XCTestCase {
     XCTAssertNil(
       LookupOnlyEvent(event: try event(kind: 1222, publicKey: alice, content: "not a url"))
     )
+    // A video post without a video URL or with an image MIME type.
+    XCTAssertNil(LookupOnlyEvent(event: try event(kind: 21, publicKey: alice, content: "no video")))
+    XCTAssertNil(
+      LookupOnlyEvent(
+        event: try event(
+          kind: 22,
+          publicKey: alice,
+          tags: [["imeta", "url https://cdn.example.com/a.jpg", "m image/jpeg"]],
+          content: "not a video"
+        )
+      )
+    )
+    // File metadata without an http(s) URL, or an empty highlight.
+    XCTAssertNil(LookupOnlyEvent(event: try event(kind: 1063, publicKey: alice, content: "no url")))
+    XCTAssertNil(LookupOnlyEvent(event: try event(kind: 9802, publicKey: alice, content: "   ")))
+  }
+
+  func testVideoFileMetadataAndHighlightEventsParseAndRoundTrip() async throws {
+    let videoEvent = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "1", count: 64),
+      kind: .custom(22),
+      tags: [
+        EventTag(id: "title", otherInformation: "Short clip"),
+        EventTag(
+          id: "imeta",
+          otherInformation: "url https://cdn.example.com/clip.mp4",
+          "m video/mp4",
+          "dim 1080x1920",
+          "duration 18.5"
+        ),
+      ],
+      content: "Vertical demo",
+      createdAt: Timestamp(timestamp: 1_700_000_010)
+    )
+    let parsedVideo = try XCTUnwrap(LookupOnlyEvent(event: videoEvent))
+    XCTAssertEqual(parsedVideo.kind, 22)
+    guard case .video(let videoPost) = parsedVideo.content else {
+      return XCTFail("Expected a NIP-71 short video")
+    }
+    XCTAssertTrue(videoPost.isShort)
+    XCTAssertEqual(videoPost.title, "Short clip")
+    XCTAssertEqual(videoPost.width, 1080)
+    XCTAssertEqual(videoPost.height, 1920)
+    let videoPresentation = EventPresentationModel(videoPost: videoPost, tags: parsedVideo.tags)
+    XCTAssertEqual(videoPresentation.videoUrl, URL(string: "https://cdn.example.com/clip.mp4"))
+    XCTAssertEqual(videoPresentation.mediaDimensions[videoPost.url], EventMediaDimensions(width: 1080, height: 1920))
+
+    let fileEvent = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "1", count: 64),
+      kind: .custom(1063),
+      tags: [
+        EventTag(id: "url", otherInformation: "https://files.example.com/whitepaper.pdf"),
+        EventTag(id: "m", otherInformation: "application/pdf"),
+        EventTag(id: "size", otherInformation: "512000"),
+      ],
+      content: "Protocol whitepaper",
+      createdAt: Timestamp(timestamp: 1_700_000_020)
+    )
+    let parsedFile = try XCTUnwrap(LookupOnlyEvent(event: fileEvent))
+    guard case .fileMetadata(let file) = parsedFile.content else {
+      return XCTFail("Expected NIP-94 file metadata")
+    }
+    XCTAssertEqual(file.mediaKind, .file)
+    XCTAssertEqual(file.displayName, "whitepaper.pdf")
+    XCTAssertEqual(file.byteCount, 512_000)
+
+    // NIP-84 highlight wrapped in a kind 16 generic repost (exact Amethyst/bignot.es shape).
+    let authorKey = try XCTUnwrap(privkey_to_pubkey(privkey: String(repeating: "3", count: 64)))
+    let articleCoord = "30023:\(authorKey):wtf-is-nostrocket-anyway-40a124"
+    let articleVersionID = String(repeating: "d", count: 64)
+    let highlightEvent = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "1", count: 64),
+      kind: .custom(9802),
+      tags: [
+        EventTag(id: "a", otherInformation: articleCoord, "wss://bignot.es"),
+        EventTag(id: "e", otherInformation: articleVersionID, "wss://bignot.es"),
+        EventTag(id: "p", otherInformation: authorKey, "wss://bignot.es", "author"),
+        EventTag(id: "comment", otherInformation: "Worth reading twice"),
+      ],
+      content: "Psychopath-proof, so nobody has to defend against parasites.",
+      createdAt: Timestamp(timestamp: 1_700_000_030)
+    )
+    let highlightJSON = String(decoding: try JSONEncoder().encode(highlightEvent), as: UTF8.self)
+    let repostWrapper = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "2", count: 64),
+      kind: .custom(16),
+      tags: [
+        EventTag(id: "k", otherInformation: "9802"),
+        EventTag(id: "p", otherInformation: highlightEvent.publicKey),
+        EventTag(id: "e", otherInformation: highlightEvent.id, "wss://bignot.es/", highlightEvent.publicKey),
+      ],
+      content: highlightJSON,
+      createdAt: Timestamp(timestamp: 1_700_000_040)
+    )
+
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    try await store.insert([videoEvent, fileEvent, repostWrapper])
+    let pastedRepost = NostrEventReference(id: repostWrapper.id, kind: 16, publicKey: repostWrapper.publicKey)
+    let resolved = await JobRunner().run(EventReferenceLookupJob(
+      reference: pastedRepost, allowsExternalRelayReads: false, nostrData: .shared, store: store
+    ))
+    guard case .note(let item) = resolved else {
+      return XCTFail("Expected resolved repost of highlight")
+    }
+    XCTAssertEqual(item.kind, 9802)
+    XCTAssertEqual(item.eventId, highlightEvent.id)
+    XCTAssertNil(item.unresolvedRepostReference)
+    guard case .highlight(let highlight)? = item.typedContent else {
+      return XCTFail("Expected typed highlight content")
+    }
+    XCTAssertEqual(highlight.quote, "Psychopath-proof, so nobody has to defend against parasites.")
+    XCTAssertEqual(highlight.comment, "Worth reading twice")
+    XCTAssertEqual(highlight.sourceAuthorPublicKey, authorKey.lowercased())
+    guard case .address(let sourceAddress)? = highlight.source else {
+      return XCTFail("Expected article coordinate to take precedence over version e tag")
+    }
+    XCTAssertEqual(sourceAddress.coordinate, articleCoord.lowercased())
+    XCTAssertEqual(sourceAddress.relayHints, ["wss://bignot.es"])
+  }
+
+  @MainActor
+  func testUnsupportedEventKindsResolveExplicitlyInsteadOfNotFound() async throws {
+    let store = try NostrEventStore(writer: DatabaseQueue())
+    let torrentEvent = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "1", count: 64),
+      kind: .custom(2003),
+      tags: [EventTag(id: "title", otherInformation: "Linux ISO")],
+      content: "NIP-35 torrent",
+      createdAt: Timestamp(timestamp: 1_700_000_050)
+    )
+    let torrentJSON = String(decoding: try JSONEncoder().encode(torrentEvent), as: UTF8.self)
+    let repostOfTorrent = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "2", count: 64),
+      kind: .custom(16),
+      tags: [
+        EventTag(id: "e", otherInformation: torrentEvent.id),
+        EventTag(id: "p", otherInformation: torrentEvent.publicKey),
+        EventTag(id: "k", otherInformation: "2003"),
+      ],
+      content: torrentJSON,
+      createdAt: Timestamp(timestamp: 1_700_000_060)
+    )
+    try await store.insert([torrentEvent, repostOfTorrent])
+
+    // 1. Explicit unsupported kind in nevent TLV resolves immediately without external relay prompts.
+    let explicitRef = NostrEventReference(
+      id: torrentEvent.id,
+      relayHints: ["wss://external.example"],
+      kind: 2003,
+      publicKey: torrentEvent.publicKey
+    )
+    let explicitResult = await JobRunner().run(EventReferenceLookupJob(
+      reference: explicitRef, allowsExternalRelayReads: false, nostrData: .shared, store: store
+    ))
+    guard case .unsupportedKind(2003) = explicitResult else {
+      return XCTFail("Expected .unsupportedKind(2003), got \(explicitResult)")
+    }
+
+    // 2. Kindless note/nevent resolved by ID inspects the verified event's kind.
+    let kindlessRef = NostrEventReference(id: torrentEvent.id)
+    let kindlessResult = await JobRunner().run(EventReferenceLookupJob(
+      reference: kindlessRef, allowsExternalRelayReads: false, nostrData: .shared, store: store
+    ))
+    guard case .unsupportedKind(2003) = kindlessResult else {
+      return XCTFail("Expected .unsupportedKind(2003), got \(kindlessResult)")
+    }
+
+    // 3. Repost wrapper embedding an unsupported original reports the embedded event's kind.
+    let repostRow = try XCTUnwrap(FeedItem(networkEvent: repostOfTorrent))
+    let originalRef = try XCTUnwrap(repostRow.unresolvedRepostReference)
+    let storeWithoutStandalone = try NostrEventStore(writer: DatabaseQueue())
+    try await storeWithoutStandalone.insert([repostOfTorrent])
+    let embeddedResult = await JobRunner().run(EventReferenceLookupJob(
+      reference: originalRef,
+      allowsExternalRelayReads: false,
+      nostrData: .shared,
+      repostEventID: repostOfTorrent.id,
+      store: storeWithoutStandalone
+    ))
+    guard case .unsupportedKind(2003) = embeddedResult else {
+      return XCTFail("Expected .unsupportedKind(2003) from embedded repost payload, got \(embeddedResult)")
+    }
   }
 
   // MARK: Polls
@@ -2193,5 +2458,23 @@ final class VideoFeedTests: XCTestCase {
     ]
     let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
     return try JSONDecoder().decode(Event.self, from: data)
+  }
+}
+
+final class HighlightPassageTests: XCTestCase {
+  func testFragmentIsSplitOutOfItsContext() {
+    let passage = HighlightPassage(quote: "hard to fork", context: "Avoid what is hard\nto fork: domains.")
+    XCTAssertEqual(passage.before, "Avoid what is ")
+    XCTAssertEqual(passage.fragment, "hard\nto fork")
+    XCTAssertEqual(passage.after, ": domains.")
+  }
+
+  func testMissingOrUnrelatedContextLeavesOnlyTheQuote() {
+    for context in [nil, "Something else entirely."] {
+      let passage = HighlightPassage(quote: "Avoid shared assets.", context: context)
+      XCTAssertEqual(passage.before, "")
+      XCTAssertEqual(passage.fragment, "Avoid shared assets.")
+      XCTAssertEqual(passage.after, "")
+    }
   }
 }

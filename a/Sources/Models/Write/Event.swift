@@ -1623,21 +1623,27 @@ enum NIP10 {
     replyPublicKey: String,
     rootRelayHint: String? = nil,
     replyRelayHint: String? = nil,
+    rootAddress: String? = nil,
     participantPublicKeys: Set<String> = [],
     parseProfileMentions: Bool = true
   ) -> NostrWriteEventDraft {
     let normalizedContent = parseProfileMentions ? NIP27.normalizedContent(content) : content
+    // A kind 1 reply under an addressable root (an article) names the root by
+    // its coordinate, as NIP-10 clients do, and the note it answers by id.
     var tags: [EventTag] = [
-      replyTag(
-        eventID: rootEventID,
-        relayHint: rootRelayHint,
-        marker: "root",
-        publicKey: rootPublicKey
-      )
+      rootAddress.map {
+        EventTag(id: "a", otherInformation: $0, rootRelayHint ?? "", "root")
+      }
+        ?? replyTag(
+          eventID: rootEventID,
+          relayHint: rootRelayHint,
+          marker: "root",
+          publicKey: rootPublicKey
+        )
     ]
     var nips: Set<NostrWriteEventDraft.NIP> = [.nip01, .nip10]
 
-    if replyEventID != rootEventID {
+    if rootAddress != nil || replyEventID != rootEventID {
       tags.append(
         replyTag(
           eventID: replyEventID,

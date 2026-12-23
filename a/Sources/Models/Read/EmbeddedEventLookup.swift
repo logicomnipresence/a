@@ -63,6 +63,54 @@ enum EmbeddedEventLookup {
     return article
   }
 
+  /// The signed event the article reader opens: the newest edition for an
+  /// address, or exactly the named edition. The device's own copy answers
+  /// first, so a stored article opens without waiting for a relay.
+  static func storedArticleEvent(for target: ArticleReaderTarget) async -> Event? {
+    switch target {
+    case .address(let reference):
+      guard reference.isArticle else { return nil }
+      let events = (try? await NostrEventStore.shared.events(matching: StoreFilter(
+        authors: [reference.publicKey], kinds: [reference.kind],
+        tags: ["d": [reference.identifier]], limit: 10
+      ))) ?? []
+      return events.filter(reference.matches).max {
+        $0.createdAt.timestamp < $1.createdAt.timestamp
+      }
+    case .version(let reference):
+      guard let event = try? await NostrEventStore.shared.event(id: reference.id),
+        event.kind.integerValue == NostrAddressReference.articleKind
+      else { return nil }
+      return event
+    }
+  }
+
+  static func articleEvent(
+    for target: ArticleReaderTarget,
+    activeRelayURLs: [URL],
+    modelContainer: ModelContainer,
+    allowsExternalRelayReads: Bool
+  ) async -> Event? {
+    switch target {
+    case .address(let reference):
+      guard reference.isArticle else { return nil }
+      return await newestEvent(
+        for: reference, activeRelayURLs: activeRelayURLs, modelContainer: modelContainer,
+        allowsExternalRelayReads: allowsExternalRelayReads
+      )
+    case .version(let reference):
+      let hints = reference.relayHints.compactMap(PublishedRelayListPolicy.normalizedRelayURL)
+      let relays = PublishedRelayListPolicy.uniqueURLs(
+        allowsExternalRelayReads ? activeRelayURLs + hints : activeRelayURLs
+      )
+      let lookup = NostrEventReference(
+        id: reference.id, relayHints: reference.relayHints,
+        kind: NostrAddressReference.articleKind, publicKey: reference.publicKey
+      )
+      return await lookupExactEvent(lookup, relays: relays).value
+    }
+  }
+
   // MARK: Other addressable events
 
   static func cachedAddressable(for reference: NostrAddressReference) -> NostrAddressableSummary? {
@@ -381,6 +429,8 @@ enum EmbeddedEventLookup {
 enum EventReferenceResolution {
   case note(FeedItem)
   case lookupOnly(LookupOnlyEvent)
+  /// The referenced event exists (or declares a kind) outside the app's supported event kinds.
+  case unsupportedKind(Int)
   /// Not on this device's relays, and External Relay Reads protection asks
   /// before these relays are contacted.
   case needsExternalRelayApproval([URL])
@@ -412,10 +462,18 @@ struct EventReferenceLookupJob: Job {
     return JobKey("event-reference:\(reference.id):\(kind):\(author):\(relayAccess):\(repostEventID ?? ""):\(reference.relayHints)")
   }
 
+  static func isSupportedOriginalKind(_ kind: Int) -> Bool {
+    kind == 1 || kind == 1111 || LookupOnlyEventKind.contains(kind)
+  }
+
+  static func isSupportedReferenceKind(_ kind: Int) -> Bool {
+    isSupportedOriginalKind(kind) || NIP18.repostKinds.contains(kind)
+  }
+
   func run(_ context: JobContext) async -> EventReferenceResolution {
     let resolution = await execute(context)
     switch resolution {
-    case .note, .lookupOnly, .notFound, .expired:
+    case .note, .lookupOnly, .unsupportedKind, .notFound, .expired:
       context.report(.finished(.complete))
     case .needsExternalRelayApproval, .couldNotLoad:
       context.report(.finished(.incomplete))
@@ -427,13 +485,16 @@ struct EventReferenceLookupJob: Job {
     if repostEventID != nil || reference.isRepost || reference.kind == nil {
       return await resolveExactReference(context)
     }
+    if let kind = reference.kind, !Self.isSupportedReferenceKind(kind) {
+      return .unsupportedKind(kind)
+    }
     if await store.isExpired(reference) { return .expired }
 
     // 1. Device caches & configured/connected relays (never touches external relays).
     var incompleteLookup = false
     let localAndTrusted = await resolveLocalAndTrusted(context)
     switch localAndTrusted {
-    case .note, .lookupOnly, .expired:
+    case .note, .lookupOnly, .unsupportedKind, .expired:
       return localAndTrusted
     case .couldNotLoad:
       incompleteLookup = true
@@ -504,7 +565,7 @@ struct EventReferenceLookupJob: Job {
     )
     if let externalResolution = await resolveExternal(context, plan: plan) {
       switch externalResolution {
-      case .note, .lookupOnly, .expired:
+      case .note, .lookupOnly, .unsupportedKind, .expired:
         return externalResolution
       case .couldNotLoad:
         incompleteLookup = true
@@ -547,17 +608,28 @@ struct EventReferenceLookupJob: Job {
 
     func resolution(for event: Event) -> EventReferenceResolution {
       if NIP40.hasExpired(NIP40.expiration(of: event)) { return .expired }
-      if NIP18.repostKinds.contains(event.kind.integerValue) {
+      let actualKind = event.kind.integerValue
+      if NIP18.repostKinds.contains(actualKind) {
         guard repostEventID == nil, let repost = FeedStoreReader.items(from: [event], store: store).first
         else { return .notFound }
         return .note(repost)
       }
-      return resolvedOriginal(event) ?? .notFound
+      if let resolved = resolvedOriginal(event) {
+        return resolved
+      }
+      return Self.isSupportedOriginalKind(actualKind) ? .notFound : .unsupportedKind(actualKind)
     }
 
     if await store.isExpired(target) { return .expired }
     if let local = try? await store.event(id: target.id), EmbeddedEventLookup.matches(local, target) {
       return resolution(for: local)
+    }
+    if let repostEventID,
+      let wrapper = try? await store.event(id: repostEventID),
+      let embedded = NIP18.verifiedEmbeddedEvent(from: wrapper),
+      EmbeddedEventLookup.matches(embedded, target)
+    {
+      return resolution(for: embedded)
     }
     if canRecover, let original = try? await store.recoverOriginal(matching: target) {
       return resolution(for: original)

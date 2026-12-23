@@ -495,8 +495,7 @@ struct ProfileDetailView: View {
         ProfileFeedRow(item: item, supplement: supplementStore.supplement(for: item))
       },
       footer: ProfileFeedFooterState(
-        pageState: profileFeedController.isBootstrappingLatest && textNotes.isEmpty
-          ? .loading : profileFeedController.olderPageState,
+        pageState: profileFeedController.footerPageState(isEmpty: textNotes.isEmpty),
         filter: selectedFeedFilter,
         isEmpty: textNotes.isEmpty
       ),
@@ -723,7 +722,12 @@ struct ProfileDetailView: View {
       .frame(maxWidth: .infinity)
       .padding(.vertical, 18)
     case .loading:
-      EventCardSkeleton(accessibilityLabel: "Loading older posts", fadesBottom: true)
+      EventCardSkeleton(
+        accessibilityLabel: state.isEmpty
+          ? state.filter.initialLoadingAccessibilityLabel
+          : "Loading older posts",
+        fadesBottom: true
+      )
         .padding(.horizontal)
         .opacity(0.9)
     case .available, .continueManually, .retry:
@@ -1667,6 +1671,16 @@ enum ProfileFeedFilter: String, CaseIterable, Identifiable {
     case .replies: return "Replies"
     case .reposts: return "Reposts"
     case .mentions: return "Mentions"
+    }
+  }
+
+  var initialLoadingAccessibilityLabel: String {
+    switch self {
+    case .all: return "Loading activity"
+    case .posts: return "Loading notes"
+    case .replies: return "Loading replies"
+    case .reposts: return "Loading reposts"
+    case .mentions: return "Loading mentions"
     }
   }
 

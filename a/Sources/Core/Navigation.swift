@@ -63,6 +63,8 @@ final class AppNavigation: ObservableObject {
     case chat(publicKey: String)
     case event(reference: NostrEventReference)
     case thread(target: ThreadTarget)
+    /// The reader of a NIP-23 article: its newest edition or one fixed edition.
+    case article(ArticleReaderTarget)
     case messages
     case newChat
     case notifications
@@ -183,6 +185,7 @@ final class AppNavigation: ObservableObject {
       case .chat: return "chat"
       case .event: return "event"
       case .thread: return "thread"
+      case .article: return "article"
       case .messages: return "messages"
       case .newChat: return "new-chat"
       case .notifications: return "notifications"

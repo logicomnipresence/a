@@ -50,6 +50,47 @@ for a user-initiated YouTube player.
 - Unknown links remain ordinary links or use the generic link-preview path.
 - Sensitive-content and attachment-loading policies still apply at rendering.
 
+## Article reader
+
+Opening an article card (feed, quote, search, thread or repost) pushes the typed
+route `.article(ArticleReaderTarget)`; no card opens the web by tapping.
+
+- **Target**: an address (`naddr`) reads the newest edition; a `nevent` of a
+  `kind: 30023` reads exactly that edition and never a newer one. The device's
+  copy answers first and a relay then supplies a newer edition for an address.
+- **Model**: `NostrArticleDocument` (`NostrArticleDocument.swift`) is parsed below
+  SwiftUI from the signed event. It holds the tags, the title, summary, cover and
+  the body as `Block`s (heading, paragraph, quote, list, code, image, rule). The
+  feed card keeps the light `NostrArticle`; only the reader holds the blocks, so
+  the bounded article cache never carries article bodies. Bodies are cut at
+  `maximumContentLength` and `maximumBlocks`. Pictures need an http(s) address;
+  anything else stays text. Inline emphasis and links are rendered from the
+  block text.
+- **Style**: serif type (`ArticlePaper.font`) on a quiet gray page that follows the
+  appearance, with a reading column no wider than 680 pt. Pictures follow
+  attachment-loading rules (manual mode shows `Load Image`); content warnings and
+  hidden or blocked authors apply as in any post.
+- **Comments** are the article's own thread: `ThreadItem` of a `kind: 30023`
+  names its address (`a:30023:pubkey:d`), so the reader pushes `.thread` and
+  comments publish as NIP-22 with the `A` root. Thread screens show the article
+  as its card (`ThreadArticleCard`), never its body.
+
+## Replies of every kind
+
+The kind of a reply follows the note it answers:
+
+| Answers | Published | Protocol |
+| --- | --- | --- |
+| `kind 1` | `kind 1` | NIP-10 (root by `e`, or by an `a` tag marked `root` under an article) |
+| `kind 1111`, voice reply | `kind 1111` | NIP-22 |
+| any other kind (article, poll, picture, video, highlight, ...) | `kind 1111` | NIP-22 |
+
+Threads read both: an addressable or typed root accepts NIP-22 comments and
+legacy `kind 1` replies. A `kind 1` is an article reply only when its `a` tag is
+marked `root` or `reply`; unmarked and `mention` address tags are references.
+A `kind 1` is a direct child of the comment its `reply` tag names, whatever root
+its own tags carry, and a comment on a `kind 1` legacy note is listed under it.
+
 ## Media rendering and caching
 
 Image and video bytes are fetched by the renderer, below the layer that queries
@@ -107,24 +148,35 @@ is created at all; the caches below only make a created view cheaper.
 
 Direct messages play decrypted local files and never go through this cache.
 
-## Articles, polls, voice messages and picture posts
+## Articles, polls, voice messages, media posts, files and highlights
 
 The app resolves these references by id or `naddr` coordinate. Polls,
-voice posts and picture posts also have a direct feed role. Articles are
-requested when referenced.
+voice posts, picture posts, video posts, file metadata and highlights also
+have a direct feed role. Articles and other addressable events are requested
+when referenced or reposted via `kind: 16`.
 
 | Embed | Kind | Model | Card |
 | --- | --- | --- | --- |
-| Article (NIP-23) | 30023 via `naddr` | `NostrAddressReference`, `NostrArticle` | `ArticleReferencePreview` |
+| Article (NIP-23) | 30023 via `naddr` / `kind: 16` | `NostrAddressReference`, `NostrArticle` | `ArticleReferencePreview`, `RepostedArticlePreview` |
+| Addressable event | `10000..<20000`, `30000..<40000` (non-30023) | `NostrAddressReference`, `NostrAddressableSummary` | `AddressableReferencePreview`, `RepostedAddressPreview` |
 | Poll (NIP-88) | 1068 | `NostrPoll`, `NostrPollTally` | `NostrPollView` |
 | Voice message (NIP-A0) | 1222, 1244 | `NostrVoiceMessage` | `VoiceMessageEmbed` |
 | Picture post (NIP-68) | 20 | `NostrPicturePost` | `PicturePostCaption` and the note media renderer |
+| Video post (NIP-71) | 21, 22 | `NostrVideoPost` | `MediaPostCaption` and the note media renderer |
+| File metadata (NIP-94) | 1063 | `NostrFileMetadata` | Note media renderer, `VoiceMessageEmbed`, or `FileMetadataCard` |
+| Highlight (NIP-84) | 9802 | `NostrHighlight` | `NostrHighlightView` |
+
+A highlight shows one block of text (`HighlightPassage`): the fragment in bold
+inside its `context`, or the fragment alone when the context is missing or does
+not contain it. Collapsed it takes six lines (fewer in compact previews) and
+keeps the fragment in view.
 
 - **Parsing** lives in `NostrAddressReference.swift` and `LookupOnlyEvents.swift`.
   `LookupOnlyEvent` is the typed result: it keeps the id, kind, author, creation
   time and tags, and is `nil` for an event that does not parse.
-  `FeedItem(networkEvent:)` accepts text notes, polls, voice posts and picture
-  posts. Voice replies enter profiles and threads. Publication uses kind 6 for
+  `FeedItem(networkEvent:)` accepts text notes, polls, voice posts, picture
+  posts, video posts, file metadata and highlights. Voice replies enter profiles
+  and threads. Publication uses kind 6 for
   kind 1 and kind 16 for other supported originals. Reading uses the real kind
   of a supported original, including NIP-22 comments, even when a client's
   wrapper or `k` tag says otherwise. An embedded original must verify, match
@@ -140,16 +192,18 @@ requested when referenced.
   `e` tag and includes the signed original when it allows embedding. A
   protected original keeps the repost payload empty. Old cache entries can
   acquire a source through a read by exact id before publication.
-  A kind 16 article repost (NIP-23, kind 30023) can refer to the article by
-  address or to a fixed edition. The first valid article `a` tag selects
-  the current edition by coordinate and supplies its relay hint. With only
-  an `e` reference, the matching signed article in the payload supplies
-  the exact edition even after a newer edition replaces it in the store.
-  The embedded edition retains its content warning and expiration and
-  observes author deletions. Both show the repost attribution and an
-  article card without creating a standalone feed note or thread context.
-  Original Article opens or copies the `naddr` for the address and the
-  `nevent` for the fixed edition.
+  A kind 16 addressable repost can refer to a NIP-23 article (kind 30023,
+  `RepostedArticle`) or any other replaceable/addressable event (`10000..<20000`
+  and `30000..<40000`, `RepostedAddress`) by coordinate or by fixed signed
+  edition. The first valid `a` tag selects the current edition by coordinate and
+  supplies its relay hint unless a `k` tag explicitly names a different kind.
+  With only an `e` reference, the matching signed addressable event in the
+  payload supplies the exact edition even after a newer edition replaces it in
+  the store. The embedded edition retains its content warning and expiration and
+  observes author deletions. Both show the repost attribution and an article or
+  addressable summary card without creating a standalone feed note or thread
+  context. The overflow menu opens or copies the `naddr` for the coordinate and
+  the `nevent` for the fixed edition.
 - **Lookup** is `EmbeddedEventLookup`: one one-shot query per relay, from the
   reference's hints, the author's published write relays and this device's
   relays. A relay limit bounds how many run at once, never which are asked.
@@ -188,8 +242,12 @@ requested when referenced.
   without it. A relay that timed out, failed, refused (CLOSED) or could not be
   asked makes it "could not load", shown with Try Again; a timeout never reads
   as "not found". Relays that are not connected are not asked, and when none
-  can be asked the reference could not be loaded. An event with the right id
-  that is not a supported kind is "not found". When a quoted note or
+  can be asked the reference could not be loaded. A reference whose declared
+  kind is unsupported, or an exact-ID lookup that verifies an event of an
+  unsupported kind (including inside a `kind: 16` repost payload), resolves to
+  `.unsupportedKind(kind)` with an external web link instead of `"not found"`; a
+  supported kind whose payload fails structural validation remains `"not found"`.
+  When a quoted note or
   lookup-only event is in a bounded session cache, a recreated feed cell
   measures the actual quote on its first layout pass. `NostrData.cachedQuote`
   reads those caches with the same routing as the lookup and returns a typed

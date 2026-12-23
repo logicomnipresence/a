@@ -53,8 +53,8 @@ enum FeedStoreReader {
     var embeddedByRepostID: [String: Event] = [:]
     var missingOriginalIDs: [String] = []
     for event in events where NIP18.repostKinds.contains(event.kind.integerValue) {
-      if NIP18.repostedArticle(from: event) != nil {
-        // Address-based article reposts resolve the current edition by coordinate.
+      if NIP18.repostedArticle(from: event) != nil || NIP18.repostedAddress(from: event) != nil {
+        // Address-based reposts resolve the current edition by coordinate.
         continue
       } else if let embedded = NIP18.embeddedRepostEvent(from: event) {
         embeddedByRepostID[event.id] = embedded

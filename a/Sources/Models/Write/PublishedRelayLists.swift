@@ -1100,12 +1100,15 @@ enum PublishedRelayListHarvester {
 struct NostrOneShotResult {
   let outcome: SourceOutcome
   let events: [Event]
-  /// The relay refused with NIP-01's `restricted:`, so asking again gives the
-  /// same answer. A write-only relay refuses every read this way.
+  /// The relay permanently denies read subscriptions (`restricted:` or explicit
+  /// `"does not accept REQs"`), so asking again gives the same answer. A
+  /// write-only relay refuses every read this way.
   var deniesReads = false
 
   static func deniesReads(closedMessage values: [String]) -> Bool {
-    values.count > 2 && values[2].lowercased().hasPrefix("restricted:")
+    guard values.count > 2 else { return false }
+    let reason = values[2].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return reason.hasPrefix("restricted:") || reason.contains("does not accept reqs")
   }
 
   /// The relay finished its answer (EOSE).

@@ -283,7 +283,11 @@ final class HomeFeedBackpressureTests: XCTestCase {
     XCTAssertTrue(NostrOneShotResult.deniesReads(
       closedMessage: ["CLOSED", "id", "restricted: this relay does not accept REQs"]
     ))
+    XCTAssertTrue(NostrOneShotResult.deniesReads(
+      closedMessage: ["CLOSED", "id", "Denied! This relay does not accept REQs."]
+    ))
     XCTAssertFalse(NostrOneShotResult.deniesReads(closedMessage: ["CLOSED", "id", "rate-limited: slow down"]))
+    XCTAssertFalse(NostrOneShotResult.deniesReads(closedMessage: ["CLOSED", "id", "auth-required: authenticate first"]))
     XCTAssertFalse(NostrOneShotResult.deniesReads(closedMessage: ["CLOSED", "id"]))
 
     let beforeHistory = Date(timeIntervalSince1970: 1_000_000)
@@ -296,6 +300,55 @@ final class HomeFeedBackpressureTests: XCTestCase {
     let denied = try await outboxPage(outcomes: ["wss://b.example": .refused], deniesReads: true).page
     XCTAssertFalse(denied.exhausted)
     XCTAssertTrue(denied.hasUnansweredSources)
+  }
+
+  @MainActor
+  func testBootstrapLatestPageRunsThroughJobRunnerAndResolvesEmptyFooterLoadingState() async throws {
+    let store = try makeStore()
+    let privateKey = String(repeating: "1", count: 64)
+    let repost = try NostrEventFactory.signedEvent(
+      privateKeyHex: privateKey,
+      kind: .custom(6),
+      tags: [EventTag(id: "e", otherInformation: String(repeating: "f", count: 64))],
+      content: "",
+      createdAt: Timestamp(timestamp: 1_790_000_000)
+    )
+    let repostItem = try XCTUnwrap(FeedItem(networkEvent: repost))
+    let (hold, release) = AsyncStream.makeStream(of: Void.self)
+    let readingSourcesStarted = expectation(description: "Bootstrap job entered readingSources")
+
+    let controller = HomeFeedController(
+      store: store,
+      ingester: RelayEventIngester(store: store),
+      loadOlderPage: { _, _, _, _, _, _ in FeedPage(items: [], cursor: nil, exhausted: true) },
+      loadLatestPage: { _, _, _, _, onProgress, _ in
+        onProgress(FeedPageProgress(completedSources: 1, totalSources: 2))
+        readingSourcesStarted.fulfill()
+        for await _ in hold { break }
+        onProgress(FeedPageProgress(completedSources: 2, totalSources: 2))
+        return FeedPage(items: [repostItem], cursor: nil, exhausted: true)
+      }
+    )
+    controller.configure(nostrData: .shared, allowsExternalRelayReads: false)
+    controller.setScope(ProfileFeedFilter.reposts.scope(publicKey: repost.publicKey), bootstrapImmediately: false)
+
+    let bootstrapTask = Task { await controller.bootstrapLatestPage() }
+    await fulfillment(of: [readingSourcesStarted], timeout: 1)
+
+    let activity = try XCTUnwrap(controller.latestBootstrapActivity)
+    XCTAssertTrue(activity.isRunning)
+    XCTAssertEqual(activity.step, HomeFeedBootstrapJob.Step.readingSources.rawValue)
+    XCTAssertEqual(activity.done, 1)
+    XCTAssertEqual(activity.total, 2)
+    XCTAssertEqual(controller.footerPageState(isEmpty: true), .loading)
+
+    release.yield()
+    release.finish()
+    let count = await bootstrapTask.value
+    XCTAssertEqual(count, 1)
+    XCTAssertNil(controller.latestBootstrapActivity)
+    XCTAssertEqual(activity.outcome, .complete)
+    XCTAssertEqual(controller.footerPageState(isEmpty: false), controller.olderPageState)
   }
 
   @MainActor
@@ -2616,6 +2669,16 @@ final class HomeFeedBackpressureTests: XCTestCase {
     XCTAssertNil(FeedItem(networkEvent: reply))
   }
 
+  func testLookupByIDReturnsAnEmptyNoteThatTheFeedHides() throws {
+    let blank = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "1", count: 64), kind: .textNote,
+      tags: [], content: "", createdAt: Timestamp(date: Date())
+    )
+
+    XCTAssertEqual(NostrRelay.lookedUpItems([blank], eventID: blank.id).map(\.id), [blank.id])
+    XCTAssertNil(FeedItem(networkEvent: blank))
+  }
+
   func testCounterOnlyCountsWhatTheHomeScopeShows() {
     let admission = HomeLiveEventAdmission(capacity: 5, refreshCapacity: 2)
     let scope = FeedScope.global
@@ -3621,5 +3684,29 @@ private extension UIView {
       }
     }
     return nil
+  }
+}
+
+final class BlankNoteFeedTests: XCTestCase {
+  private func item(content: String, tags: [EventTag] = []) throws -> FeedItem {
+    FeedItem(textNoteEvent: try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "1", count: 64), kind: .textNote,
+      tags: tags, content: content, createdAt: Timestamp(date: Date())
+    ))
+  }
+
+  func testEmptyAnnouncementsStayOutOfFeeds() throws {
+    let tags = [EventTag(id: "t", otherInformation: "miasma-peer")]
+    for content in ["", " \n\u{200B}"] {
+      let blank = try item(content: content, tags: tags)
+      XCTAssertFalse(blank.isEligibleForFeed)
+      XCTAssertFalse(FeedScope.global.accepts(blank))
+    }
+  }
+
+  func testTextAndQuotesAreNotBlank() throws {
+    XCTAssertFalse(try item(content: "hola").isBlankNote)
+    let quote = [EventTag(id: "q", otherInformation: String(repeating: "f", count: 64))]
+    XCTAssertFalse(try item(content: "", tags: quote).isBlankNote)
   }
 }

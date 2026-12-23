@@ -252,6 +252,38 @@ enum RepostedArticle: Hashable, Sendable {
   var webURL: URL? {
     encodedIdentifier.flatMap { URL(string: "https://njump.me/\($0)") }
   }
+
+  /// What the reader opens for this repost: the address, or the exact edition.
+  var readerTarget: ArticleReaderTarget {
+    switch self {
+    case .address(let reference): .address(reference)
+    case .version(let reference, _): .version(reference)
+    }
+  }
+}
+
+/// NIP-18 generic repost of a non-article replaceable or addressable event.
+enum RepostedAddress: Hashable, Sendable {
+  case address(NostrAddressReference)
+  case version(NostrEventReference, NostrAddressableSummary)
+
+  var kind: Int {
+    switch self {
+    case .address(let reference): reference.kind
+    case .version(let reference, let summary): reference.kind ?? summary.kind
+    }
+  }
+
+  var encodedIdentifier: String? {
+    switch self {
+    case .address(let reference): reference.encoded
+    case .version(let reference, _): reference.encodedIdentifier
+    }
+  }
+
+  var webURL: URL? {
+    encodedIdentifier.flatMap { URL(string: "https://njump.me/\($0)") }
+  }
 }
 
 /// What an article card shows, read from a NIP-23 event (kind 30023).

@@ -1,6 +1,7 @@
 import XCTest
 import NostrKit
 import GRDB
+import SwiftData
 import SwiftUI
 @testable import a
 
@@ -464,6 +465,94 @@ final class ThreadProtocolTests: XCTestCase {
     XCTAssertFalse(firstPage.rawExhausted)
   }
 
+  func testArticleThreadReadsAndAnswersCommentsOfEveryKindWithTheirOwnKind() throws {
+    let coordinate = "30023:\(rootAuthor):on-relays"
+    let root = ThreadReference.address(
+      coordinate: coordinate, eventID: nil, kind: 30023, publicKey: rootAuthor,
+      relayHints: ["wss://article.example"])
+    let target = ThreadTarget(focused: root)
+    XCTAssertEqual(target.commentProtocol, .nip22)
+
+    let strategy = NIP22ThreadStrategy()
+    let query = try strategy.replyQuery(for: target, cursor: nil, limit: 40)
+    XCTAssertEqual(query.eventKinds, [1111, 1244, 1])
+    XCTAssertEqual(query.indexedTag, "a")
+    XCTAssertEqual(query.indexedValue, coordinate)
+
+    // A standard NIP-22 comment and a legacy kind 1 reply marked as the reply
+    // of the article's address.
+    let standard = try signedEvent(from: strategy.makeReplyDraft(
+      content: "Standard", target: target, parseProfileMentions: false))
+    let legacy = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "2", count: 64), kind: .textNote,
+      tags: [
+        EventTag(id: "a", otherInformation: coordinate, "wss://legacy.example", "root"),
+        EventTag(id: "p", otherInformation: rootAuthor),
+      ], content: "Legacy article reply", createdAt: Timestamp(timestamp: 100))
+    let mention = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "3", count: 64), kind: .textNote,
+      tags: [EventTag(id: "a", otherInformation: coordinate, "wss://x.example", "mention")],
+      content: "Only a reference", createdAt: Timestamp(timestamp: 110))
+    let unmarked = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "3", count: 64), kind: .textNote,
+      tags: [EventTag(id: "a", otherInformation: coordinate)],
+      content: "Unmarked reference", createdAt: Timestamp(timestamp: 120))
+
+    let processed = NostrThreadRepository.processRelayPage(
+      relayPages: [ThreadRelayPage(events: [standard, legacy, mention, unmarked], outcome: .answered)],
+      target: target, cursor: nil, limit: 10, rawPageSize: 40)
+    XCTAssertEqual(Set(processed.directItems.map(\.id)), [standard.id, legacy.id])
+
+    let legacyItem = try XCTUnwrap(processed.directItems.first { $0.id == legacy.id })
+    XCTAssertEqual(legacyItem.kind, 1)
+    XCTAssertEqual(legacyItem.root.canonicalKey, root.canonicalKey)
+    XCTAssertEqual(legacyItem.parentTarget?.focused.canonicalKey, root.canonicalKey)
+
+    // Replying to a kind 1 comment publishes a kind 1 that keeps the article as root.
+    let answerToLegacy = try NIP10ThreadStrategy().makeReplyDraft(
+      content: "Answer", target: legacyItem.target, parseProfileMentions: false)
+    XCTAssertEqual(answerToLegacy.kind.integerValue, 1)
+    XCTAssertEqual(answerToLegacy.tags.first?.id, "a")
+    XCTAssertEqual(answerToLegacy.tags.first?.otherInformation[safe: 0], coordinate)
+    XCTAssertEqual(answerToLegacy.tags.first?.otherInformation[safe: 2], "root")
+    XCTAssertEqual(eventTags(in: answerToLegacy).first?.otherInformation[safe: 0], legacy.id)
+    let answerEvent = try signedEvent(from: answerToLegacy)
+    let answerItem = try XCTUnwrap(ThreadItem(event: answerEvent, context: legacyItem.target))
+    XCTAssertEqual(answerItem.root.canonicalKey, root.canonicalKey)
+    XCTAssertEqual(answerItem.parent?.eventID, legacy.id)
+
+    // The thread of a kind 1 comment under an article reads NIP-22 and kind 1 answers.
+    let legacyQuery = try ThreadProtocolStrategies.strategy(for: legacyItem.target)
+      .replyQuery(for: legacyItem.target, cursor: nil, limit: 40)
+    XCTAssertEqual(legacyQuery.eventKinds, [1111, 1244, 1])
+    XCTAssertEqual(legacyQuery.indexedTag, "e")
+    XCTAssertEqual(legacyQuery.indexedValue, legacy.id)
+    let nip22AnswerToLegacy = try signedEvent(from: NIP22.comment(
+      content: "NIP-22 answer", root: root, parent: legacyItem.reference))
+    let nestedPage = NostrThreadRepository.processRelayPage(
+      relayPages: [ThreadRelayPage(events: [answerEvent, nip22AnswerToLegacy], outcome: .answered)],
+      target: legacyItem.target, cursor: nil, limit: 10, rawPageSize: 40)
+    XCTAssertEqual(Set(nestedPage.directItems.map(\.id)), [answerEvent.id, nip22AnswerToLegacy.id])
+
+    // Replying to a NIP-22 comment publishes a NIP-22 comment.
+    let standardItem = try XCTUnwrap(ThreadItem(event: standard))
+    let answerToStandard = try ThreadProtocolStrategies.strategy(for: standardItem.target)
+      .makeReplyDraft(content: "Answer", target: standardItem.target, parseProfileMentions: false)
+    XCTAssertEqual(answerToStandard.kind.integerValue, 1111)
+
+    // A kind 1 reply to the NIP-22 comment is still a direct child of it.
+    let legacyToStandard = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "4", count: 64), kind: .textNote,
+      tags: [
+        EventTag(id: "a", otherInformation: coordinate, "", "root"),
+        EventTag(id: "e", otherInformation: standard.id, "", "reply"),
+      ], content: "Kind 1 under a comment", createdAt: Timestamp(timestamp: 130))
+    let page = NostrThreadRepository.processRelayPage(
+      relayPages: [ThreadRelayPage(events: [legacyToStandard], outcome: .answered)],
+      target: standardItem.target, cursor: nil, limit: 10, rawPageSize: 40)
+    XCTAssertEqual(page.directItems.map(\.id), [legacyToStandard.id])
+  }
+
   func testReopeningLegacyReplyPreservesItsTypedParentUnderAPoll() throws {
     let root = ThreadReference.event(id: rootID, kind: 1068, publicKey: rootAuthor, relayHints: [])
     let poll = ThreadTarget(focused: root)
@@ -528,6 +617,99 @@ final class ThreadProtocolTests: XCTestCase {
     XCTAssertEqual(partial.nextCursor, stillFull.nextCursor)
     XCTAssertTrue(partial.isIncomplete)
     XCTAssertFalse(partial.rawExhausted)
+  }
+
+  func testProcessRelayPageAllowsExplicitRefusalWhenOtherRelaysAnswered() throws {
+    let target = ThreadTarget(focused: .event(id: rootID, kind: 1, publicKey: rootAuthor, relayHints: []))
+    let reply = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "2", count: 64), kind: .textNote,
+      tags: [EventTag(id: "e", otherInformation: rootID, "", "root")],
+      content: "Healthy relay reply", createdAt: Timestamp(timestamp: 200)
+    )
+
+    let withReply = NostrThreadRepository.processRelayPage(
+      relayPages: [
+        ThreadRelayPage(events: [reply], outcome: .answered),
+        ThreadRelayPage(events: [], outcome: .refused),
+      ],
+      target: target,
+      cursor: nil,
+      limit: 10,
+      rawPageSize: 40
+    )
+    XCTAssertEqual(withReply.directItems.map(\.id), [reply.id])
+    XCTAssertFalse(withReply.isIncomplete)
+    XCTAssertTrue(withReply.rawExhausted)
+
+    let allRefused = NostrThreadRepository.processRelayPage(
+      relayPages: [
+        ThreadRelayPage(events: [], outcome: .refused),
+        ThreadRelayPage(events: [], outcome: .refused),
+      ],
+      target: target,
+      cursor: nil,
+      limit: 10,
+      rawPageSize: 40
+    )
+    XCTAssertTrue(allRefused.isIncomplete)
+    XCTAssertFalse(allRefused.rawExhausted)
+
+    let noRelays = NostrThreadRepository.processRelayPage(
+      relayPages: [],
+      target: target,
+      cursor: nil,
+      limit: 10,
+      rawPageSize: 40
+    )
+    XCTAssertTrue(noRelays.isIncomplete)
+    XCTAssertFalse(noRelays.rawExhausted)
+  }
+
+  @MainActor
+  func testParticipatingRelaysPreferConnectedReadRelaysOverConnectingAndWriteOnlyRelays() throws {
+    let schema = Schema([RUserProfile.self])
+    let configuration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+    let container = try ModelContainer(for: schema, configurations: [configuration])
+
+    let admission = HomeLiveEventAdmission()
+
+    func makeRelay(_ url: String, connected: Bool, connecting: Bool) -> NostrRelay {
+      let relay = NostrRelay(
+        urlString: url,
+        modelContainer: container,
+        persistenceActor: RelayPersistenceActor(modelContainer: container),
+        zapReceiptValidator: ZapReceiptValidator(modelContainer: container),
+        homeLiveAdmission: { eventID, createdAt, item in
+          admission.admit(eventID: eventID, createdAt: createdAt, item: item)
+        }
+      )
+      relay.connected = connected
+      relay.isConnecting = connecting
+      return relay
+    }
+
+    let connectedRead = makeRelay("wss://read.example.com", connected: true, connecting: false)
+    let connectingRead = makeRelay("wss://retrying.example.com", connected: false, connecting: true)
+    let connectedWriteOnly = makeRelay("wss://writeonly.example.com", connected: true, connecting: false)
+    let relays = [connectedRead, connectingRead, connectedWriteOnly]
+
+    XCTAssertEqual(
+      NostrThreadRepository.participatingRelays(
+        from: relays,
+        readRelayAddresses: ["wss://read.example.com", "wss://retrying.example.com"]
+      ).map(\.urlString),
+      ["wss://read.example.com"]
+    )
+
+    connectedRead.connected = false
+    connectedRead.isConnecting = false
+    XCTAssertEqual(
+      NostrThreadRepository.participatingRelays(
+        from: relays,
+        readRelayAddresses: ["wss://read.example.com", "wss://retrying.example.com"]
+      ).map(\.urlString),
+      ["wss://retrying.example.com"]
+    )
   }
 
   private func eventTags(in draft: NostrWriteEventDraft) -> [EventTag] {

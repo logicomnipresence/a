@@ -25,6 +25,8 @@ struct EventViewModel: Identifiable, Hashable {
   let unresolvedRepostReference: NostrEventReference?
   /// A kind 16 repost of a long-form article: the row shows the article card.
   let repostedArticle: RepostedArticle?
+  /// A kind 16 repost of any other addressable event: the row shows its summary card.
+  let repostedAddress: RepostedAddress?
   let threadTarget: ThreadTarget
   /// Set only for rows that show it, the feed and profile lists; thread
   /// screens already show the conversation itself.
@@ -87,6 +89,7 @@ struct EventViewModel: Identifiable, Hashable {
     repost: FeedRepost? = nil,
     unresolvedRepostReference: NostrEventReference? = nil,
     repostedArticle: RepostedArticle? = nil,
+    repostedAddress: RepostedAddress? = nil,
     threadTarget: ThreadTarget? = nil,
     replyContext: ThreadReplyContext? = nil,
     typedContent: LookupOnlyEvent.Content? = nil
@@ -104,6 +107,7 @@ struct EventViewModel: Identifiable, Hashable {
     self.repost = repost
     self.unresolvedRepostReference = unresolvedRepostReference
     self.repostedArticle = repostedArticle
+    self.repostedAddress = repostedAddress
     self.typedContent = typedContent
     let reference = ThreadReference.event(
       id: id,
@@ -128,6 +132,7 @@ struct EventViewModel: Identifiable, Hashable {
       repost: feedItem.repost,
       unresolvedRepostReference: feedItem.unresolvedRepostReference,
       repostedArticle: feedItem.repostedArticle,
+      repostedAddress: feedItem.repostedAddress,
       threadTarget: feedItem.nativeThreadTarget,
       replyContext: ThreadReplyContext(feedItem: feedItem),
       typedContent: feedItem.typedContent
@@ -313,6 +318,7 @@ enum EventCardLayoutMetrics {
   static let avatarSize: CGFloat = 44
   static let avatarContentSpacing: CGFloat = 2
   static let contentSpacing: CGFloat = 8
+  static let headerSpacing: CGFloat = 4
   static let focusedContentSpacing: CGFloat = 12
 
   /// Compact avatar metrics for a reply rendered beneath its parent in a feed.
@@ -508,6 +514,7 @@ private struct RepostOverflowMenu<OriginalActions: View>: View {
   let repost: FeedRepost
   let original: NostrEventReference
   var article: RepostedArticle? = nil
+  var address: RepostedAddress? = nil
   let hasOriginalActions: Bool
   let onDelete: ((NostrEventReference) -> Void)?
   @ViewBuilder let originalActions: () -> OriginalActions
@@ -526,11 +533,17 @@ private struct RepostOverflowMenu<OriginalActions: View>: View {
 
       if let article {
         Menu {
+          Button {
+            navigation.push(.article(article.readerTarget))
+          } label: {
+            Label("Read Article", systemImage: "doc.text")
+          }
+
           if let url = article.webURL {
             Button {
               openURL(url)
             } label: {
-              Label("Read Article", systemImage: "arrow.up.right.square")
+              Label("Open on Web", systemImage: "arrow.up.right.square")
             }
           }
 
@@ -544,6 +557,27 @@ private struct RepostOverflowMenu<OriginalActions: View>: View {
           }
         } label: {
           Label("Original Article", systemImage: "doc.richtext")
+        }
+      } else if let address {
+        Menu {
+          if let url = address.webURL {
+            Button {
+              openURL(url)
+            } label: {
+              Label("Open on Web", systemImage: "arrow.up.right.square")
+            }
+          }
+
+          if let identifier = address.encodedIdentifier {
+            Button {
+              UIPasteboard.general.string = "nostr:\(identifier)"
+              EfimerousManager.shared.showMessage("Copied")
+            } label: {
+              Label("Copy Event Link", systemImage: "link")
+            }
+          }
+        } label: {
+          Label("Original Event", systemImage: "square.stack")
         }
       } else {
         Menu {
@@ -647,7 +681,7 @@ private struct EventCardSurface<HeaderAccessory: View, ActionsMenu: View, Conten
   var body: some View {
     VStack(alignment: .leading, spacing: 6) {
       repostLegend
-      if event.unresolvedRepostReference != nil || event.repostedArticle != nil {
+      if event.unresolvedRepostReference != nil || event.repostedArticle != nil || event.repostedAddress != nil {
         content()
       } else if let replyParent {
         replyConversation(with: replyParent)
@@ -691,9 +725,12 @@ private struct EventCardSurface<HeaderAccessory: View, ActionsMenu: View, Conten
       HStack(alignment: .top, spacing: avatarMetrics.contentSpacing) {
         avatarButton
 
-        VStack(alignment: .leading, spacing: EventCardLayoutMetrics.contentSpacing) {
+        // The name sits closer to the text than the text's own blocks do.
+        VStack(alignment: .leading, spacing: EventCardLayoutMetrics.headerSpacing) {
           authorHeader
-          content()
+          VStack(alignment: .leading, spacing: EventCardLayoutMetrics.contentSpacing) {
+            content()
+          }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
       }
@@ -763,30 +800,23 @@ private struct EventCardSurface<HeaderAccessory: View, ActionsMenu: View, Conten
   private var authorHeader: some View {
     HStack(alignment: .top, spacing: 8) {
       Button(action: navigateToProfile) {
-        VStack(alignment: .leading, spacing: 2) {
-          HStack(spacing: 6) {
-            Text(displayName)
-              .font(.subheadline.weight(.semibold))
-              .foregroundColor(.primary)
-              .lineLimit(1)
+        HStack(spacing: 6) {
+          Text(displayName)
+            .font(.subheadline.weight(.semibold))
+            .foregroundColor(.primary)
+            .lineLimit(1)
 
-            if isAuthorNIP05Verified {
-              Image(systemName: "checkmark.seal.fill")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.tint)
-                .accessibilityLabel("Verified NIP-05")
-            }
-
-            EventPublicationTimeView(
-              date: event.createdAt,
-              updatesPeriodically: updatesTimestampPeriodically
-            )
+          if isAuthorNIP05Verified {
+            Image(systemName: "checkmark.seal.fill")
+              .font(.caption2.weight(.semibold))
+              .foregroundStyle(.tint)
+              .accessibilityLabel("Verified NIP-05")
           }
 
-          Text(authorPublicKeyLabel)
-            .font(.caption)
-            .foregroundColor(.secondary)
-            .lineLimit(1)
+          EventPublicationTimeView(
+            date: event.createdAt,
+            updatesPeriodically: updatesTimestampPeriodically
+          )
         }
         .contentShape(Rectangle())
       }
@@ -801,6 +831,9 @@ private struct EventCardSurface<HeaderAccessory: View, ActionsMenu: View, Conten
           actionsMenu()
         }
       }
+      // Beside the avatar, the header is one text line tall: the 32 pt menu
+      // overflows it instead of pushing the text down.
+      .frame(height: layout == .threadFocus ? nil : 18)
       .layoutPriority(1)
     }
     .frame(maxWidth: .infinity, alignment: .leading)
@@ -863,10 +896,6 @@ private struct EventCardSurface<HeaderAccessory: View, ActionsMenu: View, Conten
     // Profile hydration replaces the placeholder key in place, even when
     // the surrounding feed is animating a new row.
     .transaction { $0.animation = nil }
-  }
-
-  private var authorPublicKeyLabel: String {
-    (bech32_pubkey(event.pubkey) ?? event.pubkey).accordionString(index: 10)
   }
 }
 
@@ -1472,6 +1501,10 @@ struct FeedEventView: View, Equatable {
       case .display:
         if let article = event.repostedArticle {
           RepostedArticlePreview(article: article)
+            .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
+        } else if let address = event.repostedAddress {
+          RepostedAddressPreview(address: address)
+            .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
         } else {
           originalPostContent
           eventFooter
@@ -1505,9 +1538,10 @@ struct FeedEventView: View, Equatable {
           sourceEventID: event.id
         )
 
-        if case .picture(let post) = event.typedContent {
-          PicturePostCaption(post: post)
-        }
+        TypedPostBody(
+          content: event.typedContent,
+          sourceEventID: event.id
+        )
       }
       .frame(maxWidth: .infinity, alignment: .leading)
       .contentShape(Rectangle())
@@ -1531,7 +1565,8 @@ struct FeedEventView: View, Equatable {
 
   private var displayName: String {
     let name = supplement?.authorProfile?.name ?? event.profileName ?? ""
-    return name.isValidName() ? name : "Anonymous"
+    return name.isValidName()
+      ? name : (bech32_pubkey(event.pubkey) ?? event.pubkey).accordionString(index: 8)
   }
 
   private var isAuthorNIP05Verified: Bool {
@@ -1775,7 +1810,10 @@ struct FeedEventView: View, Equatable {
         repost: repost,
         original: event.originalReference,
         article: event.repostedArticle,
-        hasOriginalActions: event.unresolvedRepostReference == nil && event.repostedArticle == nil
+        address: event.repostedAddress,
+        hasOriginalActions: event.unresolvedRepostReference == nil
+          && event.repostedArticle == nil
+          && event.repostedAddress == nil
           && contentPresentationDecision == .display,
         onDelete: keyManager.canSignWithSelectedIdentity && NIP09.canDelete(repost.reference, as: selectedPublicKeyHex)
           ? { deletionTarget = $0 } : nil
@@ -2922,7 +2960,18 @@ struct EventView: View {
   private var eventContentAndActions: some View {
     switch contentPresentationDecision {
     case .display:
-      if let content = presentation.contentWithoutImageLinks ?? presentation.contentFormatted,
+      if event.kind == NostrAddressReference.articleKind,
+        let address = NostrArticleDocument.address(tags: event.tags, publicKey: event.pubkey)
+      {
+        // The article's own body is read in the reader; the thread shows its card.
+        ThreadArticleCard(
+          address: address,
+          article: NostrArticleDocument.card(
+            tags: event.tags, content: event.content, createdAt: event.createdAt,
+            publicKey: event.pubkey
+          )
+        )
+      } else if let content = presentation.contentWithoutImageLinks ?? presentation.contentFormatted,
         !content.characters.isEmpty
       {
         contentView(for: content)
@@ -2933,9 +2982,10 @@ struct EventView: View {
         sourceEventID: event.id
       )
 
-      if case .picture(let post) = event.typedContent {
-        PicturePostCaption(post: post)
-      }
+      TypedPostBody(
+        content: event.typedContent,
+        sourceEventID: event.id
+      )
 
       TypedPostInteraction(content: event.typedContent)
 
@@ -2982,7 +3032,7 @@ struct EventView: View {
       return name
     }
 
-    return "Anonymous"
+    return (bech32_pubkey(event.pubkey) ?? event.pubkey).accordionString(index: 8)
   }
 
   private var isAuthorNIP05Verified: Bool {
@@ -5553,16 +5603,10 @@ struct EventCardSkeleton: View {
   }
 
   private var author: some View {
-    VStack(alignment: .leading, spacing: 2) {
-      Capsule()
-        .fill(SkeletonTone.strong)
-        .frame(width: 132, height: 12)
-        .frame(height: 18)
-      Capsule()
-        .fill(SkeletonTone.soft)
-        .frame(width: 96, height: 10)
-        .frame(height: 14)
-    }
+    Capsule()
+      .fill(SkeletonTone.strong)
+      .frame(width: 132, height: 12)
+      .frame(height: 18)
   }
 
   private var content: some View {
@@ -5700,6 +5744,13 @@ struct OutgoingNotePreview: View {
 
         if let excerpt {
           Text(excerpt)
+            .font(.subheadline)
+            .foregroundStyle(.primary)
+            .lineLimit(3)
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else if let summaryText = event.typedContent?.summaryText {
+          Text(summaryText)
             .font(.subheadline)
             .foregroundStyle(.primary)
             .lineLimit(3)
@@ -5943,6 +5994,7 @@ struct EventReferenceStatus: View {
   let title: String
   let systemImage: String
   let alignsWithPost: Bool
+  var actionTitle: String = "Try Again"
   var onRetry: (() -> Void)? = nil
 
   var body: some View {
@@ -5987,7 +6039,7 @@ struct EventReferenceStatus: View {
   @ViewBuilder
   private var retryButton: some View {
     if let onRetry {
-      Button("Try Again", action: onRetry)
+      Button(actionTitle, action: onRetry)
         .buttonStyle(.inlineAction)
         .fixedSize(horizontal: !alignsWithPost, vertical: false)
     }
@@ -6010,6 +6062,7 @@ private struct EventReferenceCard: View {
     case loading
     case resolved(EventReferencePreviewModel)
     case resolvedLookupOnly(LookupOnlyPreviewModel)
+    case unsupportedKind(Int)
     case externalRelayAuthorization([URL])
     /// Every relay that was asked answered without it.
     case notFound
@@ -6027,6 +6080,7 @@ private struct EventReferenceCard: View {
   @EnvironmentObject private var keyManager: KeyManager
   @EnvironmentObject private var contentSafety: ContentSafetyStore
   @EnvironmentObject private var coordinator: Coordinator
+  @Environment(\.openURL) private var openURL
 
   @State private var phase: Phase = .loading
   @State private var completedLookup: LookupRequest?
@@ -6114,7 +6168,7 @@ private struct EventReferenceCard: View {
     switch phase {
     case .loading, .couldNotLoad, .notFound, .externalRelayAuthorization:
       return cachedResolvedPhase ?? phase
-    case .resolved, .resolvedLookupOnly, .expired:
+    case .resolved, .resolvedLookupOnly, .unsupportedKind, .expired:
       return phase
     }
   }
@@ -6184,6 +6238,30 @@ private struct EventReferenceCard: View {
         )
       case .notFound:
         statusLabel(configuration.missingTitle, systemImage: "doc")
+      case .unsupportedKind(let kind):
+        let webURL = NostrEventReference(
+          id: reference.id,
+          relayHints: reference.relayHints,
+          kind: kind,
+          publicKey: reference.publicKey
+        ).webURL
+        Button {
+          if let webURL { openURL(webURL) }
+        } label: {
+          // A quote is already drawn on the card surface.
+          if configuration.role == .quote {
+            UnsupportedEventCard(kind: kind, opensOnWeb: webURL != nil)
+          } else {
+            UnsupportedEventCard(kind: kind, opensOnWeb: webURL != nil)
+              .embedCard()
+          }
+        }
+        .buttonStyle(.plain)
+        .disabled(webURL == nil)
+        .padding(
+          .leading,
+          configuration.role == .repostOriginal ? EventCardLayoutMetrics.contentLeadingInset : 0
+        )
       case .expired:
         statusLabel(configuration.role == .repostOriginal ? "Original post expired" : "Post expired",
                     systemImage: "clock")
@@ -6216,6 +6294,10 @@ private struct EventReferenceCard: View {
           RepostedArticlePreview(article: article, isFramed: configuration.role != .quote) {
             navigation.push(.event(reference: repost.reference))
           }
+        } else if let address = preview.item.repostedAddress, let repost = preview.item.repost {
+          RepostedAddressPreview(address: address, isFramed: configuration.role != .quote) {
+            navigation.push(.event(reference: repost.reference))
+          }
         } else if preview.item.unresolvedRepostReference != nil, let repost = preview.item.repost {
           NavigationLink("Open Repost", value: AppNavigation.Route.event(reference: repost.reference))
             .buttonStyle(.inlineAction)
@@ -6232,12 +6314,18 @@ private struct EventReferenceCard: View {
     }
   }
 
-  private func statusLabel(_ title: String, systemImage: String, onRetry: (() -> Void)? = nil) -> some View {
+  private func statusLabel(
+    _ title: String,
+    systemImage: String,
+    actionTitle: String = "Try Again",
+    onAction: (() -> Void)? = nil
+  ) -> some View {
     EventReferenceStatus(
       title: title,
       systemImage: systemImage,
       alignsWithPost: configuration.role == .repostOriginal,
-      onRetry: onRetry
+      actionTitle: actionTitle,
+      onRetry: onAction
     )
   }
 
@@ -6251,7 +6339,11 @@ private struct EventReferenceCard: View {
 
     return VStack(alignment: .leading, spacing: QuoteCardLayoutMetrics.contentSpacing) {
       Button {
-        navigation.push(.event(reference: preview.item.repost?.reference ?? reference))
+        if preview.item.isBlankNote, let url = reference.webURL {
+          openURL(url)
+        } else {
+          navigation.push(.event(reference: preview.item.repost?.reference ?? reference))
+        }
       } label: {
         VStack(alignment: .leading, spacing: QuoteCardLayoutMetrics.contentSpacing) {
           QuotedAuthorHeader(
@@ -6260,13 +6352,31 @@ private struct EventReferenceCard: View {
             date: preview.item.eventCreatedAt
           )
 
-          if let excerpt {
+          if let typedContent = quotedEvent.typedContent {
+            if case .poll(let poll) = typedContent, !poll.question.isEmpty {
+              Text(poll.question)
+                .font(.subheadline)
+                .foregroundStyle(.primary)
+                .lineLimit(3)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+              TypedPostBody(
+                content: typedContent,
+                sourceEventID: quotedEvent.id,
+                descriptionLineLimit: 4,
+                showsSourceCard: false
+              )
+            }
+          } else if let excerpt {
             Text(excerpt)
               .font(.subheadline)
               .foregroundStyle(.primary)
               .lineLimit(3)
               .multilineTextAlignment(.leading)
               .frame(maxWidth: .infinity, alignment: .leading)
+          } else if preview.item.isBlankNote {
+            BlankNoteNotice()
           }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -6274,12 +6384,18 @@ private struct EventReferenceCard: View {
       }
       .buttonStyle(.plain)
       .accessibilityLabel(
-        preview.item.repost == nil
+        preview.item.isBlankNote
+          ? "Open the empty note by \(displayName(for: preview)) on the web"
+          : preview.item.repost == nil
           ? "Open \(configuration.accessibilityNoun) by \(displayName(for: preview))"
           : "Open repost of \(displayName(for: preview))’s post"
       )
 
       EventInlineMedia(presentation: quotedPresentation)
+
+      if quotedEvent.typedContent != nil {
+        TypedPostInteraction(content: quotedEvent.typedContent)
+      }
 
       if configuration.showsEventActions {
         EventActionBar(
@@ -6328,8 +6444,36 @@ private struct EventReferenceCard: View {
       case .voiceMessage:
         EmptyView()
       case .picture(let post):
-        PicturePostCaption(post: post, descriptionLineLimit: 4)
+        TypedPostBody(
+          content: preview.event.content,
+          sourceEventID: preview.event.id,
+          descriptionLineLimit: 4,
+          showsSourceCard: false
+        )
         EventInlineMedia(presentation: EventPresentationModel(picturePost: post, tags: preview.event.tags))
+      case .video(let post):
+        TypedPostBody(
+          content: preview.event.content,
+          sourceEventID: preview.event.id,
+          descriptionLineLimit: 4,
+          showsSourceCard: false
+        )
+        EventInlineMedia(presentation: EventPresentationModel(videoPost: post, tags: preview.event.tags))
+      case .fileMetadata(let file):
+        TypedPostBody(
+          content: preview.event.content,
+          sourceEventID: preview.event.id,
+          descriptionLineLimit: 4,
+          showsSourceCard: false
+        )
+        EventInlineMedia(presentation: EventPresentationModel(fileMetadata: file, tags: preview.event.tags))
+      case .highlight:
+        TypedPostBody(
+          content: preview.event.content,
+          sourceEventID: preview.event.id,
+          descriptionLineLimit: 4,
+          showsSourceCard: configuration.role != .quote
+        )
       }
 
       TypedPostInteraction(content: preview.event.content)
@@ -6386,6 +6530,8 @@ private struct EventReferenceCard: View {
       applyResolvedOriginal(item)
     case .lookupOnly(let event):
       applyResolvedTypedEvent(event)
+    case .unsupportedKind(let kind):
+      phase = .unsupportedKind(kind)
     case .needsExternalRelayApproval(let relayURLs):
       phase = .externalRelayAuthorization(relayURLs)
     case .notFound:
@@ -6537,7 +6683,7 @@ private struct EventReferenceCard: View {
   @discardableResult
   private func promoteFromCachedQuoteIfAvailable() -> Bool {
     switch phase {
-    case .resolved, .resolvedLookupOnly, .expired:
+    case .resolved, .resolvedLookupOnly, .unsupportedKind, .expired:
       return true
     case .loading, .couldNotLoad, .notFound, .externalRelayAuthorization:
       break
@@ -6894,6 +7040,45 @@ extension EventPresentationModel {
       soundCloud: nil
     )
   }
+
+  init(videoPost post: NostrVideoPost, tags: [NostrTag]) {
+    var dimensions = NIP92MediaMetadata.dimensionsByURL(from: tags)
+    if let width = post.width, let height = post.height, dimensions[post.url] == nil {
+      dimensions[post.url] = EventMediaDimensions(width: width, height: height)
+    }
+    self.init(
+      contentFormatted: nil,
+      contentWithoutImageLinks: nil,
+      embeds: [.video(post.url)],
+      mediaDimensions: dimensions,
+      inlineImage: nil,
+      soundCloud: nil
+    )
+  }
+
+  init(fileMetadata file: NostrFileMetadata, tags: [NostrTag]) {
+    var dimensions = NIP92MediaMetadata.dimensionsByURL(from: tags)
+    if let width = file.width, let height = file.height, dimensions[file.url] == nil {
+      dimensions[file.url] = EventMediaDimensions(width: width, height: height)
+    }
+    let embeds: [EventContentEmbed]
+    switch file.mediaKind {
+    case .image:
+      embeds = [.image(file.url)]
+    case .video:
+      embeds = [.video(file.url)]
+    case .audio, .file:
+      embeds = []
+    }
+    self.init(
+      contentFormatted: nil,
+      contentWithoutImageLinks: nil,
+      embeds: embeds,
+      mediaDimensions: dimensions,
+      inlineImage: nil,
+      soundCloud: nil
+    )
+  }
 }
 
 struct EventMediaDimensions: Hashable, Sendable {
@@ -7230,9 +7415,12 @@ final class EventRenderCache: @unchecked Sendable {
   /// list's prefetch window, which stays well under the cache's count limit.
   func prerender(_ events: [EventViewModel]) {
     let inputs = events.filter { event in
-      guard event.unresolvedRepostReference == nil, event.repostedArticle == nil else { return false }
+      guard event.unresolvedRepostReference == nil,
+        event.repostedArticle == nil,
+        event.repostedAddress == nil
+      else { return false }
       switch event.typedContent {
-      case .voiceMessage, .picture: return false
+      case .voiceMessage, .picture, .video, .fileMetadata, .highlight: return false
       case .poll, nil: return true
       }
     }
@@ -7246,15 +7434,22 @@ final class EventRenderCache: @unchecked Sendable {
 
   func rendered(for event: EventViewModel) -> EventPresentationModel {
     // An unresolved repost shares the original's ID and has no original content yet;
-    // an article repost shows the article card, not note content.
-    guard event.unresolvedRepostReference == nil, event.repostedArticle == nil else {
+    // an article or addressable repost shows its reference card, not note content.
+    guard event.unresolvedRepostReference == nil,
+      event.repostedArticle == nil,
+      event.repostedAddress == nil
+    else {
       return Self.emptyPresentation
     }
     switch event.typedContent {
-    case .voiceMessage:
+    case .voiceMessage, .highlight:
       return Self.emptyPresentation
     case .picture(let post):
       return EventPresentationModel(picturePost: post, tags: event.tags)
+    case .video(let post):
+      return EventPresentationModel(videoPost: post, tags: event.tags)
+    case .fileMetadata(let file):
+      return EventPresentationModel(fileMetadata: file, tags: event.tags)
     case .poll, nil:
       return rendered(id: event.id, content: event.content, tags: event.tags)
     }
@@ -7480,7 +7675,7 @@ private struct EventMediaSkeleton: View {
   }
 }
 
-private struct SensitiveContentUnavailableView: View {
+struct SensitiveContentUnavailableView: View {
   var reason: String? = nil
   var onViewAnyway: (() -> Void)? = nil
 

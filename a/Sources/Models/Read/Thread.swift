@@ -325,7 +325,10 @@ struct ThreadReplyContext: Hashable, Sendable {
   /// are unknown until it loads. For a resolved repost, the context belongs
   /// to the original. It does not change the wrapper's role in the feed.
   init?(feedItem: FeedItem) {
-    guard feedItem.unresolvedRepostReference == nil, feedItem.repostedArticle == nil else { return nil }
+    guard feedItem.unresolvedRepostReference == nil,
+      feedItem.repostedArticle == nil,
+      feedItem.repostedAddress == nil
+    else { return nil }
     if let context = feedItem.nativeReplyContext {
       self = context
       return
@@ -523,7 +526,16 @@ enum ThreadProtocolStrategies {
     let tags = event.tags.map(NostrTag.init(eventTag:))
     let typedContent = LookupOnlyEvent.parseContent(event)
     guard !LookupOnlyEventKind.contains(kind) || typedContent != nil else { return nil }
-    let reference = ThreadReference.event(
+    // Comments on an addressable event (an article) name its address, so the
+    // thread of an edition is the thread of the article.
+    let address = kind == NostrAddressReference.articleKind
+      ? NostrArticleDocument.address(tags: tags, publicKey: event.publicKey) : nil
+    let reference: ThreadReference = address.map {
+      .address(
+        coordinate: $0.coordinate, eventID: event.id, kind: kind,
+        publicKey: event.publicKey.lowercased(), relayHints: $0.relayHints
+      )
+    } ?? ThreadReference.event(
       id: event.id,
       kind: kind,
       publicKey: event.publicKey,
@@ -620,6 +632,19 @@ struct NIP10ThreadStrategy: ThreadProtocolStrategy {
       throw ThreadProtocolValidationError.malformedNIP10
     }
 
+    // A legacy note under a poll, article or other typed root can also be
+    // answered by NIP-22 comments.
+    if target.root.commentProtocol == .nip22 {
+      return ThreadRelayQuery(
+        eventKind: 1111,
+        indexedTag: "e",
+        indexedValue: id,
+        until: cursor?.until,
+        limit: limit,
+        includesLegacyTextReplies: true
+      )
+    }
+
     return ThreadRelayQuery(
       eventKind: 1,
       indexedTag: "e",
@@ -630,8 +655,10 @@ struct NIP10ThreadStrategy: ThreadProtocolStrategy {
   }
 
   func isDirectChild(_ item: ThreadItem, of target: ThreadTarget) -> Bool {
-    item.commentProtocol == .nip10
-      && item.parent?.canonicalKey == target.focused.canonicalKey
+    guard item.parent?.canonicalKey == target.focused.canonicalKey else { return false }
+    if item.commentProtocol == .nip10 { return true }
+    return target.root.commentProtocol == .nip22
+      && item.root.canonicalKey == target.root.canonicalKey
   }
 
   func makeReplyDraft(
@@ -640,25 +667,44 @@ struct NIP10ThreadStrategy: ThreadProtocolStrategy {
     parseProfileMentions: Bool
   ) throws -> NostrWriteEventDraft {
     guard target.commentProtocol == .nip10,
-      case .event(let rootID, let rootKind, let rootPublicKey, let rootRelays) = target.root,
       case .event(let parentID, let parentKind, let parentPublicKey, let parentRelays) = target.focused,
-      parentKind == 1,
-      rootKind == 1 || rootID != parentID
+      parentKind == 1
     else {
       throw ThreadProtocolValidationError.malformedNIP10
     }
 
-    return NIP10.reply(
-      content: content,
-      rootEventID: rootID,
-      replyEventID: parentID,
-      rootPublicKey: rootPublicKey ?? "",
-      replyPublicKey: parentPublicKey ?? "",
-      rootRelayHint: rootRelays.first,
-      replyRelayHint: parentRelays.first,
-      participantPublicKeys: target.participantPublicKeys,
-      parseProfileMentions: parseProfileMentions
-    )
+    switch target.root {
+    case .event(let rootID, let rootKind, let rootPublicKey, let rootRelays):
+      guard rootKind == 1 || rootID != parentID else {
+        throw ThreadProtocolValidationError.malformedNIP10
+      }
+      return NIP10.reply(
+        content: content,
+        rootEventID: rootID,
+        replyEventID: parentID,
+        rootPublicKey: rootPublicKey ?? "",
+        replyPublicKey: parentPublicKey ?? "",
+        rootRelayHint: rootRelays.first,
+        replyRelayHint: parentRelays.first,
+        participantPublicKeys: target.participantPublicKeys,
+        parseProfileMentions: parseProfileMentions
+      )
+    case .address(let coordinate, _, _, let rootPublicKey, let rootRelays):
+      return NIP10.reply(
+        content: content,
+        rootEventID: "",
+        replyEventID: parentID,
+        rootPublicKey: rootPublicKey ?? "",
+        replyPublicKey: parentPublicKey ?? "",
+        rootRelayHint: rootRelays.first,
+        replyRelayHint: parentRelays.first,
+        rootAddress: coordinate,
+        participantPublicKeys: target.participantPublicKeys,
+        parseProfileMentions: parseProfileMentions
+      )
+    case .external:
+      throw ThreadProtocolValidationError.malformedNIP10
+    }
   }
 
   /// The root and the parent a note's `e` tags name, by NIP-10: marked tags
@@ -668,6 +714,15 @@ struct NIP10ThreadStrategy: ThreadProtocolStrategy {
     let eventTags = tags.filter {
       $0.id.lowercased() == "e" && marker(in: $0) != "mention"
     }
+    // A note marked as the reply of an addressable event (an article) answers
+    // that address, or the note its `reply` e tag names.
+    if let addressRoot = addressRoot(in: tags) {
+      let replyTag = eventTags.first { marker(in: $0) == "reply" }
+      return (
+        addressRoot,
+        replyTag.flatMap { eventReference(from: $0, context: context) } ?? addressRoot
+      )
+    }
     let markedRoot = eventTags.first { marker(in: $0) == "root" }
     let markedReply = eventTags.first { marker(in: $0) == "reply" }
     let rootTag = markedRoot ?? eventTags.first
@@ -676,6 +731,27 @@ struct NIP10ThreadStrategy: ThreadProtocolStrategy {
       root: rootTag.flatMap { eventReference(from: $0, context: context) },
       parent: replyTag.flatMap { eventReference(from: $0, context: context) }
     )
+  }
+
+  /// The addressable event an `a` tag marked `root` or `reply` names. Unmarked
+  /// and `mention` address tags are references, never a conversation.
+  private func addressRoot(in tags: [NostrTag]) -> ThreadReference? {
+    for tag in tags where tag.id.lowercased() == "a" {
+      guard let marker = marker(in: tag), marker == "root" || marker == "reply",
+        let coordinate = tag.values.first?.trimmingCharacters(in: .whitespacesAndNewlines),
+        let address = NostrAddressReference(
+          coordinate: coordinate, relayHint: tag.values.dropFirst().first
+        )
+      else { continue }
+      return .address(
+        coordinate: address.coordinate,
+        eventID: nil,
+        kind: address.kind,
+        publicKey: address.publicKey,
+        relayHints: address.relayHints
+      )
+    }
+    return nil
   }
 
   private func marker(in tag: NostrTag) -> String? {
@@ -768,13 +844,19 @@ struct NIP22ThreadStrategy: ThreadProtocolStrategy {
   }
 
   func isDirectChild(_ item: ThreadItem, of target: ThreadTarget) -> Bool {
-    (item.commentProtocol == .nip22 || (item.kind == 1 && acceptsLegacyTextReplies(for: target)))
-      && item.root.canonicalKey == target.root.canonicalKey
-      && item.parent?.canonicalKey == target.focused.canonicalKey
+    guard item.parent?.canonicalKey == target.focused.canonicalKey else { return false }
+    if item.commentProtocol == .nip22 {
+      return item.root.canonicalKey == target.root.canonicalKey
+    }
+    // A legacy kind 1 note is attached by the comment it answers, whatever
+    // root its own tags name.
+    return item.kind == 1 && acceptsLegacyTextReplies(for: target)
   }
 
+  /// Notes of kind 1 answer posts, comments and articles in clients that
+  /// predate NIP-22. Only external identifiers (`i`) have no such notes.
   private func acceptsLegacyTextReplies(for target: ThreadTarget) -> Bool {
-    target.root.parentQueryTag == "e" && target.focused.parentQueryTag == "e"
+    target.root.parentQueryTag != "i" && target.focused.parentQueryTag != "i"
   }
 
   func makeReplyDraft(
@@ -1234,7 +1316,19 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
       ThreadItem(event: event, context: target).map { (event.id, $0) }
     })
     let parsedItems = uniqueEvents.compactMap { parsedByID[$0.id] }
-    let hasUnansweredSources = relayPages.contains { $0.outcome != .answered }
+    let hasAnsweredSource = relayPages.contains { $0.outcome == .answered }
+    let hasUnansweredSources = !hasAnsweredSource || relayPages.contains { page in
+      switch page.outcome {
+      case .answered:
+        return false
+      case .refused:
+        // An explicit CLOSED refusal (for example a write-only or restricted relay)
+        // must not fail every thread when healthy relays already answered with EOSE.
+        return !hasAnsweredSource
+      case .failed, .timedOut, .deferred, .cancelled:
+        return true
+      }
+    }
 
     // A full relay page may end halfway through a second. Use the newest
     // such boundary across relays so no source's unseen events are skipped.
@@ -1312,7 +1406,10 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
     }
 
     nostrData.bootstrapConfiguredRelays()
-    let relays = nostrData.nostrRelays.filter { $0.connected || $0.isConnecting }
+    let relays = Self.participatingRelays(
+      from: nostrData.nostrRelays,
+      readRelayAddresses: Set(nostrData.storedRelays.readRelayAddresses)
+    )
     guard !relays.isEmpty else {
       completion([])
       return ThreadRequest()
@@ -1351,6 +1448,17 @@ final class NostrThreadRepository: ThreadRepositoryProtocol {
         request.0.cancelThreadRequest(subscriptionID: request.1)
       }
     }
+  }
+
+  static func participatingRelays(
+    from relays: [NostrRelay],
+    readRelayAddresses: Set<String>
+  ) -> [NostrRelay] {
+    let candidates = readRelayAddresses.isEmpty
+      ? relays
+      : relays.filter { readRelayAddresses.contains($0.urlString) }
+    let connected = candidates.filter(\.connected)
+    return connected.isEmpty ? candidates.filter(\.isConnecting) : connected
   }
 
   private static func newestEventFirst(_ lhs: Event, _ rhs: Event) -> Bool {
