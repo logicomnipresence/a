@@ -638,19 +638,6 @@ struct NIP10ThreadStrategy: ThreadProtocolStrategy {
       throw ThreadProtocolValidationError.malformedNIP10
     }
 
-    // A legacy note under a poll, article or other typed root can also be
-    // answered by NIP-22 comments.
-    if target.root.commentProtocol == .nip22 {
-      return ThreadRelayQuery(
-        eventKind: 1111,
-        indexedTag: "e",
-        indexedValue: id,
-        until: cursor?.until,
-        limit: limit,
-        includesLegacyTextReplies: true
-      )
-    }
-
     return ThreadRelayQuery(
       eventKind: 1,
       indexedTag: "e",
@@ -663,12 +650,11 @@ struct NIP10ThreadStrategy: ThreadProtocolStrategy {
   func isDirectChild(_ item: ThreadItem, of target: ThreadTarget) -> Bool {
     guard item.parent?.canonicalKey == target.focused.canonicalKey else { return false }
     if item.commentProtocol == .nip10 { return true }
-    // Temporary union of both rules; unified in the next commit.
-    return item.commentProtocol == .nip22
-      && (target.root.commentProtocol == .nip22 && item.root.canonicalKey == target.root.canonicalKey
-        || item.parent?.nostrKind == 1
-          && (item.root.canonicalKey == target.root.canonicalKey
-            || item.root.canonicalKey == target.focused.canonicalKey))
+    // A NIP-22 comment or voice reply on a kind 1 note belongs here when its
+    // root is this thread's root (a note, article or poll) or the note itself.
+    return item.parent?.nostrKind == 1
+      && (item.root.canonicalKey == target.root.canonicalKey
+        || item.root.canonicalKey == target.focused.canonicalKey)
   }
 
   func makeReplyDraft(

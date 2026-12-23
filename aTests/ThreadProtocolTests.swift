@@ -622,7 +622,7 @@ final class ThreadProtocolTests: XCTestCase {
     // The thread of a kind 1 comment under an article reads NIP-22 and kind 1 answers.
     let legacyQuery = try ThreadProtocolStrategies.strategy(for: legacyItem.target)
       .replyQuery(for: legacyItem.target, cursor: nil, limit: 40)
-    XCTAssertEqual(legacyQuery.eventKinds, [1111, 1244, 1])
+    XCTAssertEqual(legacyQuery.eventKinds, [1, 1111, 1244])
     XCTAssertEqual(legacyQuery.indexedTag, "e")
     XCTAssertEqual(legacyQuery.indexedValue, legacy.id)
     let nip22AnswerToLegacy = try signedEvent(from: NIP22.comment(
