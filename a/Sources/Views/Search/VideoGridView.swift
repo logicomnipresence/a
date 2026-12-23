@@ -18,14 +18,23 @@ enum VideoFeedVisibility {
   ) -> [VideoFeedItem] {
     items.filter { video in
       (video.id == keptID || !playability.isUnplayable(video.videoURL))
-        && !contentSafety.shouldHide(
-        eventID: video.item.eventId,
-        authorPublicKey: video.item.pubkey,
-        actorPublicKey: video.item.repost?.publicKey
-      )
-        && EventViewModel(feedItem: video.item)
-          .contentPresentation(hideGeneralWarnings: hideGeneralWarnings) == .display
+        && allows(video, contentSafety: contentSafety, hideGeneralWarnings: hideGeneralWarnings)
     }
+  }
+
+  @MainActor
+  static func allows(
+    _ video: VideoFeedItem,
+    contentSafety: ContentSafetyStore,
+    hideGeneralWarnings: Bool
+  ) -> Bool {
+    !contentSafety.shouldHide(
+      eventID: video.item.eventId,
+      authorPublicKey: video.item.pubkey,
+      actorPublicKey: video.item.repost?.publicKey
+    )
+      && EventViewModel(feedItem: video.item)
+        .contentPresentation(hideGeneralWarnings: hideGeneralWarnings) == .display
   }
 }
 
@@ -135,7 +144,12 @@ struct VideoGridView: View {
     }
     .task(id: controller.source.id) {
       controller.checksPlayability = coordinator.selectedAttachmentLoadingMode == .automatically
-      controller.start(nostrData: nostrData)
+      controller.start(nostrData: nostrData) { [contentSafety, coordinator] video in
+        VideoFeedVisibility.allows(
+          video, contentSafety: contentSafety,
+          hideGeneralWarnings: coordinator.hideGeneralContentWarnings
+        )
+      }
     }
     .onChange(of: coordinator.selectedAttachmentLoadingMode) { _, mode in
       controller.checksPlayability = mode == .automatically
@@ -170,9 +184,10 @@ struct VideoGridView: View {
               .buttonStyle(.plain)
             }
           }
-          // Like other video grids, more videos come with a pull to refresh,
-          // and the reel keeps finding more as it is swiped; the grid itself
-          // has no loader at its end.
+          if controller.canLoadMore {
+            historyButton
+              .padding(.vertical, 8)
+          }
         }
       }
     }
@@ -237,18 +252,26 @@ struct VideoGridView: View {
           )
         } else {
           ContentUnavailableView(
-            "No Active Relays",
+            "No Read Relays",
             systemImage: "network.slash",
-            description: Text("Turn on a relay to see videos.")
+            description: Text("Enable reading on a relay to see videos.")
           )
         }
       case .noneInRecentPosts:
         ContentUnavailableView {
-          Label("No Videos Yet", systemImage: "play.rectangle")
+          Label("No Videos in These Posts", systemImage: "play.rectangle")
         } description: {
-          Text("None of the most recent posts on your relays has a video.")
+          Text("Search farther back for videos on your relays.")
         } actions: {
-          searchOlderButton
+          historyButton
+        }
+      case .incomplete:
+        ContentUnavailableView {
+          Label("Couldn’t Search for Videos", systemImage: "wifi.exclamationmark")
+        } description: {
+          Text("Some relays didn’t finish responding.")
+        } actions: {
+          historyButton
         }
       case .reachedEnd:
         if controller.source.isVerse {
@@ -280,8 +303,12 @@ struct VideoGridView: View {
     }
   }
 
-  private var searchOlderButton: some View {
-    Button("Search Older Posts", systemImage: "clock.arrow.circlepath") {
+  private var historyButton: some View {
+    let retrying = controller.outcome == .incomplete
+    return Button(
+      retrying ? "Try Again" : "Search Older Posts",
+      systemImage: retrying ? "arrow.clockwise" : "clock.arrow.circlepath"
+    ) {
       controller.loadMore()
     }
     .buttonStyle(.inlineAction)

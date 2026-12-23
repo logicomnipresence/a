@@ -952,11 +952,11 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     scope: TextNoteFeedScope = .global,
     includeReplies: Bool = false,
     eventKinds: [EventKind]? = nil,
+    subscriptionID: String = UUID().uuidString,
     onItem: (@Sendable (FeedItem) -> Void)? = nil,
     completion: @escaping (FeedPage<FeedItem>) -> Void
   ) {
     let until = Timestamp(date: date)
-    let subscriptionID = UUID().uuidString
     let standardFilters = standardTextNoteFilters(
       scope: scope,
       since: nil,
@@ -1040,7 +1040,7 @@ final class NostrRelay: NSObject, @unchecked Sendable {
     scheduleOlderTextNotePageTimeout(subscriptionID: subscription.id)
   }
 
-  func cancelLatestFeedPage(subscriptionID: String) {
+  func cancelFeedPage(subscriptionID: String) {
     completeOlderTextNotePage(withId: subscriptionID, reason: "cancelled")
   }
 

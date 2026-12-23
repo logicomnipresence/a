@@ -1527,6 +1527,57 @@ class NostrData: ObservableObject {
     }
   }
 
+  /// Video discovery scans every returned row before deciding what to show.
+  /// The ordinary feed merges and limits rows first, which hides candidates
+  /// when another relay has a busier timeline.
+  @MainActor
+  func fetchOlderVideoFeedPages(
+    scope: FeedScope,
+    cursors: [String: FeedCursor],
+    limit: Int
+  ) async -> [String: FeedPage<FeedItem>] {
+    let relays = nostrRelays.filter {
+      cursors[$0.urlString] != nil && ($0.connected || $0.isConnecting)
+    }
+    let textNoteScope = scope.textNoteFeedScope
+    return await withTaskGroup(of: (String, FeedPage<FeedItem>).self) { group in
+      var pending = relays.makeIterator()
+      func enqueueNext() {
+        guard !Task.isCancelled, let relay = pending.next(),
+          let cursor = cursors[relay.urlString]
+        else { return }
+        group.addTask { @MainActor in
+          let subscriptionID = UUID().uuidString
+          let page = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+              guard !Task.isCancelled else {
+                continuation.resume(returning: FeedPage<FeedItem>(
+                  items: [], cursor: nil, exhausted: false, hasUnansweredSources: true
+                ))
+                return
+              }
+              relay.subscribeOlderFeedItems(
+                until: cursor.date, limit: limit, scope: textNoteScope,
+                subscriptionID: subscriptionID
+              ) { continuation.resume(returning: $0) }
+            }
+          } onCancel: {
+            Task { @MainActor in relay.cancelFeedPage(subscriptionID: subscriptionID) }
+          }
+          return (relay.urlString, page)
+        }
+      }
+      for _ in 0..<min(6, relays.count) { enqueueNext() }
+
+      var pages: [String: FeedPage<FeedItem>] = [:]
+      for await (relay, page) in group {
+        pages[relay] = page
+        enqueueNext()
+      }
+      return pages
+    }
+  }
+
   /// `allowsExternalRelayReads` decides whether a profile page may also read the
   /// author's NIP-65 write relays outside the configured set; Crew always does.
   func fetchOlderFeedPage(
@@ -1943,7 +1994,7 @@ class NostrData: ObservableObject {
       Task { @MainActor in
         query.outbox?.cancel()
         for relay in relays {
-          relay.cancelLatestFeedPage(subscriptionID: subscriptionID)
+          relay.cancelFeedPage(subscriptionID: subscriptionID)
         }
       }
     }

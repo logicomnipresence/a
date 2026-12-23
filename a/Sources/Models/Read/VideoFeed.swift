@@ -112,11 +112,12 @@ enum VideoNoteDetection {
     return items
       .sorted { $0.createdAtTimestamp > $1.createdAtTimestamp }
       .compactMap { item in
-        guard seen.insert(item.eventId).inserted,
+        guard !seen.contains(item.eventId),
           let url = videoURL(for: item)
         else {
           return nil
         }
+        seen.insert(item.eventId)
         return VideoFeedItem(item: item, videoURL: url)
       }
   }
@@ -135,9 +136,6 @@ enum VideoNoteDetection {
   }
 }
 
-/// How far one load reads. Relays cannot be asked for "notes with a video", so
-/// videos are found by reading ordinary pages: a load stops at its page budget,
-/// once it has added enough videos, or when the relays have nothing older.
 extension VideoNoteDetection {
   /// The note's hashtags, lowercased without `#`, in order, once each.
   static func hashtags(of item: FeedItem) -> [String] {
@@ -206,6 +204,7 @@ struct VideoReelRank: Comparable {
   }
 }
 
+/// Bounds the rounds of relay history read during one action.
 struct VideoFeedLoadBudget: Equatable {
   let pagesPerLoad: Int
   let targetPerLoad: Int
@@ -223,8 +222,40 @@ struct VideoFeedLoadBudget: Equatable {
   }
 
   /// Whether to read another page after the last one.
-  func shouldContinue(relaysExhausted: Bool, hasCursor: Bool) -> Bool {
-    !relaysExhausted && hasCursor && pagesRead < pagesPerLoad && videosAdded < targetPerLoad
+  func shouldContinue(hasMoreHistory: Bool) -> Bool {
+    hasMoreHistory && pagesRead < pagesPerLoad && videosAdded < targetPerLoad
+  }
+}
+
+/// A relay keeps its own position in Search history, even if another relay
+/// answers faster or returns newer notes. Only a completed page can move it.
+struct VideoFeedHistory {
+  private let initialCursor: FeedCursor
+  private var cursors: [String: FeedCursor] = [:]
+  private var exhaustedRelays: Set<String> = []
+
+  init(through date: Date = Date()) {
+    initialCursor = FeedCursor(date: date)
+  }
+
+  func pending(_ relays: Set<String>, excluding stalled: Set<String> = []) -> [String: FeedCursor] {
+    relays.subtracting(exhaustedRelays).subtracting(stalled).reduce(into: [:]) { pending, relay in
+      pending[relay] = cursors[relay] ?? initialCursor
+    }
+  }
+
+  /// True if this page advanced or finished this relay's scan.
+  mutating func record(_ page: FeedPage<FeedItem>, from relay: String) -> Bool {
+    guard !page.hasUnansweredSources else { return false }
+    if page.exhausted {
+      exhaustedRelays.insert(relay)
+      return true
+    }
+    guard let next = page.cursor, next.until < (cursors[relay] ?? initialCursor).until else {
+      return false
+    }
+    cursors[relay] = next
+    return true
   }
 }
 

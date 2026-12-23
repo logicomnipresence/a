@@ -34,11 +34,10 @@ A kind 1 note whose rendered presentation has a video (`EventPresentationModel.v
 the same value the feed card plays), so the grid never lists a note the reel
 cannot play. A cheap first pass (`VideoNoteDetection.mayContainVideo`: an
 `imeta` that declares `video/*`, or a link with a video extension) avoids
-rendering notes that cannot have one. Notes read back from the cache keep no
-`imeta`, so a video without a file extension is found from relay pages, not
-from the cache. Reposts are shown as their original note. Nothing new is
-subscribed: no new kinds (NIP-71 video events need the full "adding a direct
-event kind" checklist first).
+rendering notes that cannot have one. The event store preserves `imeta`,
+including for videos without a file extension. Reposts are shown as their
+original note. NIP-71 video events still need the full checklist for adding
+a direct event kind.
 
 ## Loading and "no videos"
 
@@ -47,19 +46,22 @@ ordinary feed pages.
 
 1. The cache answers first: cached notes of the source that have a video show
    immediately.
-2. Then relay pages of the source are read with `fetchOlderFeedPage` (its cursor
-   rules, never past a relay that has not completed), and only video notes are
-   kept. One load reads at most `pagesPerLoad` pages and stops early once it
-   has added `targetPerLoad` videos.
+2. Then Search reads ordinary pages on the enabled read relays in bounded
+   groups and picks videos from every relay's page. Each relay advances only
+   after a completed page. One load reads up to its round budget and stops
+   when the grid fills. An unanswered relay holds its position and is
+   skipped for the rest of that load, so the relays that answered can keep
+   moving.
 3. The grid shows at most 15 tiles (`VideoFeedController.maximumItems`), like
    other video grids: a front page, not the whole list. Opening it rebuilds it
-   from the newest posts, and a pull to refresh does again, swapping it in at
-   once (what is shown stays until then, and stays if nothing comes back).
-   It has no loader at its end.
+   from the newest posts. Pull to refresh starts a new scan and merges the
+   results into the existing grid so a sparse page never replaces cached
+   videos. **Search Older Posts** is also available below a partially filled
+   grid when older pages remain.
 4. When a load ends without videos:
-   - relays still have older posts: the grid (or the empty state) says that no
-     videos were found in the recent posts and offers **Search Older Posts**,
-     which runs one more bounded load. It never loops on its own.
+   - the scan advanced without filling the grid: **Search Older Posts** runs
+     one more bounded load from each relay's saved position.
+   - no relay could advance: **Try Again** retries the incomplete reads.
    - relays are exhausted: "No videos on your relays yet" for For you, or "No
      videos in this Verse yet" with Edit My Verse.
    - no relays or the network is off: the same states the Home feed uses.

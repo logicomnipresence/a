@@ -2084,19 +2084,47 @@ final class VideoFeedTests: XCTestCase {
   func testLoadStopsAtItsTargetItsPageBudgetOrTheRelaysEnd() {
     var budget = VideoFeedLoadBudget(pagesPerLoad: 3, targetPerLoad: 5)
     budget.record(videosAdded: 2)
-    XCTAssertTrue(budget.shouldContinue(relaysExhausted: false, hasCursor: true))
-    XCTAssertFalse(budget.shouldContinue(relaysExhausted: true, hasCursor: true))
-    XCTAssertFalse(budget.shouldContinue(relaysExhausted: false, hasCursor: false))
+    XCTAssertTrue(budget.shouldContinue(hasMoreHistory: true))
+    XCTAssertFalse(budget.shouldContinue(hasMoreHistory: false))
 
     budget.record(videosAdded: 3)
-    XCTAssertFalse(budget.shouldContinue(relaysExhausted: false, hasCursor: true), "target reached")
+    XCTAssertFalse(budget.shouldContinue(hasMoreHistory: true), "target reached")
 
     var empty = VideoFeedLoadBudget(pagesPerLoad: 2, targetPerLoad: 5)
     empty.record(videosAdded: 0)
-    XCTAssertTrue(empty.shouldContinue(relaysExhausted: false, hasCursor: true))
+    XCTAssertTrue(empty.shouldContinue(hasMoreHistory: true))
     empty.record(videosAdded: 0)
-    XCTAssertFalse(empty.shouldContinue(relaysExhausted: false, hasCursor: true), "page budget")
+    XCTAssertFalse(empty.shouldContinue(hasMoreHistory: true), "page budget")
     XCTAssertEqual(empty.videosAdded, 0)
+  }
+
+  func testVideoHistorySearchesFartherOnHealthyRelaysAndRetriesAStallInPlace() {
+    let now = FeedCursor(until: 1_000)
+    let older = FeedCursor(until: 950)
+    var history = VideoFeedHistory(through: now.date)
+    let relays: Set<String> = ["busy", "quiet", "timed-out"]
+    XCTAssertEqual(history.pending(relays), ["busy": now, "quiet": now, "timed-out": now])
+
+    XCTAssertTrue(history.record(FeedPage(items: [], cursor: older, exhausted: false), from: "busy"))
+    XCTAssertTrue(history.record(FeedPage(items: [], cursor: nil, exhausted: true), from: "quiet"))
+    XCTAssertFalse(history.record(FeedPage(
+      items: [], cursor: older, exhausted: false, hasUnansweredSources: true
+    ), from: "timed-out"))
+    XCTAssertEqual(history.pending(relays, excluding: ["timed-out"]), ["busy": older])
+    XCTAssertEqual(history.pending(relays), ["busy": older, "timed-out": now])
+
+    XCTAssertFalse(history.record(FeedPage(items: [], cursor: older, exhausted: false), from: "busy"))
+    XCTAssertFalse(history.record(FeedPage(items: [], cursor: nil, exhausted: false), from: "busy"))
+    XCTAssertEqual(history.pending(relays), ["busy": older, "timed-out": now])
+  }
+
+  func testVideoDiscoveryUsesTheResolvedCopyWhenItAlsoSeesAnEmptyRepost() {
+    let video = note("video-with-imeta", at: 80, content: "https://cdn.example.com/video.mp4")
+    let wrapper = FeedRepost(
+      eventId: "wrapper", publicKey: bob, createdAt: Date(), createdAtTimestamp: 100
+    )
+    let empty = note("wrapper", eventId: video.id, at: 100, content: "", repost: wrapper)
+    XCTAssertEqual(VideoNoteDetection.videoItems(in: [video, empty]).map(\.id), [video.id])
   }
 
   func testLikesCountDistinctPeopleForTheNoteOfTheLastETag() throws {

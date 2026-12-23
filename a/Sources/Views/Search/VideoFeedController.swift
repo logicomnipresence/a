@@ -20,6 +20,8 @@ final class VideoFeedController: ObservableObject {
     case noneInRecentPosts
     /// The relays have no older posts.
     case reachedEnd
+    /// The requested history could not advance on any relay.
+    case incomplete
     /// The network is off or no relay is active.
     case unavailable
   }
@@ -46,7 +48,8 @@ final class VideoFeedController: ObservableObject {
   var checksPlayability = true
 
   private weak var nostrData: NostrData?
-  private var cursor: FeedCursor?
+  private var history = VideoFeedHistory()
+  private var canShowVideo: (VideoFeedItem) -> Bool = { _ in true }
   private var loadTask: Task<Void, Never>?
   private var generation = 0
 
@@ -55,16 +58,20 @@ final class VideoFeedController: ObservableObject {
   }
 
   var canLoadMore: Bool {
-    !isLoading && outcome != .reachedEnd && outcome != .unavailable && items.count < Self.maximumItems
+    !isLoading && outcome != .reachedEnd && outcome != .unavailable
+      && items.lazy.filter(isVisibleCandidate).count < Self.maximumItems
   }
 
   /// Shows what the cache has, then rebuilds the grid from the newest relay
   /// pages, once.
-  func start(nostrData: NostrData) {
+  func start(nostrData: NostrData, canShowVideo: @escaping (VideoFeedItem) -> Bool = { _ in true }) {
+    self.canShowVideo = canShowVideo
     guard self.nostrData == nil else { return }
     self.nostrData = nostrData
+    history = VideoFeedHistory()
     showCachedVideos()
-    load(replacing: true)
+    if !items.isEmpty { outcome = .found }
+    load(replacing: false)
   }
 
   /// Reads up to one load budget of older relay pages.
@@ -77,9 +84,13 @@ final class VideoFeedController: ObservableObject {
   /// they are found.
   private func load(replacing: Bool) {
     guard replacing ? !isLoading : canLoadMore, let nostrData else { return }
-    guard nostrData.isNetworkEnabled,
-      !nostrData.storedRelays.activeRelayAddresses.isEmpty
-    else {
+    guard nostrData.isNetworkEnabled else {
+      outcome = .unavailable
+      return
+    }
+    nostrData.bootstrapConfiguredRelays()
+    let relayIDs = Set(nostrData.storedRelays.readRelayAddresses)
+    guard !relayIDs.isEmpty else {
       outcome = .unavailable
       return
     }
@@ -88,25 +99,37 @@ final class VideoFeedController: ObservableObject {
     let generation = self.generation
     let scope = source.scope
     loadTask = Task { [weak self] in
-      var budget = VideoFeedLoadBudget()
-      var reachedEnd = false
+      var budget = VideoFeedLoadBudget(targetPerLoad: Self.maximumItems)
+      var stalled: Set<String> = []
+      var madeProgress = false
       var collected: [VideoFeedItem] = []
 
       while let self, !Task.isCancelled {
-        // Video sources are Global or My Verse, which read only the
-        // configured relays; no profile routing to allow.
-        let page = await nostrData.fetchOlderFeedPage(
+        let cursors = self.history.pending(relayIDs, excluding: stalled)
+        guard !cursors.isEmpty else { break }
+        let pages = await nostrData.fetchOlderVideoFeedPages(
           scope: scope,
-          cursor: self.cursor,
-          limit: Self.pageSize,
-          allowsExternalRelayReads: false
+          cursors: cursors,
+          limit: Self.pageSize
         )
         guard generation == self.generation, !Task.isCancelled else { return }
 
-        let admitted = await self.admitted(VideoNoteDetection.videoItems(in: page.items))
+        for relay in cursors.keys {
+          if let page = pages[relay], self.history.record(page, from: relay) {
+            madeProgress = true
+          } else {
+            // A later tap can retry this range. Healthy relays keep moving.
+            stalled.insert(relay)
+          }
+        }
+        let base = (replacing ? collected : self.items).filter(self.isVisibleCandidate)
+        let knownIDs = Set(base.map(\.id))
+        let candidates = VideoNoteDetection.videoItems(
+          in: pages.values.flatMap(\.items).filter(scope.shows)
+        ).filter { !knownIDs.contains($0.id) && self.canShowVideo($0) }
+        let admitted = await self.admitted(candidates, limit: Self.maximumItems - base.count)
         guard generation == self.generation, !Task.isCancelled else { return }
 
-        let base = replacing ? collected : self.items
         let merged = Array(VideoNoteDetection.merged(base, adding: admitted).prefix(Self.maximumItems))
         if replacing {
           collected = merged
@@ -114,35 +137,38 @@ final class VideoFeedController: ObservableObject {
           self.items = merged
         }
         budget.record(videosAdded: merged.count - base.count)
-        // The feed's cursor never passes a relay whose page has not completed.
-        self.cursor = page.cursor ?? self.cursor
-        reachedEnd = page.exhausted
-
-        guard budget.shouldContinue(relaysExhausted: page.exhausted, hasCursor: page.cursor != nil)
+        guard merged.count < Self.maximumItems,
+          budget.shouldContinue(
+            hasMoreHistory: !self.history.pending(relayIDs, excluding: stalled).isEmpty
+          )
         else { break }
       }
 
       guard let self, generation == self.generation else { return }
       if replacing, !collected.isEmpty {
-        self.items = collected
+        self.items = Array(
+          VideoNoteDetection.merged(self.items.filter(self.isVisibleCandidate), adding: collected)
+            .prefix(Self.maximumItems)
+        )
       }
       self.isLoading = false
-      if budget.videosAdded > 0 {
+      if self.history.pending(relayIDs).isEmpty {
+        self.outcome = .reachedEnd
+      } else if budget.videosAdded > 0 {
         self.outcome = .found
       } else {
-        self.outcome = reachedEnd ? .reachedEnd : .noneInRecentPosts
+        self.outcome = madeProgress ? .noneInRecentPosts : .incomplete
       }
       self.requestLikes()
     }
   }
 
-  /// Pull to refresh: the whole grid is rebuilt from the newest posts, as in
-  /// other video grids, and swapped in at once. What is shown stays until the
-  /// new list is ready, and stays if nothing new comes back.
+  /// Pull to refresh scans from the newest posts and merges them into the
+  /// visible grid once ready, keeping cached videos when the relay batch is sparse.
   func refresh() async {
     loadTask?.cancel()
     generation += 1
-    cursor = nil
+    history = VideoFeedHistory()
     isLoading = false
     if outcome == .reachedEnd || outcome == .unavailable {
       outcome = .found
@@ -169,8 +195,7 @@ final class VideoFeedController: ObservableObject {
         fetchLimit: Self.cacheScanLimit * 2
       )
     )
-    let playability = VideoPlayabilityStore.shared
-    let candidates = cached.filter { !playability.isUnplayable($0.videoURL) }
+    let candidates = cached.filter(isVisibleCandidate)
     let ready = checksPlayability
       ? candidates.filter { ChatMediaDerivativeStore.shared.storedPoster(for: $0.videoURL) != nil }
       : candidates
@@ -182,7 +207,7 @@ final class VideoFeedController: ObservableObject {
     let generation = self.generation
     Task { [weak self] in
       guard let self else { return }
-      let admitted = await self.admitted(unchecked)
+      let admitted = await self.admitted(unchecked, limit: Self.maximumItems - ready.count)
       guard generation == self.generation, !admitted.isEmpty else { return }
       self.items = Array(
         VideoNoteDetection.merged(self.items, adding: admitted).prefix(Self.maximumItems)
@@ -191,8 +216,19 @@ final class VideoFeedController: ObservableObject {
     }
   }
 
-  private func admitted(_ candidates: [VideoFeedItem]) async -> [VideoFeedItem] {
-    await VideoAdmission.admitted(candidates, checksPlayability: checksPlayability)
+  private func admitted(_ candidates: [VideoFeedItem], limit: Int) async -> [VideoFeedItem] {
+    var admitted: [VideoFeedItem] = []
+    var pending = candidates[...]
+    while admitted.count < limit, !pending.isEmpty, !Task.isCancelled {
+      let batch = pending.prefix(Self.maximumConcurrentChecks)
+      pending = pending.dropFirst(batch.count)
+      admitted += await VideoAdmission.admitted(Array(batch), checksPlayability: checksPlayability)
+    }
+    return Array(admitted.prefix(max(0, limit)))
+  }
+
+  private func isVisibleCandidate(_ video: VideoFeedItem) -> Bool {
+    canShowVideo(video) && !VideoPlayabilityStore.shared.isUnplayable(video.videoURL)
   }
 
   #if DEBUG
