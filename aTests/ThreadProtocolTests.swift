@@ -625,8 +625,18 @@ final class ThreadProtocolTests: XCTestCase {
     XCTAssertEqual(legacyQuery.eventKinds, [1, 1111, 1244])
     XCTAssertEqual(legacyQuery.indexedTag, "e")
     XCTAssertEqual(legacyQuery.indexedValue, legacy.id)
-    let nip22AnswerToLegacy = try signedEvent(from: NIP22.comment(
-      content: "NIP-22 answer", root: root, parent: legacyItem.reference))
+    // Another client can send a NIP-22 reply to this legacy kind 1 note.
+    // Construct the received event directly. Our composer uses NIP-10 here.
+    let nip22AnswerToLegacy = try NostrEventFactory.signedEvent(
+      privateKeyHex: String(repeating: "3", count: 64), kind: .custom(1111),
+      tags: [
+        EventTag(id: "A", otherInformation: coordinate, "wss://article.example"),
+        EventTag(id: "K", otherInformation: "30023"),
+        EventTag(id: "P", otherInformation: rootAuthor),
+        EventTag(id: "e", otherInformation: legacy.id, "", legacy.publicKey),
+        EventTag(id: "k", otherInformation: "1"),
+        EventTag(id: "p", otherInformation: legacy.publicKey),
+      ], content: "NIP-22 answer", createdAt: Timestamp(timestamp: 125))
     let nestedPage = NostrThreadRepository.processRelayPage(
       relayPages: [ThreadRelayPage(events: [answerEvent, nip22AnswerToLegacy], outcome: .answered)],
       target: legacyItem.target, cursor: nil, limit: 10, rawPageSize: 40)
@@ -1047,10 +1057,21 @@ final class ThreadControllerTests: XCTestCase {
     let right = ThreadReplySummaryConnector(avatarStack: rightAvatars, layoutDirection: .rightToLeft)
       .path(in: row)
 
-    XCTAssertEqual(left.boundingRect, CGRect(x: 20, y: 44, width: 25, height: 173))
-    XCTAssertEqual(right.boundingRect, CGRect(x: 275, y: 44, width: 25, height: 173))
-    XCTAssertEqual(left.currentPoint, CGPoint(x: 45, y: leftAvatars.midY))
-    XCTAssertEqual(right.currentPoint, CGPoint(x: 275, y: rightAvatars.midY))
+    let avatar = EventCardLayoutMetrics.avatarMetrics(for: .threadReply)
+    let gap = ReplyThreadMetrics.avatarGap
+    let startX = avatar.columnWidth / 2
+    let avatarCenterY = EventCardLayoutMetrics.cardVerticalPadding + avatar.frameHeight / 2
+    let startY = avatarCenterY + avatar.size / 2 + gap
+    let endX = leftAvatars.minX - gap
+    let endY = leftAvatars.midY
+
+    XCTAssertEqual(left.boundingRect, CGRect(x: startX, y: startY, width: endX - startX, height: endY - startY))
+    XCTAssertEqual(
+      right.boundingRect,
+      CGRect(x: row.maxX - endX, y: startY, width: endX - startX, height: endY - startY)
+    )
+    XCTAssertEqual(left.currentPoint, CGPoint(x: endX, y: endY))
+    XCTAssertEqual(right.currentPoint, CGPoint(x: rightAvatars.maxX + gap, y: rightAvatars.midY))
   }
 
   func testControllerResolvesCachedAncestorsOldestFirstWithoutAskingRelays() {
