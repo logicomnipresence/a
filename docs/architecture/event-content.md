@@ -16,7 +16,18 @@ Event content + tags
 
 `EventContentEmbed` is the extension point for content embedded in an event:
 event references, article references, addressable-event references, YouTube,
-images, video and ordinary link previews. Parsing is pure and testable. A renderer may use a narrowly
+images and video. An ordinary web link stays in the text, shortened to the site
+and the start of its path. A post that shows nothing else of its own (no
+picture, video, player or quote) also gets a preview card for its first link:
+the page's picture when it has one, then its icon, domain and title. A page that
+can't be read gets no card. Pictures and videos in posts and chat are at most
+`EventMediaLayout.maximumHeight` tall; a taller one is drawn narrower, against
+the leading edge. A post with several of them shows a horizontal carousel: every
+item is `EventMediaLayout.carouselHeight` tall, in the order written, starting in
+line with the text and scrolling out to the screen's edges (a card clips it at
+its border). Full screen swipes sideways through the same pictures and videos;
+only the video on screen plays.
+Parsing is pure and testable. A renderer may use a narrowly
 isolated platform bridge only when SwiftUI has no equivalent, such as WKWebView
 for a user-initiated YouTube player.
 
@@ -27,19 +38,15 @@ for a user-initiated YouTube player.
 - Distinct `naddr` references to NIP-23 articles (kind 30023) become article
   cards, after the event cards and in source order.
 - Any other `naddr` of a replaceable or addressable kind (10000-19999,
-  30000-39999: apps, listings, live events, calendar events, drafts, ...)
-  becomes a generic summary card (`EventContentEmbed.address`), after the
-  article cards. Like articles, the event is looked up to draw the card
-  (`EmbeddedEventLookup.addressable`) and is never stored or shown as a feed row,
-  note or reply. `NostrAddressableSummary` reads the tags most kinds share
-  (`title`/`name`, `summary`/`description`, `image`/`thumb`/`picture`/`icon`
-  with its Blossom `server`, NIP-31 `alt`) and the kind 0 style JSON that
-  NIP-89 handlers keep in their content. Plain content is a description only
-  when it reads as prose, never ciphertext or an encoded blob. An unknown kind
-  keeps the generic "Event" label and its own `alt` or `d` for a title. An
-  `naddr` whose kind cannot be addressed stays visible text. The card opens the
-  event's public page; the picture is fetched only when attachment loading is
-  automatic, otherwise the kind's symbol stands in.
+  30000-39999: apps, listings, live events, calendar events, videos, ...) is not
+  supported yet. It shows the "isn't supported yet" card
+  (`AddressableReferencePreview`), after the article cards, decided by its kind
+  alone: nothing is asked of relays. Tapping it copies the event's identifier.
+  An `naddr` whose kind cannot be addressed stays visible text. To support a
+  kind, give it a card of its own, as articles have.
+- Post and chat text is plain text (NIP-10) and is shown as written. Markdown
+  is not interpreted, so no label can hide where a link goes; addresses written
+  in full are made tappable. Articles (kind 30023) are markdown and keep it.
 - Nostr tokens inside an ordinary web URL are not extracted from that URL.
 - Only tokens represented by a card are removed from visible text.
 - YouTube watch, short, live, embed, `youtu.be` and YouTube Music links use one
@@ -158,7 +165,7 @@ when referenced or reposted via `kind: 16`.
 | Embed | Kind | Model | Card |
 | --- | --- | --- | --- |
 | Article (NIP-23) | 30023 via `naddr` / `kind: 16` | `NostrAddressReference`, `NostrArticle` | `ArticleReferencePreview`, `RepostedArticlePreview` |
-| Addressable event | `10000..<20000`, `30000..<40000` (non-30023) | `NostrAddressReference`, `NostrAddressableSummary` | `AddressableReferencePreview`, `RepostedAddressPreview` |
+| Addressable event | `10000..<20000`, `30000..<40000` (non-30023) | `NostrAddressReference` | `AddressableReferencePreview` (unsupported) |
 | Poll (NIP-88) | 1068 | `NostrPoll`, `NostrPollTally` | `NostrPollView` |
 | Voice message (NIP-A0) | 1222, 1244 | `NostrVoiceMessage` | `VoiceMessageEmbed` |
 | Picture post (NIP-68) | 20 | `NostrPicturePost` | `PicturePostCaption` and the note media renderer |
@@ -201,8 +208,8 @@ keeps the fragment in view.
   payload supplies the exact edition even after a newer edition replaces it in
   the store. The embedded edition retains its content warning and expiration and
   observes author deletions. Both show the repost attribution and an article or
-  addressable summary card without creating a standalone feed note or thread
-  context. The overflow menu opens or copies the `naddr` for the coordinate and
+  unsupported-event card without creating a standalone feed note or thread
+  context. The overflow menu copies the `naddr` for the coordinate and
   the `nevent` for the fixed edition.
 - **Lookup** is `EmbeddedEventLookup`: one one-shot query per relay, from the
   reference's hints, the author's published write relays and this device's
@@ -213,10 +220,13 @@ keeps the fragment in view.
   store (`NostrEventStore`, SQLite through GRDB), never to SwiftData. A lookup
   by id reads the store before any relay, so a quoted poll, voice message,
   picture post or external note shows without a request once it has been seen;
-  addressable events can change, so they are always asked for and the store
-  keeps the newest. Parsed results are also kept in bounded session caches for
-  synchronous reads during layout: one `NSCache` each for articles, other
-  addressable events and lookup-only events, at most 200 entries each
+  articles can change, so they are always asked for and the store keeps the
+  newest.
+  **Every card shows what the device holds before relays answer**, and keeps it
+  when none does: articles and poll votes included.
+  A new lookup follows the same rule. Parsed results are also kept in bounded session caches for
+  synchronous reads during layout: one `NSCache` each for articles and
+  lookup-only events, at most 200 entries each
   (`EmbeddedEventLookup.bounded`).
 - **Quotes**: a `nevent` that names a supported typed post goes straight to
   `EmbeddedEventLookup`. A `note` or `nevent` without a kind resolves by ID
@@ -293,8 +303,19 @@ keeps the fragment in view.
   New Post (`NIP68.picturePost`) uploads 1 to 20 images with `imeta` metadata,
   an optional `title`, caption hashtags/mentions/quotes and optional content
   warnings, and uses NIP-22 for comments.
-- **Articles** have no reader in the app: the card opens the article's public
-  page. Only published articles get a card, never drafts.
+- **Articles** open in the app's reader (see Article reader). Only published
+  articles get a card, never drafts.
+- **Events the app cannot open** (unsupported kinds, blank notes and other
+  addressable events) offer Copy ID on their card. A repost row opens the
+  repost instead.
+- **Articles by id**: a `nevent` (or `note`) that names a kind 30023 edition
+  shows the same article card, and opens that edition in the reader.
+- **Article cards** tell the two misses apart like any other reference:
+  "aren't on your relays" only when every asked relay answered without the
+  event, and otherwise "Couldn't load" with Try Again.
+- **Lookups take turns on each relay**: at most four run at once, because
+  relays reject a burst of new sockets. A request's timeout starts when its
+  turn does.
 - **Polls** count votes the NIP-88 way (`NostrPollTally`): one response per
   person, their latest one sent before the poll ended, only the first choice of
   a single-choice poll. Voting publishes a kind 1018 response (`NIP88`) to the
@@ -331,7 +352,7 @@ keeps the fragment in view.
   again for the note the composer was opened to quote.
   While writing, each quoted reference (`note`, `nevent`, `naddr`) is drawn as a
   compact tinted pill and each profile mention (`@npub`, `nostr:npub`,
-  `nprofile`) is drawn as inline bold tinted text (`ComposerReferencePills`);
+  `nprofile`) is drawn as inline tinted text (`ComposerReferencePills`);
   profile mentions show `@username` when a profile match exists in local
   metadata and a short `npub` otherwise, while the post's underlying text keeps
   the whole reference for `NIP27` normalization and `p` tagging on publish.

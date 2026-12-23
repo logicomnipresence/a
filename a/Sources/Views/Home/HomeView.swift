@@ -70,8 +70,6 @@ struct HomeView: View {
   @State private var nextPostTask: Task<Void, Never>?
   @State private var feedViewportHeight: CGFloat = 0
   @State private var scrollToTopRequestID = 0
-  /// A sideways swipe between sections, read only by the selector.
-  @State private var sectionSwipe = FeedSectionSwipe()
   @StateObject private var eventPresenter = FeedEventPresenter()
   @EnvironmentObject private var mediaPresenter: EventMediaPresenter
 
@@ -374,9 +372,10 @@ struct HomeView: View {
             .sharedBackgroundVisibility(.hidden)
           }
 
-          // Where the title was, in its font, with no glass behind it.
+          // Where the title was. The button brings its own glass, so the posts
+          // scrolling behind it never mix with the section's name.
           ToolbarItem(placement: .principal) {
-            feedSectionSelector
+            feedSectionMenu
           }
           .sharedBackgroundVisibility(.hidden)
 
@@ -393,7 +392,6 @@ struct HomeView: View {
     FeedSectionPager(
       sections: Self.feedSectionOrder,
       selection: textNotesFilter,
-      swipe: sectionSwipe,
       isEnabled: allowsPrimaryChrome && navigation.path.isEmpty,
       onCommit: commitFeedSection
     ) {
@@ -411,40 +409,46 @@ struct HomeView: View {
     }
   }
 
-  /// Global, Crew and My Verse in the navigation bar. Tapping a section opens
-  /// it; tapping the open Crew or My Verse opens that section in Feed Settings.
-  private var feedSectionSelector: some View {
-    SlidingSectionSelector(
-      sections: Self.feedSectionOrder,
-      title: \.rawValue,
-      accessibilityTitle: "Feed",
-      selection: textNotesFilter,
-      swipeProgress: { sectionSwipe.progress }
-    ) { section in
-      if section != textNotesFilter {
-        withAnimation(.smooth(duration: 0.25)) {
-          textNotesFilter = section
+  /// The open section's name in the navigation bar, with a menu to pick
+  /// another one or open Feed Settings. A sideways swipe over the feed also
+  /// moves between sections.
+  private var feedSectionMenu: some View {
+    Menu {
+      Picker(
+        "Feed",
+        selection: Binding(
+          get: { textNotesFilter },
+          set: { section in
+            withAnimation(.smooth(duration: 0.25)) {
+              textNotesFilter = section
+            }
+          }
+        )
+      ) {
+        ForEach(Self.feedSectionOrder, id: \.self) { section in
+          Text(section.rawValue).tag(section)
         }
-      } else if section == .crew {
-        openFeedSettings(.crew)
-      } else if section == .verse {
-        openFeedSettings(.verse)
-      } else {
-        scrollToTopRequestID += 1
       }
-    }
-    .contextMenu {
+      .pickerStyle(.inline)
+      .labelsHidden()
+
+      Divider()
+
       Button {
-        openFeedSettings(.crew)
+        openFeedSettings(textNotesFilter == .verse ? .verse : .crew)
       } label: {
-        Label("Edit Crew", systemImage: "person.3")
+        Label("Feed Settings", systemImage: "slider.horizontal.3")
       }
-      Button {
-        openFeedSettings(.verse)
-      } label: {
-        Label("Edit My Verse", systemImage: "slider.horizontal.3")
-      }
+    } label: {
+      MenuTitle(
+        title: textNotesFilter.rawValue,
+        titles: Self.feedSectionOrder.map(\.rawValue)
+      )
     }
+    .buttonStyle(.glass)
+    .tint(.primary)
+    .accessibilityLabel("Feed")
+    .accessibilityValue(textNotesFilter.rawValue)
   }
 
   /// The incoming page is inert. A cached section previews its actual rows
@@ -1477,7 +1481,7 @@ struct HomeView: View {
   }
 
   private func feedCell(_ row: HomeFeedRow, filter: TextNotesFilter) -> some View {
-    VStack(spacing: 20) {
+    VStack(spacing: EventCardLayoutMetrics.dividerSpacing) {
       feedEventRow(row, filter: filter)
         .padding(.horizontal)
       Divider()

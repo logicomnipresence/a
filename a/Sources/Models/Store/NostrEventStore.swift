@@ -27,7 +27,9 @@ struct StoreFilter: Equatable, Sendable {
 ///   kind and `d` tag; on equal times the lowest id wins;
 /// - a deletion (kind 5) removes the author's events it names and keeps them
 ///   from coming back;
-/// - ephemeral events (20000–29999) are never stored.
+/// - ephemeral events (20000–29999) are never stored;
+/// - follow lists (kind 3) are not stored either: each names hundreds of keys,
+///   and what the app needs from them lives in `RContactList`.
 ///
 /// Every single-letter tag is indexed with its event's kind, author and time,
 /// so replies, mentions, hashtags and reactions are index lookups.
@@ -153,6 +155,27 @@ final class NostrEventStore: @unchecked Sendable {
         ) WITHOUT ROWID;
         """)
     }
+    migrator.registerMigration("drop-follow-lists") { db in
+      // Most tag rows belong to follow lists, so the others are copied out
+      // instead of deleting millions of rows from two indexes. Foreign keys
+      // are off during a migration: nothing cascades from `events`.
+      try db.execute(sql: """
+        CREATE TABLE kept_tags(
+          event INTEGER NOT NULL REFERENCES events(rowid) ON DELETE CASCADE,
+          name TEXT NOT NULL,
+          value TEXT NOT NULL,
+          kind INTEGER NOT NULL,
+          pubkey TEXT NOT NULL,
+          created_at INTEGER NOT NULL
+        );
+        INSERT INTO kept_tags SELECT * FROM tags WHERE kind <> 3;
+        DROP TABLE tags;
+        ALTER TABLE kept_tags RENAME TO tags;
+        CREATE INDEX tags_value ON tags(name, value, kind, created_at DESC);
+        CREATE INDEX tags_event ON tags(event);
+        DELETE FROM events WHERE kind = 3;
+        """)
+    }
     return migrator
   }
 
@@ -222,7 +245,7 @@ final class NostrEventStore: @unchecked Sendable {
   func insertDeliveries(_ deliveries: [Delivery]) async throws -> [String] {
     var candidates: [String: Delivery] = [:]
     var candidateOrder: [String] = []
-    for delivery in deliveries where !Self.isEphemeral(delivery.event.kind.integerValue) {
+    for delivery in deliveries where Self.isStored(delivery.event.kind.integerValue) {
       let id = delivery.event.id
       if let previous = candidates[id] {
         if previous.relayURL == nil, delivery.relayURL != nil,
@@ -290,6 +313,7 @@ final class NostrEventStore: @unchecked Sendable {
   }
 
   private static func isEphemeral(_ kind: Int) -> Bool { (20_000..<30_000).contains(kind) }
+  private static func isStored(_ kind: Int) -> Bool { !isEphemeral(kind) && kind != 3 }
   private static func isReplaceable(_ kind: Int) -> Bool {
     kind == 0 || kind == 3 || (10_000..<20_000).contains(kind)
   }
@@ -409,7 +433,7 @@ final class NostrEventStore: @unchecked Sendable {
       try db.execute(sql: """
         DELETE FROM events
         WHERE created_at < ?
-          AND kind NOT IN (0, 3)
+          AND kind <> 0
           AND NOT (kind BETWEEN 10000 AND 19999)
           AND NOT (kind BETWEEN 30000 AND 39999)
           \(keptAuthors)
@@ -420,6 +444,7 @@ final class NostrEventStore: @unchecked Sendable {
 
   /// Prunes at most once a day, keeping `retention` of other people's events.
   func pruneIfDue(keepingAuthors authors: Set<String>, now: Date = Date()) async {
+    await compactIfMostlyFree()
     let defaults = UserDefaults.standard
     if let last = defaults.object(forKey: Self.lastPrunedDefaultsKey) as? Date,
       now.timeIntervalSince(last) < 24 * 60 * 60
@@ -431,6 +456,22 @@ final class NostrEventStore: @unchecked Sendable {
       defaults.set(now, forKey: Self.lastPrunedDefaultsKey)
     } catch {
       print("[EventStore] Pruning failed: \(error)")
+    }
+  }
+
+  /// SQLite keeps the pages of deleted rows. Once they are most of the file,
+  /// it is rewritten so the space goes back to the device.
+  private func compactIfMostlyFree() async {
+    do {
+      try await writer.writeWithoutTransaction { db in
+        let pages = try Int.fetchOne(db, sql: "PRAGMA page_count") ?? 0
+        let free = try Int.fetchOne(db, sql: "PRAGMA freelist_count") ?? 0
+        guard free > pages / 2 else { return }
+        try db.execute(sql: "VACUUM")
+        try db.execute(sql: "PRAGMA wal_checkpoint(TRUNCATE)")
+      }
+    } catch {
+      print("[EventStore] Compacting failed: \(error)")
     }
   }
 

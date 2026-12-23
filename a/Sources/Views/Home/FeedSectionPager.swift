@@ -4,8 +4,7 @@ import SwiftUI
 import UIKit
 
 /// How a horizontal swipe between feed sections behaves: when it commits,
-/// how it resists past the first and last section, and how the selector's
-/// labels fade with their distance from the selected one.
+/// and how it resists past the first and last section.
 enum FeedSectionPaging {
   static func log(_ message: @autoclosure () -> String) {
     #if DEBUG
@@ -73,149 +72,44 @@ enum FeedSectionPaging {
       endPoint: .trailing
     )
   }
-
-  /// 1 for the selected label, dimmer with each step away.
-  static func labelOpacity(distance: CGFloat) -> Double {
-    Double(max(0.22, 1 - 0.55 * min(abs(distance), 2)))
-  }
-
-  /// The centers of labels of these widths laid out in a row from 0.
-  static func centers(widths: [CGFloat], spacing: CGFloat) -> [CGFloat] {
-    var x: CGFloat = 0
-    return widths.map { width in
-      defer { x += width + spacing }
-      return x + width / 2
-    }
-  }
-
-  static func rowWidth(widths: [CGFloat], spacing: CGFloat) -> CGFloat {
-    widths.reduce(0, +) + spacing * CGFloat(max(0, widths.count - 1))
-  }
-
-  /// The point between two label centers at a fractional position.
-  static func center(at position: CGFloat, in centers: [CGFloat]) -> CGFloat {
-    guard let first = centers.first else { return 0 }
-    let clamped = min(max(position, 0), CGFloat(centers.count - 1))
-    let lower = Int(clamped.rounded(.down))
-    let upper = min(lower + 1, centers.count - 1)
-    let fraction = clamped - CGFloat(lower)
-    let lowerCenter = centers.indices.contains(lower) ? centers[lower] : first
-    return lowerCenter + (centers[upper] - lowerCenter) * fraction
-  }
 }
 
-/// How far a sideways swipe between sections has gone: -1 at the previous
-/// section, +1 at the next. Only the selector reads it, so the swipe redraws
-/// the selector and the moving pages, never the screen around them.
-@MainActor
-@Observable
-final class FeedSectionSwipe {
-  var progress: CGFloat = 0
-}
+/// A dropdown's label in a header: the selected name and its chevron. It
+/// animates from its own state, because a feed swipe commits with animations
+/// disabled and the change has to start its own transaction.
+struct MenuTitle: View {
+  let title: String
+  /// Every name the menu offers, in order.
+  let titles: [String]
 
-/// Centers the selected title and slides its neighbors under a fixed mask.
-struct SlidingSectionSelector<Section: Hashable>: View {
-  static var width: CGFloat { 150 }
-  static var spacing: CGFloat { 20 }
-
-  let sections: [Section]
-  let title: (Section) -> String
-  let accessibilityTitle: LocalizedStringKey
-  let selection: Section
-  let swipeProgress: () -> CGFloat
-  var minimumLabelHeight: CGFloat? = nil
-  var isSectionEnabled: (Section) -> Bool = { _ in true }
-  let onSelect: (Section) -> Void
-
-  private var position: CGFloat {
-    CGFloat(sections.firstIndex(of: selection) ?? 0) + swipeProgress()
-  }
+  @State private var shownTitle: String?
 
   var body: some View {
-    let position = position
-    FeedSectionStripLayout(position: position, spacing: Self.spacing) {
-      ForEach(Array(sections.enumerated()), id: \.element) { index, section in
-        sectionButton(section)
-          .opacity(FeedSectionPaging.labelOpacity(distance: CGFloat(index) - position))
+    ZStack {
+      // Room for the longest name, so the button never changes size.
+      ForEach(titles, id: \.self) { title in
+        label(title).hidden()
+      }
+      label(shownTitle ?? title)
+        .contentTransition(
+          .numericText(value: Double(titles.firstIndex(of: shownTitle ?? title) ?? 0)))
+    }
+    .onAppear { shownTitle = title }
+    .onChange(of: title) { _, title in
+      withAnimation(.smooth(duration: 0.3)) {
+        shownTitle = title
       }
     }
-    .frame(width: Self.width)
-    // The toolbar owns this hit-testing rectangle. Keep every visible button
-    // inside it instead of drawing beneath the trailing controls.
-    .mask {
-      LinearGradient(
-        stops: [
-          .init(color: .clear, location: 0),
-          .init(color: .black, location: 0.24),
-          .init(color: .black, location: 0.76),
-          .init(color: .clear, location: 1),
-        ],
-        startPoint: .leading,
-        endPoint: .trailing
-      )
-    }
-    .accessibilityRepresentation {
-      HStack {
-        ForEach(sections, id: \.self) { section in
-          sectionButton(section)
-        }
-      }
-      .accessibilityElement(children: .contain)
-      .accessibilityLabel(accessibilityTitle)
-    }
   }
 
-  private func sectionButton(_ section: Section) -> some View {
-    Button {
-      onSelect(section)
-    } label: {
-      Text(title(section))
-        .font(.headline)
-        .lineLimit(1)
-        .fixedSize()
-        .frame(minHeight: minimumLabelHeight)
-        .contentShape(Rectangle())
-    }
-    .buttonStyle(.plain)
-    .disabled(!isSectionEnabled(section))
-    .foregroundStyle(.primary)
-    .accessibilityAddTraits(section == selection ? .isSelected : [])
-  }
-}
-
-/// Lays the section names out in a row and slides the row so the point at
-/// `position` (a section's index, fractional during a swipe) sits at the
-/// center. Sizes are read in the same pass, so there is no first frame out of
-/// place, and `position` animates.
-struct FeedSectionStripLayout: Layout {
-  var position: CGFloat
-  var spacing: CGFloat
-
-  var animatableData: CGFloat {
-    get { position }
-    set { position = newValue }
-  }
-
-  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-    let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
-    let rowWidth = FeedSectionPaging.rowWidth(widths: sizes.map(\.width), spacing: spacing)
-    return CGSize(
-      width: proposal.width ?? rowWidth,
-      height: sizes.map(\.height).max() ?? 0
-    )
-  }
-
-  func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-    let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
-    let centers = FeedSectionPaging.centers(widths: sizes.map(\.width), spacing: spacing)
-    let anchor = FeedSectionPaging.center(at: position, in: centers)
-    for (index, subview) in subviews.enumerated() {
-      subview.place(
-        at: CGPoint(x: bounds.midX + centers[index] - anchor, y: bounds.midY),
-        anchor: .center,
-        proposal: ProposedViewSize(sizes[index])
-      )
-    }
+  /// The name and its chevron are one text, so they always show, hide and
+  /// change together.
+  private func label(_ title: String) -> Text {
+    let name = Text(title).font(.headline)
+    let chevron = Text(Image(systemName: "chevron.down"))
+      .font(.caption.weight(.semibold))
+      .foregroundStyle(.secondary)
+    return Text("\(name) \(chevron)")
   }
 }
 
@@ -227,7 +121,6 @@ struct FeedSectionStripLayout: Layout {
 struct FeedSectionPager<Section: Hashable, Content: View, Preview: View>: View {
   let sections: [Section]
   let selection: Section
-  let swipe: FeedSectionSwipe
   let isEnabled: Bool
   let onCommit: (Section) -> Void
   private let content: Content
@@ -245,7 +138,6 @@ struct FeedSectionPager<Section: Hashable, Content: View, Preview: View>: View {
   init(
     sections: [Section],
     selection: Section,
-    swipe: FeedSectionSwipe,
     isEnabled: Bool,
     onCommit: @escaping (Section) -> Void,
     @ViewBuilder content: () -> Content,
@@ -253,7 +145,6 @@ struct FeedSectionPager<Section: Hashable, Content: View, Preview: View>: View {
   ) {
     self.sections = sections
     self.selection = selection
-    self.swipe = swipe
     self.isEnabled = isEnabled
     self.onCommit = onCommit
     self.content = content()
@@ -346,7 +237,6 @@ struct FeedSectionPager<Section: Hashable, Content: View, Preview: View>: View {
       hasPrevious: previous != nil,
       hasNext: next != nil
     )
-    swipe.progress = -translation / width
   }
 
   private func finish(translation endTranslation: CGFloat, velocity: CGFloat) {
@@ -366,10 +256,8 @@ struct FeedSectionPager<Section: Hashable, Content: View, Preview: View>: View {
     withAnimation(.smooth(duration: 0.25)) {
       if target == nil {
         translation = 0
-        swipe.progress = 0
       } else {
         translation = step > 0 ? -width : width
-        swipe.progress = CGFloat(step)
       }
     } completion: {
       guard pendingEnd == end else {
@@ -380,7 +268,6 @@ struct FeedSectionPager<Section: Hashable, Content: View, Preview: View>: View {
       transaction.disablesAnimations = true
       withTransaction(transaction) {
         translation = 0
-        swipe.progress = 0
         isTransitioning = false
         pendingEnd = nil
         if let target {

@@ -1172,7 +1172,6 @@ struct FeedItem: Identifiable, Hashable, Sendable {
         id: originalEvent.id, relayHints: reference.relayHints,
         kind: originalEvent.kind.integerValue, publicKey: originalEvent.publicKey
       )
-      let summary = NostrAddressableSummary(event: originalEvent)
       self.init(
         id: repostEvent.id, eventId: originalEvent.id, pubkey: originalEvent.publicKey,
         createdAt: date,
@@ -1181,7 +1180,7 @@ struct FeedItem: Identifiable, Hashable, Sendable {
         hashtags: Self.hashtags(from: tags),
         isSensitiveContent: warning.isSensitive, sensitiveContentReason: warning.reason,
         repost: FeedRepost(repostEvent: repostEvent, originalReference: version),
-        repostedAddress: .version(version, summary)
+        repostedAddress: .version(version, kind: originalEvent.kind.integerValue)
       )
       return
     }
@@ -1396,7 +1395,7 @@ extension NIP18 {
         coordinate: coordinate.trimmingCharacters(in: .whitespacesAndNewlines),
         relayHint: tag.otherInformation.dropFirst().first
       ),
-      address.usesSummaryCard
+      address.isUnsupported
     else { return nil }
     if let kindTag = event.tags.first(where: { $0.id == "k" })?.otherInformation.first,
       Int(kindTag) != address.kind

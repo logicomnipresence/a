@@ -33,13 +33,9 @@ struct YouTubeEventPlayer: View {
         }
       }
       .clipped()
-      .frame(maxWidth: embed.isShort ? 280 : .infinity)
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-      .overlay {
-        RoundedRectangle(cornerRadius: 14, style: .continuous)
-          .stroke(Color.secondary.opacity(0.16), lineWidth: 1)
-      }
+      .frame(maxWidth: EventMediaLayout.maximumWidth(aspectRatio: embed.aspectRatio))
+      .clipShape(RoundedRectangle(cornerRadius: EmbedCardChrome.cornerRadius, style: .continuous))
+      .mediaBorder(cornerRadius: EmbedCardChrome.cornerRadius)
       .contextMenu {
         Button("Open in YouTube", systemImage: "arrow.up.right.square") {
           openURL(embed.sourceURL)
@@ -49,6 +45,7 @@ struct YouTubeEventPlayer: View {
       .accessibilityAction(named: "Open in YouTube") {
         openURL(embed.sourceURL)
       }
+      .frame(maxWidth: .infinity, alignment: .leading)
   }
 
   private var poster: some View {

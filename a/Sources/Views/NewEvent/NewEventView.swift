@@ -627,62 +627,13 @@ private enum ComposerFormat: CaseIterable, Hashable {
         case .poll: String(localized: "Poll")
         }
     }
-}
 
-private struct ComposerFormatSelector: View {
-    @Binding var selection: ComposerFormat
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.isEnabled) private var isEnabled
-    @GestureState(resetTransaction: Transaction(animation: .smooth(duration: 0.25)))
-    private var translation: CGFloat = 0
-
-    private var formats: [ComposerFormat] { ComposerFormat.allCases }
-    private var currentIndex: Int { formats.firstIndex(of: selection) ?? 0 }
-    private var swipeWidth: CGFloat { SlidingSectionSelector<ComposerFormat>.width / 2 }
-
-    var body: some View {
-        SlidingSectionSelector(
-            sections: formats,
-            title: \.title,
-            accessibilityTitle: "Post Format",
-            selection: selection,
-            swipeProgress: { swipeProgress },
-            minimumLabelHeight: 44,
-            onSelect: select
-        )
-        .contentShape(Rectangle())
-        .highPriorityGesture(
-            DragGesture()
-                .updating($translation) { value, translation, _ in
-                    guard abs(value.translation.width) > abs(value.translation.height) else { return }
-                    translation = value.translation.width
-                }
-                .onEnded { value in
-                    guard abs(value.translation.width) > abs(value.translation.height) else { return }
-                    let step = FeedSectionPaging.step(
-                        translation: value.translation.width,
-                        velocity: value.velocity.width,
-                        width: swipeWidth
-                    )
-                    let targetIndex = min(max(currentIndex + step, 0), formats.count - 1)
-                    select(formats[targetIndex])
-                },
-            including: isEnabled ? .all : .none
-        )
-    }
-
-    private var swipeProgress: CGFloat {
-        guard !reduceMotion else { return 0 }
-        let lowerBound = -CGFloat(currentIndex)
-        let upperBound = CGFloat(max(0, formats.count - 1 - currentIndex))
-        return min(max(-translation / swipeWidth, lowerBound), upperBound)
-    }
-
-    private func select(_ format: ComposerFormat) {
-        guard selection != format else { return }
-        withAnimation(reduceMotion ? nil : .smooth(duration: 0.25)) {
-            selection = format
+    var systemImage: String {
+        switch self {
+        case .note: "text.alignleft"
+        case .picture: "photo"
+        case .voice: "mic"
+        case .poll: "chart.bar"
         }
     }
 }
@@ -772,12 +723,15 @@ struct NewEventView: View {
             .scrollContentBackground(.hidden)
             .scrollDismissesKeyboard(.interactively)
             .disabled(isPosting)
-            .safeAreaInset(edge: .bottom, spacing: 0) { postingBar }
+            .safeAreaBar(edge: .bottom, spacing: 0) { postingBar }
             .navigationTitle(quoteContext == nil ? "New Post" : "Quote Post")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel", action: cancelComposer)
+                }
+                if quoteContext == nil {
+                    ToolbarItem(placement: .principal) { formatMenu }
                 }
             }
         }
@@ -910,6 +864,24 @@ struct NewEventView: View {
 
     private var isVoiceInteractionActive: Bool {
         isPreparingVoiceRecording || voiceRecorder.isRecording
+    }
+
+    /// The header names the kind of post; tapping it picks another one.
+    private var formatMenu: some View {
+        Menu {
+            Picker("Post Format", selection: $format.animation(reduceMotion ? nil : .smooth(duration: 0.25))) {
+                ForEach(ComposerFormat.allCases, id: \.self) { format in
+                    Label(format.title, systemImage: format.systemImage).tag(format)
+                }
+            }
+        } label: {
+            MenuTitle(title: format.title, titles: ComposerFormat.allCases.map(\.title))
+        }
+        .buttonStyle(.glass)
+        .tint(.primary)
+        .accessibilityLabel("Post Format")
+        .accessibilityValue(format.title)
+        .disabled(isPosting || isImportingAttachments || isVoiceInteractionActive)
     }
 
     private var composerHeader: some View {
@@ -1133,14 +1105,14 @@ struct NewEventView: View {
                 }
             }
         } label: {
-            Image(systemName: contentWarning.isSensitive ? "exclamationmark.bubble.fill" : "exclamationmark.bubble")
+            Image(systemName: contentWarning.isSensitive ? "exclamationmark.triangle.fill" : "exclamationmark.triangle")
                 .font(.subheadline.weight(.medium))
                 .imageScale(.large)
-                .foregroundStyle(contentWarning.isSensitive ? Color.accentColor : Color.secondary)
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
+                .foregroundStyle(contentWarning.isSensitive ? Color.accentColor : Color.primary)
+                .frame(width: 28, height: 28)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.glass)
+        .buttonBorderShape(.circle)
         .accessibilityLabel("Content Warning")
         .accessibilityValue(contentWarning.rawValue)
         .disabled(isPosting || isImportingAttachments)
@@ -1386,11 +1358,7 @@ struct NewEventView: View {
             }
             HStack(spacing: 8) {
                 contentWarningMenu
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                if quoteContext == nil {
-                    ComposerFormatSelector(selection: $format)
-                        .disabled(isPosting || isImportingAttachments || isVoiceInteractionActive)
-                }
+                Spacer()
                 Button {
                     Task { await postEvent() }
                 } label: {
@@ -1404,13 +1372,10 @@ struct NewEventView: View {
                 }
                 .buttonStyle(ComposerPostButtonStyle())
                 .disabled(!canPost || isPosting)
-                .frame(maxWidth: .infinity, alignment: .trailing)
             }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
-        .background(.bar)
-        .overlay(alignment: .top) { Divider() }
     }
 
     private var canPresentPhotoPicker: Bool {
@@ -2799,14 +2764,14 @@ enum ComposerMentionEditing {
 struct TextPillStyle {
     enum TokenAppearance: Equatable {
         case pill
-        case inlineBoldTint
+        case inlineTint
     }
 
     /// Ranges of the text (UTF-16) drawn as pills, sorted and not overlapping.
     let pillRanges: (String) -> [NSRange]
     /// What a pill shows for the text it stands for.
     let label: (String) -> String
-    /// How a token is drawn: compact capsule pill or inline bold tinted text.
+    /// How a token is drawn: compact capsule pill or inline tinted text.
     var appearance: (String) -> TokenAppearance = { _ in .pill }
     /// Ranges drawn in the tint color without becoming pills.
     var tintedRanges: (String) -> [NSRange] = { _ in [] }
@@ -2817,7 +2782,7 @@ struct TextPillStyle {
     var autocorrection: UITextAutocorrectionType = .default
 
     /// New Post: quoted notes, events and addresses become pills; profile
-    /// mentions render as bold tinted `@username` text; `@` and `#` are completed.
+    /// mentions render as tinted `@username` text; `@` and `#` are completed.
     static func composer(
         profileName: @escaping (String) -> String? = { _ in nil }
     ) -> TextPillStyle {
@@ -2879,7 +2844,7 @@ enum ComposerReferencePills {
                 eventIDs.insert(reference.id)
             case .article(let reference), .address(let reference):
                 coordinates.insert(reference.coordinate)
-            case .youTube, .image, .video, .link:
+            case .youTube, .image, .video:
                 break
             }
         }
@@ -2919,7 +2884,7 @@ enum ComposerReferencePills {
 
     static func appearance(for token: String) -> TextPillStyle.TokenAppearance {
         let bare = strippedReferenceToken(token)
-        return NIP27.profilePublicKey(fromToken: bare) != nil ? .inlineBoldTint : .pill
+        return NIP27.profilePublicKey(fromToken: bare) != nil ? .inlineTint : .pill
     }
 
     private static func strippedReferenceToken(_ token: String) -> String {
@@ -3361,7 +3326,7 @@ private struct NostrComposerTextView: UIViewRepresentable {
         }
 
         /// One character that draws a quoted reference as a tinted capsule or a
-        /// mention as inline bold tinted text while keeping the raw token.
+        /// mention as inline tinted text while keeping the raw token.
         private static func pillString(
             token: String,
             label: String,
@@ -3405,18 +3370,17 @@ private struct NostrComposerTextView: UIViewRepresentable {
                     )
                 }
 
-            case .inlineBoldTint:
-                let boldFont = boldBodyFont(from: font)
+            case .inlineTint:
                 let labelAttributes: [NSAttributedString.Key: Any] = [
-                    .font: boldFont,
+                    .font: font,
                     .foregroundColor: tintColor,
                 ]
                 let labelSize = (label as NSString).size(withAttributes: labelAttributes)
                 size = CGSize(
                     width: ceil(labelSize.width),
-                    height: ceil(max(labelSize.height, boldFont.lineHeight))
+                    height: ceil(max(labelSize.height, font.lineHeight))
                 )
-                boundsOriginY = boldFont.ascender - size.height
+                boundsOriginY = font.ascender - size.height
                 image = UIGraphicsImageRenderer(size: size, format: format).image { _ in
                     (label as NSString).draw(at: .zero, withAttributes: labelAttributes)
                 }
@@ -3691,7 +3655,7 @@ private struct ComposerQuotedReferenceList: View {
                         ArticleReferencePreview(reference: reference)
                     case .address(let reference):
                         AddressableReferencePreview(reference: reference)
-                    case .youTube, .image, .video, .link:
+                    case .youTube, .image, .video:
                         EmptyView()
                     }
                 }

@@ -523,9 +523,8 @@ final class ChatMessageTextCache: @unchecked Sendable {
     let presentation = EventRenderCache.shared.rendered(id: message.id, content: message.content)
     let parsed = presentation.contentFormatted
       ?? AttributedString(NostrInlineText.displayContent(message.content))
-    let withoutPreview = removingLink(presentation.linkPreview?.sourceURL.absoluteURL, from: parsed)
     let resolvedMentions = NostrInlineText.resolvingProfileMentions(
-      in: withoutPreview,
+      in: NostrInlineText.shorteningAddresses(in: parsed),
       displayNamesByPublicKey: mentionProfileNames
     )
     let attributedContent = ChatNostrEventLinks.attributedContent(
@@ -542,16 +541,6 @@ final class ChatMessageTextCache: @unchecked Sendable {
       isOnlyEventLink: NostrEventLinks.isOnlyEventLink(message.content),
       linkPreview: presentation.linkPreview
     )
-  }
-
-  private static func removingLink(_ url: URL?, from content: AttributedString) -> AttributedString {
-    guard let url else { return content }
-
-    var result = AttributedString()
-    for run in content.runs where run.link?.absoluteURL != url {
-      result.append(content[run.range])
-    }
-    return result
   }
 }
 
@@ -1477,7 +1466,12 @@ private struct ChatAttachmentImage: View {
       }
     }
     .aspectRatio(pixelSize.width / pixelSize.height, contentMode: .fit)
-    .frame(maxWidth: ChatAttachmentImageStore.maximumDisplayWidth)
+    .frame(
+      maxWidth: min(
+        ChatAttachmentImageStore.maximumDisplayWidth,
+        EventMediaLayout.maximumWidth(aspectRatio: pixelSize.width / pixelSize.height)
+      )
+    )
     // A new URL for the same media (the uploaded copy replacing the local file)
     // keeps the current image until the new one is decoded.
     .task(id: url) {
@@ -1698,8 +1692,8 @@ private struct ChatVideoPlayer: View {
 
   var body: some View {
     posterView
-      .frame(maxWidth: .infinity)
       .aspectRatio(aspectRatio, contentMode: .fit)
+      .frame(maxWidth: EventMediaLayout.maximumWidth(aspectRatio: aspectRatio))
       .task(id: url) {
         if let derived = await ChatMediaDerivativeStore.shared.poster(
           for: url,
@@ -2684,7 +2678,6 @@ private enum ChatNostrEventLinks {
       }
 
       let attributedRange = lowerBound..<upperBound
-      attributed[attributedRange].font = .body.weight(.semibold)
       attributed[attributedRange].foregroundColor = linkColor
       attributed[attributedRange].link = url
     }
@@ -2693,7 +2686,7 @@ private enum ChatNostrEventLinks {
       run.link == nil ? nil : run.range
     }
     for range in linkRanges {
-      attributed[range].font = .body.weight(.semibold)
+      attributed[range].font = nil
       attributed[range].foregroundColor = linkColor
     }
 

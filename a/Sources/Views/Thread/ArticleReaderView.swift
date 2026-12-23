@@ -34,7 +34,6 @@ struct ArticleReaderView: View {
   @EnvironmentObject private var navigation: AppNavigation
   @EnvironmentObject private var coordinator: Coordinator
   @EnvironmentObject private var contentSafety: ContentSafetyStore
-  @Environment(\.openURL) private var openURL
 
   @State private var phase: Phase = .loading
   @State private var attempt = 0
@@ -101,9 +100,6 @@ struct ArticleReaderView: View {
         Button("Try Again") { attempt += 1 }
           .buttonStyle(.bordered)
       }
-      if let url = target.webURL {
-        Button("Open on Web") { openURL(url) }
-      }
     }
     .frame(maxWidth: .infinity, minHeight: 320)
   }
@@ -121,13 +117,6 @@ struct ArticleReaderView: View {
       }
 
       Menu {
-        if let url = target.webURL {
-          Button {
-            openURL(url)
-          } label: {
-            Label("Open on Web", systemImage: "arrow.up.right.square")
-          }
-        }
         if let identifier = target.encodedIdentifier {
           Button {
             UIPasteboard.general.string = "nostr:\(identifier)"
@@ -357,7 +346,7 @@ private struct ArticleImageView: View {
   @State private var isRevealed = false
 
   var body: some View {
-    let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+    let shape = RoundedRectangle(cornerRadius: EmbedCardChrome.cornerRadius, style: .continuous)
     Group {
       if loadsImage || isRevealed {
         KFImage(url)
@@ -384,6 +373,7 @@ private struct ArticleImageView: View {
     }
     .background(Color.secondary.opacity(0.08), in: shape)
     .clipShape(shape)
+    .mediaBorder(cornerRadius: EmbedCardChrome.cornerRadius)
     .accessibilityLabel(alt.isEmpty ? "Article image" : alt)
   }
 }

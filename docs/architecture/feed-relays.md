@@ -112,7 +112,10 @@ control their own copies.
   id recomputed, so a changed copy is rejected.
 - Every event a shared relay connection receives is also submitted to
   `RelayEventIngester`, which writes it to the event store in batches (200
-  events or 0.3 s) off the main thread. Batches are written in order, one
+  events or 0.3 s) off the main thread. Follow lists (kind 3) are the
+  exception the store itself applies: it keeps none, on any path, because
+  `RContactList` already holds what the app reads from them. Once deleted
+  rows leave most of the file free, the daily maintenance compacts it. Batches are written in order, one
   after another; the store skips ids it already holds and keeps only events
   that verify. A repost's embedded note is stored with it when its
   signature verifies.
@@ -260,8 +263,10 @@ control their own copies.
   The active and adjacent pages share the same collection layout and draw
   under the bars like the Home feed. They are not three independently live
   feeds.
-- Tapping the selected Crew or My Verse title opens one native Feed Settings
-  sheet. Crew reach is stored per account: Following, or Circle of Trust.
+- The navigation bar shows the open section with a native menu: it picks
+  Global, Crew or My Verse, and its Feed Settings item opens one native sheet
+  (on My Verse when that is the open section, on Crew otherwise). A sideways
+  swipe over the feed moves between sections too. Crew reach is stored per account: Following, or Circle of Trust.
   Circle of Trust reads the kind `3` of the accounts the selected account
   follows (in author batches, cached completely, refreshed after six hours)
   and adds the people at least two of them follow, ranked by how many follow

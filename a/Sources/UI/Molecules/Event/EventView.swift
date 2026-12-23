@@ -25,7 +25,7 @@ struct EventViewModel: Identifiable, Hashable {
   let unresolvedRepostReference: NostrEventReference?
   /// A kind 16 repost of a long-form article: the row shows the article card.
   let repostedArticle: RepostedArticle?
-  /// A kind 16 repost of any other addressable event: the row shows its summary card.
+  /// A kind 16 repost of any other addressable event: the row shows the unsupported-event card.
   let repostedAddress: RepostedAddress?
   let threadTarget: ThreadTarget
   /// Set only for rows that show it, the feed and profile lists; thread
@@ -316,7 +316,7 @@ enum EventCardLayoutMetrics {
   /// The column the author's avatar sits in, to the left of the content.
   static let avatarColumnWidth: CGFloat = 48
   static let avatarSize: CGFloat = 44
-  static let avatarContentSpacing: CGFloat = 2
+  static let avatarContentSpacing: CGFloat = 8
   static let contentSpacing: CGFloat = 8
   static let headerSpacing: CGFloat = 4
   static let focusedContentSpacing: CGFloat = 12
@@ -324,13 +324,13 @@ enum EventCardLayoutMetrics {
   /// Compact avatar metrics for a reply rendered beneath its parent in a feed.
   static let replyAvatarColumnWidth: CGFloat = 36
   static let replyAvatarSize: CGFloat = 26
-  static let replyAvatarContentSpacing: CGFloat = 4
+  static let replyAvatarContentSpacing: CGFloat = 5
   static let replyAvatarFrameHeight: CGFloat = 30
 
   /// Slightly smaller avatar metrics for replies shown beneath a focused post.
   static let threadReplyAvatarColumnWidth: CGFloat = 40
   static let threadReplyAvatarSize: CGFloat = 36
-  static let threadReplyAvatarContentSpacing: CGFloat = 10
+  static let threadReplyAvatarContentSpacing: CGFloat = 8
   static let threadReplyAvatarFrameHeight: CGFloat = 38
 
   struct AvatarMetrics {
@@ -374,6 +374,9 @@ enum EventCardLayoutMetrics {
 
   /// The space above and below a card, and the height of the avatar's frame.
   static let cardVerticalPadding: CGFloat = 2
+  /// Between a post and the divider below it, so the action row has about the
+  /// same space under it as above it.
+  static let dividerSpacing: CGFloat = 14
   static let avatarFrameHeight: CGFloat = 48
   /// From the card's top: the avatar's center and the bottom of its circle.
   static var avatarCenterY: CGFloat { cardVerticalPadding + avatarFrameHeight / 2 }
@@ -394,9 +397,12 @@ enum ReplyThreadMetrics {
   static let lineWidth: CGFloat = 1.5
   /// The space between the line's ends and an avatar.
   static let avatarGap: CGFloat = 8
-  static let turnRadius: CGFloat = 14
+  static let turnRadius: CGFloat = 20
+  /// How far a turn's control points sit along its sides. About 0.55 draws the
+  /// round corner the pictures and cards have.
+  static let turnRoundness: CGFloat = 0.55
   /// Between the parent's actions and the reply.
-  static let spacing: CGFloat = 16
+  static let spacing: CGFloat = 10
   static let lineColor = Color(uiColor: .systemGray4)
 }
 
@@ -407,6 +413,12 @@ private struct ReplyThreadStem: View {
       .fill(ReplyThreadMetrics.lineColor)
       .frame(width: ReplyThreadMetrics.lineWidth)
       .frame(maxHeight: .infinity)
+      // A turn taller than the reply's leading space starts above the reply,
+      // so the straight line stops where the curve takes over.
+      .padding(
+        .bottom,
+        max(0, ReplyThreadMetrics.turnRadius - EventCardLayoutMetrics.replyAvatarCenterY)
+      )
       .padding(
         .top,
         EventCardLayoutMetrics.avatarCircleBottom + ReplyThreadMetrics.avatarGap
@@ -433,9 +445,14 @@ private struct ReplyThreadElbow: Shape {
     let y = EventCardLayoutMetrics.replyAvatarCenterY
     let radius = ReplyThreadMetrics.turnRadius
     var path = Path()
-    path.move(to: CGPoint(x: x, y: 0))
+    let pull = radius * (1 - ReplyThreadMetrics.turnRoundness)
+    path.move(to: CGPoint(x: x, y: min(0, y - radius)))
     path.addLine(to: CGPoint(x: x, y: y - radius))
-    path.addQuadCurve(to: CGPoint(x: x + radius, y: y), control: CGPoint(x: x, y: y))
+    path.addCurve(
+      to: CGPoint(x: x + radius, y: y),
+      control1: CGPoint(x: x, y: y - pull),
+      control2: CGPoint(x: x + pull, y: y)
+    )
     path.addLine(to: CGPoint(x: Self.endX, y: y))
     return path
   }
@@ -521,7 +538,6 @@ private struct RepostOverflowMenu<OriginalActions: View>: View {
 
   @EnvironmentObject private var navigation: AppNavigation
   @EnvironmentObject private var contentSafety: ContentSafetyStore
-  @Environment(\.openURL) private var openURL
 
   var body: some View {
     Menu {
@@ -539,14 +555,6 @@ private struct RepostOverflowMenu<OriginalActions: View>: View {
             Label("Read Article", systemImage: "doc.text")
           }
 
-          if let url = article.webURL {
-            Button {
-              openURL(url)
-            } label: {
-              Label("Open on Web", systemImage: "arrow.up.right.square")
-            }
-          }
-
           if let identifier = article.encodedIdentifier {
             Button {
               UIPasteboard.general.string = "nostr:\(identifier)"
@@ -560,14 +568,6 @@ private struct RepostOverflowMenu<OriginalActions: View>: View {
         }
       } else if let address {
         Menu {
-          if let url = address.webURL {
-            Button {
-              openURL(url)
-            } label: {
-              Label("Open on Web", systemImage: "arrow.up.right.square")
-            }
-          }
-
           if let identifier = address.encodedIdentifier {
             Button {
               UIPasteboard.general.string = "nostr:\(identifier)"
@@ -660,6 +660,8 @@ struct EventRepostAttribution: View {
 
 private struct EventCardSurface<HeaderAccessory: View, ActionsMenu: View, Content: View>: View {
   let event: EventViewModel
+  /// Whether the post has words of its own under the author's name.
+  let hasText: Bool
   let layout: EventViewLayout
   var replyParent: NostrEventReference? = nil
   let displayName: String
@@ -727,7 +729,11 @@ private struct EventCardSurface<HeaderAccessory: View, ActionsMenu: View, Conten
 
         // The name sits closer to the text than the text's own blocks do.
         VStack(alignment: .leading, spacing: EventCardLayoutMetrics.headerSpacing) {
+          // With no text, the name stands beside the middle of the avatar, so
+          // that whatever the post shows starts below it. A carousel scrolls
+          // over that column.
           authorHeader
+            .frame(minHeight: hasText ? nil : avatarMetrics.frameHeight)
           VStack(alignment: .leading, spacing: EventCardLayoutMetrics.contentSpacing) {
             content()
           }
@@ -900,6 +906,34 @@ private struct EventCardSurface<HeaderAccessory: View, ActionsMenu: View, Conten
 }
 
 enum EventTextExpansionPolicy {
+  /// The line limit for a collapsed post: `maximum`, or fewer when the last
+  /// lines it would show are the blank ones between paragraphs.
+  static func collapsedLineLimit(
+    for text: String, width: CGFloat, font: UIFont, maximum: Int
+  ) -> Int {
+    guard width > 0, text.contains("\n\n") else { return maximum }
+    let storage = NSTextStorage(string: text, attributes: [.font: font])
+    let layout = NSLayoutManager()
+    let container = NSTextContainer(size: CGSize(width: width, height: .greatestFiniteMagnitude))
+    container.lineFragmentPadding = 0
+    layout.addTextContainer(container)
+    storage.addLayoutManager(layout)
+
+    var isBlank: [Bool] = []
+    layout.enumerateLineFragments(forGlyphRange: layout.glyphRange(for: container)) {
+      _, _, _, glyphs, stop in
+      let range = layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+      let line = (text as NSString).substring(with: range)
+      isBlank.append(line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+      stop.pointee = ObjCBool(isBlank.count >= maximum)
+    }
+
+    guard isBlank.count >= maximum else { return maximum }
+    var limit = maximum
+    while limit > 1, isBlank[limit - 1] { limit -= 1 }
+    return limit
+  }
+
   static func isTruncated(fullHeight: CGFloat, collapsedHeight: CGFloat) -> Bool {
     fullHeight > collapsedHeight + 0.5
   }
@@ -928,6 +962,17 @@ private struct ExpandableEventText: View {
   @Binding var isExpanded: Bool
   @State private var fullHeight: CGFloat = 0
   @State private var collapsedHeight: CGFloat = 0
+  @State private var textWidth: CGFloat = 0
+  @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+  private var visibleLineLimit: Int {
+    EventTextExpansionPolicy.collapsedLineLimit(
+      for: String(content.characters),
+      width: textWidth,
+      font: .preferredFont(forTextStyle: .body),
+      maximum: Self.collapsedLineLimit
+    )
+  }
 
   private var canToggleExpansion: Bool {
     collapsedHeight > 0 && EventTextExpansionPolicy.isTruncated(
@@ -937,15 +982,16 @@ private struct ExpandableEventText: View {
   }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 6) {
+    VStack(alignment: .leading, spacing: EventCardLayoutMetrics.contentSpacing) {
       Text(content)
         .font(.body)
         .lineSpacing(3)
-        .lineLimit(isExpanded ? nil : Self.collapsedLineLimit)
+        .lineLimit(isExpanded ? nil : visibleLineLimit)
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(visibleHeightReader)
         .background(fullTextMeasurement)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { textWidth = $0 }
 
       if canToggleExpansion {
         Button {
@@ -955,7 +1001,7 @@ private struct ExpandableEventText: View {
         } label: {
           Text(isExpanded ? "Show Less" : "Read More")
         }
-        .buttonStyle(.inlineAction)
+        .buttonStyle(.expandText)
         .accessibilityLabel(isExpanded ? "Collapse post" : "Read full post")
       }
     }
@@ -1252,6 +1298,7 @@ struct FeedEventView: View, Equatable {
     let parent = event.replyParentReference
     return EventCardSurface(
       event: event,
+      hasText: presentation.hasText,
       layout: .standard,
       replyParent: parent,
       displayName: displayName,
@@ -1370,8 +1417,7 @@ struct FeedEventView: View, Equatable {
         Text(
           NostrInlineText.resolvingProfileMentions(
             in: content,
-            displayNamesByPublicKey: supplement?.mentionProfileNames ?? [:],
-            font: .subheadline.weight(.semibold)
+            displayNamesByPublicKey: supplement?.mentionProfileNames ?? [:]
           )
         )
         .font(.subheadline)
@@ -1503,7 +1549,7 @@ struct FeedEventView: View, Equatable {
           RepostedArticlePreview(article: article)
             .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
         } else if let address = event.repostedAddress {
-          RepostedAddressPreview(address: address)
+          AddressableReferencePreview(address: address)
             .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
         } else {
           originalPostContent
@@ -1701,6 +1747,9 @@ struct FeedEventView: View, Equatable {
         shareControl
         Spacer(minLength: 0)
       }
+      // The row is taller than its icons so it is easy to tap. As the last
+      // line of a card, that slack must not add to the space below it.
+      .padding(.bottom, zapSenders.isEmpty ? -EventActionMetrics.rowSlack : 0)
 
       if !zapSenders.isEmpty {
         Button(action: openZappersSheet) {
@@ -1710,7 +1759,6 @@ struct FeedEventView: View, Equatable {
         .accessibilityHint("Shows everyone who zapped this post")
       }
     }
-    .padding(.top, 6)
   }
 
   @ViewBuilder
@@ -1921,45 +1969,58 @@ struct FeedEventView: View, Equatable {
       EventDecodedImageAttachment(image: inlineImage, isBlurred: $isBlurred)
     }
 
-    if let videoUrl = presentation.videoUrl {
+    if presentation.mediaItems.count > 1 {
+      mediaCarousel
+    } else if let videoUrl = presentation.videoUrl {
       if shouldLoadAttachment(videoUrl) {
-        let mediaItem = EventFullscreenMediaItem.video(url: videoUrl)
-
-        EventMediaFrame(aspectRatio: mediaAspectRatio(for: videoUrl)) {
-          EventVideoAttachment(url: videoUrl, hasYouTubeAlternative: presentation.youTube != nil) { posterSize in
-            recordMediaAspectRatio(posterSize, for: videoUrl)
-          } onOpenFullscreen: {
-            openFullscreenMedia(mediaItem)
-          }
-        }
-        .usingYouTubeAlternative(for: videoUrl, available: presentation.youTube != nil)
+        videoView(for: videoUrl)
       } else {
         attachmentPlaceholder(for: [videoUrl], includesVideo: true)
       }
-    } else {
-      let imageUrls = presentation.imageUrls
-
-      if imageUrls.count > 1 {
-        if imageUrls.allSatisfy(shouldLoadAttachment) {
-          // One frame for every page, shaped by the first picture; each page
-          // covers it, as in the other big feeds. Full screen shows each whole.
-          EventImageCarousel(
-            imageUrls: imageUrls,
-            aspectRatio: mediaAspectRatio(for: imageUrls[0])
-          ) { imageUrl in
-            imageView(for: imageUrl, fillsPage: true)
-          }
-        } else {
-          attachmentPlaceholder(for: imageUrls)
-        }
-      } else if let imageUrl = imageUrls.first {
-        if shouldLoadAttachment(imageUrl) {
-          imageView(for: imageUrl)
-        } else {
-          attachmentPlaceholder(for: [imageUrl])
-        }
+    } else if let imageUrl = presentation.imageUrls.first {
+      if shouldLoadAttachment(imageUrl) {
+        imageView(for: imageUrl)
+      } else {
+        attachmentPlaceholder(for: [imageUrl])
       }
     }
+  }
+
+  @ViewBuilder
+  private var mediaCarousel: some View {
+    let items = presentation.mediaItems
+    if items.map(\.url).allSatisfy(shouldLoadAttachment) {
+      EventMediaCarousel(
+        items: items,
+        aspectRatio: { mediaAspectRatio(for: $0.url) }
+      ) { item in
+        switch item {
+        case .image(let url):
+          imageView(for: url, fillsFrame: true)
+        case .video(let url):
+          videoView(for: url, fillsFrame: true)
+        }
+      }
+    } else {
+      attachmentPlaceholder(
+        for: items.map(\.url),
+        includesVideo: presentation.videoUrl != nil
+      )
+    }
+  }
+
+  @ViewBuilder
+  private func videoView(for videoUrl: URL, fillsFrame: Bool = false) -> some View {
+    let mediaItem = EventFullscreenMediaItem.video(url: videoUrl)
+
+    EventMediaFrame(aspectRatio: fillsFrame ? nil : mediaAspectRatio(for: videoUrl)) {
+      EventVideoAttachment(url: videoUrl, hasYouTubeAlternative: presentation.youTube != nil) { posterSize in
+        recordMediaAspectRatio(posterSize, for: videoUrl)
+      } onOpenFullscreen: {
+        openFullscreenMedia(mediaItem)
+      }
+    }
+    .usingYouTubeAlternative(for: videoUrl, available: presentation.youTube != nil)
   }
 
   @ViewBuilder
@@ -1987,11 +2048,11 @@ struct FeedEventView: View, Equatable {
   }
 
   @ViewBuilder
-  private func imageView(for imageUrl: URL, fillsPage: Bool = false) -> some View {
+  private func imageView(for imageUrl: URL, fillsFrame: Bool = false) -> some View {
     let mediaItem = EventFullscreenMediaItem.image(url: imageUrl)
 
     EventMediaFrame(
-      aspectRatio: fillsPage ? nil : mediaAspectRatio(for: imageUrl),
+      aspectRatio: fillsFrame ? nil : mediaAspectRatio(for: imageUrl),
       showsPlaceholder: false
     ) {
       EventImageAttachment(
@@ -2023,7 +2084,7 @@ struct FeedEventView: View, Equatable {
         }
 
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        mediaPresenter.present(mediaItem)
+        mediaPresenter.present(mediaItem, in: presentation.fullscreenItems)
       }
   }
 
@@ -2039,7 +2100,7 @@ struct FeedEventView: View, Equatable {
       return
     }
 
-    mediaPresenter.present(mediaItem)
+    mediaPresenter.present(mediaItem, in: presentation.fullscreenItems)
   }
 
   private var shouldBlurMediaByDefault: Bool {
@@ -2894,6 +2955,7 @@ struct EventView: View {
     let parent = showsReplyConversation ? event.replyParentReference : nil
     EventCardSurface(
       event: event,
+      hasText: presentation.hasText,
       layout: layout,
       replyParent: parent,
       displayName: displayName,
@@ -3248,49 +3310,58 @@ struct EventView: View {
       EventDecodedImageAttachment(image: inlineImage, isBlurred: $isBlurred)
     }
 
-    if let videoUrl = presentation.videoUrl {
+    if presentation.mediaItems.count > 1 {
+      mediaCarousel
+    } else if let videoUrl = presentation.videoUrl {
       if shouldLoadAttachment(videoUrl) {
-        let mediaItem = EventFullscreenMediaItem.video(url: videoUrl)
-
-        EventMediaFrame(aspectRatio: mediaAspectRatio(for: videoUrl)) {
-          EventVideoAttachment(url: videoUrl, hasYouTubeAlternative: presentation.youTube != nil) { posterSize in
-            recordMediaAspectRatio(posterSize, for: videoUrl)
-          } onOpenFullscreen: {
-            openFullscreenMedia(mediaItem)
-          }
-        }
-        .usingYouTubeAlternative(for: videoUrl, available: presentation.youTube != nil)
+        videoView(for: videoUrl)
       } else {
         attachmentPlaceholder(for: [videoUrl], includesVideo: true)
       }
-    } else {
-      let imageUrls = presentation.imageUrls
-
-      if imageUrls.count > 1 {
-        if imageUrls.allSatisfy(shouldLoadAttachment) {
-          // One frame for every page, shaped by the first picture; each page
-          // covers it, as in the other big feeds. Full screen shows each whole.
-          EventImageCarousel(
-            imageUrls: imageUrls,
-            aspectRatio: mediaAspectRatio(for: imageUrls[0])
-          ) { imageUrl in
-            imageView(for: imageUrl, fillsPage: true)
-          }
-        } else {
-          attachmentPlaceholder(for: imageUrls)
-        }
-      } else if let imageUrl = imageUrls.first {
-        if shouldLoadAttachment(imageUrl) {
-          imageView(for: imageUrl)
-        } else {
-          attachmentPlaceholder(for: [imageUrl])
-        }
+    } else if let imageUrl = presentation.imageUrls.first {
+      if shouldLoadAttachment(imageUrl) {
+        imageView(for: imageUrl)
+      } else {
+        attachmentPlaceholder(for: [imageUrl])
       }
     }
   }
 
-  private var userPublicKeyBech32: String {
-    bech32_pubkey(event.pubkey) ?? event.pubkey
+  @ViewBuilder
+  private var mediaCarousel: some View {
+    let items = presentation.mediaItems
+    if items.map(\.url).allSatisfy(shouldLoadAttachment) {
+      EventMediaCarousel(
+        items: items,
+        aspectRatio: { mediaAspectRatio(for: $0.url) }
+      ) { item in
+        switch item {
+        case .image(let url):
+          imageView(for: url, fillsFrame: true)
+        case .video(let url):
+          videoView(for: url, fillsFrame: true)
+        }
+      }
+    } else {
+      attachmentPlaceholder(
+        for: items.map(\.url),
+        includesVideo: presentation.videoUrl != nil
+      )
+    }
+  }
+
+  @ViewBuilder
+  private func videoView(for videoUrl: URL, fillsFrame: Bool = false) -> some View {
+    let mediaItem = EventFullscreenMediaItem.video(url: videoUrl)
+
+    EventMediaFrame(aspectRatio: fillsFrame ? nil : mediaAspectRatio(for: videoUrl)) {
+      EventVideoAttachment(url: videoUrl, hasYouTubeAlternative: presentation.youTube != nil) { posterSize in
+        recordMediaAspectRatio(posterSize, for: videoUrl)
+      } onOpenFullscreen: {
+        openFullscreenMedia(mediaItem)
+      }
+    }
+    .usingYouTubeAlternative(for: videoUrl, available: presentation.youTube != nil)
   }
 
   @ViewBuilder
@@ -3315,6 +3386,10 @@ struct EventView: View {
 
       return .systemAction
     })
+  }
+
+  private var userPublicKeyBech32: String {
+    bech32_pubkey(event.pubkey) ?? event.pubkey
   }
 
   private var profileURL: String {
@@ -3490,11 +3565,11 @@ struct EventView: View {
 
   // MARK: - Image renderer honoring your existing handling
   @ViewBuilder
-  private func imageView(for imageUrl: URL, fillsPage: Bool = false) -> some View {
+  private func imageView(for imageUrl: URL, fillsFrame: Bool = false) -> some View {
     let mediaItem = EventFullscreenMediaItem.image(url: imageUrl)
 
     EventMediaFrame(
-      aspectRatio: fillsPage ? nil : mediaAspectRatio(for: imageUrl),
+      aspectRatio: fillsFrame ? nil : mediaAspectRatio(for: imageUrl),
       showsPlaceholder: false
     ) {
       EventImageAttachment(
@@ -3526,7 +3601,7 @@ struct EventView: View {
         }
 
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        mediaPresenter.present(mediaItem)
+        mediaPresenter.present(mediaItem, in: presentation.fullscreenItems)
       }
   }
 
@@ -3542,7 +3617,7 @@ struct EventView: View {
       return
     }
 
-    mediaPresenter.present(mediaItem)
+    mediaPresenter.present(mediaItem, in: presentation.fullscreenItems)
   }
 
   private var shouldBlurMediaByDefault: Bool {
@@ -3858,6 +3933,9 @@ struct EventActionBar: View {
         shareControl
         Spacer(minLength: 0)
       }
+      // The row is taller than its icons so it is easy to tap. As the last
+      // line of a card, that slack must not add to the space below it.
+      .padding(.bottom, zapSenders.isEmpty ? -EventActionMetrics.rowSlack : 0)
 
       if !zapSenders.isEmpty {
         Button(action: openZappersSheet) {
@@ -3867,7 +3945,6 @@ struct EventActionBar: View {
         .accessibilityHint("Shows everyone who zapped this post")
       }
     }
-    .padding(.top, 6)
   }
 
   @ViewBuilder
@@ -4420,6 +4497,8 @@ enum EventActionMetrics {
   static let rowSpacing: CGFloat = 18
   /// The tappable height of an action in a row.
   static let rowHeight: CGFloat = 36
+  /// The empty space below an icon inside its row.
+  static let rowSlack: CGFloat = (rowHeight - iconFrame) / 2
 
   static let columnIconSize: CGFloat = 17
   static let columnIconFrame: CGFloat = 24
@@ -5401,32 +5480,13 @@ private struct EventInlineMedia: View {
       YouTubeEventPlayer(embed: youTube)
     }
 
-    if let videoUrl = presentation.videoUrl {
+    if presentation.mediaItems.count > 1 {
+      mediaCarousel
+    } else if let videoUrl = presentation.videoUrl {
       if shouldLoadAttachment(videoUrl) {
-        let mediaItem = EventFullscreenMediaItem.video(url: videoUrl)
-        EventMediaFrame(aspectRatio: mediaAspectRatio(for: videoUrl)) {
-          EventVideoAttachment(url: videoUrl, hasYouTubeAlternative: presentation.youTube != nil) { posterSize in
-            recordMediaAspectRatio(posterSize, for: videoUrl)
-          } onOpenFullscreen: {
-            openFullscreenMedia(mediaItem)
-          }
-        }
-        .usingYouTubeAlternative(for: videoUrl, available: presentation.youTube != nil)
+        videoView(for: videoUrl)
       } else {
         attachmentPlaceholder(for: [videoUrl], includesVideo: true)
-      }
-    } else if presentation.imageUrls.count > 1 {
-      if presentation.imageUrls.allSatisfy(shouldLoadAttachment) {
-        // One frame for every page, shaped by the first picture; each page
-        // covers it, as in the other big feeds. Full screen shows each whole.
-        EventImageCarousel(
-          imageUrls: presentation.imageUrls,
-          aspectRatio: mediaAspectRatio(for: presentation.imageUrls[0])
-        ) { imageUrl in
-          imageView(for: imageUrl, fillsPage: true)
-        }
-      } else {
-        attachmentPlaceholder(for: presentation.imageUrls)
       }
     } else if let imageUrl = presentation.imageUrls.first {
       if shouldLoadAttachment(imageUrl) {
@@ -5438,11 +5498,48 @@ private struct EventInlineMedia: View {
   }
 
   @ViewBuilder
-  private func imageView(for imageUrl: URL, fillsPage: Bool = false) -> some View {
+  private var mediaCarousel: some View {
+    let items = presentation.mediaItems
+    if items.map(\.url).allSatisfy(shouldLoadAttachment) {
+      EventMediaCarousel(
+        items: items,
+        aspectRatio: { mediaAspectRatio(for: $0.url) }
+      ) { item in
+        switch item {
+        case .image(let url):
+          imageView(for: url, fillsFrame: true)
+        case .video(let url):
+          videoView(for: url, fillsFrame: true)
+        }
+      }
+    } else {
+      attachmentPlaceholder(
+        for: items.map(\.url),
+        includesVideo: presentation.videoUrl != nil
+      )
+    }
+  }
+
+  @ViewBuilder
+  private func videoView(for videoUrl: URL, fillsFrame: Bool = false) -> some View {
+    let mediaItem = EventFullscreenMediaItem.video(url: videoUrl)
+
+    EventMediaFrame(aspectRatio: fillsFrame ? nil : mediaAspectRatio(for: videoUrl)) {
+      EventVideoAttachment(url: videoUrl, hasYouTubeAlternative: presentation.youTube != nil) { posterSize in
+        recordMediaAspectRatio(posterSize, for: videoUrl)
+      } onOpenFullscreen: {
+        openFullscreenMedia(mediaItem)
+      }
+    }
+    .usingYouTubeAlternative(for: videoUrl, available: presentation.youTube != nil)
+  }
+
+  @ViewBuilder
+  private func imageView(for imageUrl: URL, fillsFrame: Bool = false) -> some View {
     let mediaItem = EventFullscreenMediaItem.image(url: imageUrl)
 
     EventMediaFrame(
-      aspectRatio: fillsPage ? nil : mediaAspectRatio(for: imageUrl),
+      aspectRatio: fillsFrame ? nil : mediaAspectRatio(for: imageUrl),
       showsPlaceholder: false
     ) {
       EventImageAttachment(
@@ -5470,7 +5567,7 @@ private struct EventInlineMedia: View {
         }
 
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        mediaPresenter.present(mediaItem)
+        mediaPresenter.present(mediaItem, in: presentation.fullscreenItems)
       }
   }
 
@@ -5482,7 +5579,7 @@ private struct EventInlineMedia: View {
       return
     }
 
-    mediaPresenter.present(mediaItem)
+    mediaPresenter.present(mediaItem, in: presentation.fullscreenItems)
   }
 
   private func shouldLoadAttachment(_ url: URL) -> Bool {
@@ -5834,7 +5931,7 @@ private struct ReplyContextThumbnail: View {
   let isBlurred: Bool
 
   var body: some View {
-    RoundedRectangle(cornerRadius: 10, style: .continuous)
+    RoundedRectangle(cornerRadius: EmbedCardChrome.thumbnailCornerRadius, style: .continuous)
       .fill(SkeletonTone.soft)
       .frame(width: Self.size, height: Self.size)
       .overlay {
@@ -5859,7 +5956,8 @@ private struct ReplyContextThumbnail: View {
             .foregroundStyle(.secondary)
         }
       }
-      .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+      .clipShape(RoundedRectangle(cornerRadius: EmbedCardChrome.thumbnailCornerRadius, style: .continuous))
+      .mediaBorder(cornerRadius: EmbedCardChrome.thumbnailCornerRadius)
       .accessibilityHidden(true)
   }
 }
@@ -5879,7 +5977,7 @@ private struct EventEmbeddedReferences: View {
         ArticleReferencePreview(reference: reference)
       case .address(let reference):
         AddressableReferencePreview(reference: reference)
-      case .youTube, .image, .video, .link:
+      case .youTube, .image, .video:
         EmptyView()
       }
     }
@@ -6062,6 +6160,7 @@ private struct EventReferenceCard: View {
     case loading
     case resolved(EventReferencePreviewModel)
     case resolvedLookupOnly(LookupOnlyPreviewModel)
+    case resolvedArticle(ReferencedArticle)
     case unsupportedKind(Int)
     case externalRelayAuthorization([URL])
     /// Every relay that was asked answered without it.
@@ -6080,7 +6179,6 @@ private struct EventReferenceCard: View {
   @EnvironmentObject private var keyManager: KeyManager
   @EnvironmentObject private var contentSafety: ContentSafetyStore
   @EnvironmentObject private var coordinator: Coordinator
-  @Environment(\.openURL) private var openURL
 
   @State private var phase: Phase = .loading
   @State private var completedLookup: LookupRequest?
@@ -6130,6 +6228,7 @@ private struct EventReferenceCard: View {
     switch displayPhase {
     case .resolved(let preview): return preview.item.expiresAt
     case .resolvedLookupOnly(let preview): return preview.event.expiresAt
+    case .resolvedArticle(let article): return article.expiresAt
     default: return nil
     }
   }
@@ -6153,7 +6252,7 @@ private struct EventReferenceCard: View {
     case .resolvedLookupOnly(let preview) where !shouldHide(preview.event):
       resolvedLookupOnlyPreview(preview)
         .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
-    case .externalRelayAuthorization:
+    case .resolvedArticle, .externalRelayAuthorization:
       phaseContent
         .padding(.leading, EventCardLayoutMetrics.contentLeadingInset)
     default:
@@ -6168,7 +6267,7 @@ private struct EventReferenceCard: View {
     switch phase {
     case .loading, .couldNotLoad, .notFound, .externalRelayAuthorization:
       return cachedResolvedPhase ?? phase
-    case .resolved, .resolvedLookupOnly, .unsupportedKind, .expired:
+    case .resolved, .resolvedLookupOnly, .resolvedArticle, .unsupportedKind, .expired:
       return phase
     }
   }
@@ -6239,25 +6338,25 @@ private struct EventReferenceCard: View {
       case .notFound:
         statusLabel(configuration.missingTitle, systemImage: "doc")
       case .unsupportedKind(let kind):
-        let webURL = NostrEventReference(
+        let identifier = NostrEventReference(
           id: reference.id,
           relayHints: reference.relayHints,
           kind: kind,
           publicKey: reference.publicKey
-        ).webURL
+        ).encodedIdentifier
         Button {
-          if let webURL { openURL(webURL) }
+          if let identifier { EventIDClipboard.copy(identifier) }
         } label: {
           // A quote is already drawn on the card surface.
           if configuration.role == .quote {
-            UnsupportedEventCard(kind: kind, opensOnWeb: webURL != nil)
+            UnsupportedEventCard(kind: kind, action: identifier == nil ? nil : "Copy ID")
           } else {
-            UnsupportedEventCard(kind: kind, opensOnWeb: webURL != nil)
+            UnsupportedEventCard(kind: kind, action: identifier == nil ? nil : "Copy ID")
               .embedCard()
           }
         }
         .buttonStyle(.plain)
-        .disabled(webURL == nil)
+        .disabled(identifier == nil)
         .padding(
           .leading,
           configuration.role == .repostOriginal ? EventCardLayoutMetrics.contentLeadingInset : 0
@@ -6295,7 +6394,7 @@ private struct EventReferenceCard: View {
             navigation.push(.event(reference: repost.reference))
           }
         } else if let address = preview.item.repostedAddress, let repost = preview.item.repost {
-          RepostedAddressPreview(address: address, isFramed: configuration.role != .quote) {
+          AddressableReferencePreview(address: address, isFramed: configuration.role != .quote) {
             navigation.push(.event(reference: repost.reference))
           }
         } else if preview.item.unresolvedRepostReference != nil, let repost = preview.item.repost {
@@ -6309,6 +6408,16 @@ private struct EventReferenceCard: View {
           statusLabel(configuration.unavailableTitle, systemImage: "eye.slash")
         } else {
           resolvedLookupOnlyPreview(preview)
+        }
+      case .resolvedArticle(let found):
+        if shouldHide(found) {
+          statusLabel(configuration.unavailableTitle, systemImage: "eye.slash")
+        } else {
+          // A quote is already drawn on the card surface.
+          RepostedArticlePreview(
+            article: .version(found.reference, found.article),
+            isFramed: configuration.role != .quote
+          )
         }
       }
     }
@@ -6335,12 +6444,12 @@ private struct EventReferenceCard: View {
     let excerpt = resolvedExcerpt(
       from: quotedPresentation,
       mentionNames: preview.mentionProfileNames
-    )
+    ).map(EventReferenceExcerpt.collapsingBlankLines)
 
     return VStack(alignment: .leading, spacing: QuoteCardLayoutMetrics.contentSpacing) {
       Button {
-        if preview.item.isBlankNote, let url = reference.webURL {
-          openURL(url)
+        if preview.item.isBlankNote, let identifier = reference.encodedIdentifier {
+          EventIDClipboard.copy(identifier)
         } else {
           navigation.push(.event(reference: preview.item.repost?.reference ?? reference))
         }
@@ -6385,7 +6494,7 @@ private struct EventReferenceCard: View {
       .buttonStyle(.plain)
       .accessibilityLabel(
         preview.item.isBlankNote
-          ? "Open the empty note by \(displayName(for: preview)) on the web"
+          ? "Copy the ID of the empty note by \(displayName(for: preview))"
           : preview.item.repost == nil
           ? "Open \(configuration.accessibilityNoun) by \(displayName(for: preview))"
           : "Open repost of \(displayName(for: preview))’s post"
@@ -6502,6 +6611,8 @@ private struct EventReferenceCard: View {
       applyStoredQuotedAuthorProfile(for: preview.event.publicKey)
       requestQuotedAuthorProfileIfNeeded(for: preview.event.publicKey)
       return
+    case .resolvedArticle:
+      return
     default:
       guard completedLookup != request else { return }
       phase = .loading
@@ -6530,6 +6641,8 @@ private struct EventReferenceCard: View {
       applyResolvedOriginal(item)
     case .lookupOnly(let event):
       applyResolvedTypedEvent(event)
+    case .article(let article):
+      phase = .resolvedArticle(article)
     case .unsupportedKind(let kind):
       phase = .unsupportedKind(kind)
     case .needsExternalRelayApproval(let relayURLs):
@@ -6683,7 +6796,7 @@ private struct EventReferenceCard: View {
   @discardableResult
   private func promoteFromCachedQuoteIfAvailable() -> Bool {
     switch phase {
-    case .resolved, .resolvedLookupOnly, .unsupportedKind, .expired:
+    case .resolved, .resolvedLookupOnly, .resolvedArticle, .unsupportedKind, .expired:
       return true
     case .loading, .couldNotLoad, .notFound, .externalRelayAuthorization:
       break
@@ -6889,6 +7002,18 @@ private struct EventReferenceCard: View {
       || contentSafety.shouldHide(eventID: event.id, authorPublicKey: event.publicKey)
   }
 
+  private func shouldHide(_ found: ReferencedArticle) -> Bool {
+    let warning = ContentSafetyPolicy.contentWarning(from: found.tags)
+    return ContentSafetyPolicy.presentationDecision(
+      isSensitive: warning.isSensitive,
+      reason: warning.reason,
+      tags: found.tags,
+      hideGeneralWarnings: coordinator.hideGeneralContentWarnings
+    ) == .sensitiveUnavailable
+      || contentSafety.shouldHide(
+        eventID: found.reference.id, authorPublicKey: found.article.publicKey)
+  }
+
   private func shouldHide(_ item: FeedItem) -> Bool {
     ContentSafetyPolicy.presentationDecision(
       isSensitive: item.isSensitiveContent,
@@ -6930,7 +7055,7 @@ struct EventPresentationModel {
     embeds.filter {
       switch $0 {
       case .event, .article, .address: return true
-      case .youTube, .image, .video, .link: return false
+      case .youTube, .image, .video: return false
       }
     }
   }
@@ -6949,6 +7074,32 @@ struct EventPresentationModel {
     }
   }
 
+  /// Pictures and videos in the order the post has them.
+  var mediaItems: [EventMediaItem] {
+    embeds.compactMap {
+      switch $0 {
+      case .image(let url): return .image(url)
+      case .video(let url): return .video(url)
+      case .event, .article, .address, .youTube: return nil
+      }
+    }
+  }
+
+  var hasText: Bool {
+    !((contentWithoutImageLinks ?? contentFormatted)?.characters.isEmpty ?? true)
+  }
+
+  var fullscreenItems: [EventFullscreenMediaItem] {
+    var seen = Set<String>()
+    return mediaItems.map {
+      switch $0 {
+      case .image(let url): return EventFullscreenMediaItem.image(url: url)
+      case .video(let url): return EventFullscreenMediaItem.video(url: url)
+      }
+    }
+    .filter { seen.insert($0.id).inserted }
+  }
+
   var videoUrl: URL? {
     embeds.lazy.compactMap {
       guard case .video(let url) = $0 else { return nil }
@@ -6956,10 +7107,16 @@ struct EventPresentationModel {
     }.first
   }
 
+  /// The first web address in the text gets a preview, unless the post already
+  /// shows something of its own: a picture, a video, a player or a quote.
   var linkPreview: LinkPreviewDescriptor? {
-    embeds.lazy.compactMap {
-      guard case .link(let descriptor) = $0 else { return nil }
-      return descriptor
+    guard embeds.isEmpty, inlineImage == nil, soundCloud == nil,
+      let content = contentWithoutImageLinks
+    else {
+      return nil
+    }
+    return content.runs.lazy.compactMap { run in
+      run.link.flatMap { LinkPreviewDescriptor.detect(url: $0.absoluteURL) }
     }.first
   }
 
@@ -6969,18 +7126,26 @@ struct EventPresentationModel {
 }
 
 enum EventReferenceExcerpt {
+  /// A short excerpt shows a few lines only, so none of them is spent on the
+  /// blank space between paragraphs.
+  static func collapsingBlankLines(_ text: AttributedString) -> AttributedString {
+    var result = text
+    while let blank = result.range(of: "\n\n") {
+      result.characters.remove(at: blank.lowerBound)
+    }
+    return result
+  }
+
   static func attributedString(
     from presentation: EventPresentationModel,
-    mentionNames: [String: String],
-    font: Font = .subheadline.weight(.semibold)
+    mentionNames: [String: String]
   ) -> AttributedString? {
     guard let visible = presentation.contentWithoutImageLinks ?? presentation.contentFormatted else {
       return nil
     }
     let resolved = NostrInlineText.resolvingProfileMentions(
       in: visible,
-      displayNamesByPublicKey: mentionNames,
-      font: font
+      displayNamesByPublicKey: mentionNames
     )
     let trimmed = NostrInlineText.trimmingBoundaryWhitespace(from: resolved)
     return trimmed.characters.isEmpty ? nil : trimmed
@@ -7081,6 +7246,17 @@ extension EventPresentationModel {
   }
 }
 
+enum EventMediaItem: Hashable, Sendable {
+  case image(URL)
+  case video(URL)
+
+  var url: URL {
+    switch self {
+    case .image(let url), .video(let url): return url
+    }
+  }
+}
+
 struct EventMediaDimensions: Hashable, Sendable {
   let width: Int
   let height: Int
@@ -7094,6 +7270,24 @@ enum EventMediaLayout {
   static let fallbackAspectRatio: CGFloat = 4 / 3
   private static let minimumAspectRatio: CGFloat = 2 / 5
   private static let maximumAspectRatio: CGFloat = 5 / 2
+
+  /// Tall media is shown narrower instead of taller than this.
+  static let maximumHeight: CGFloat = 400
+
+  /// The widest a picture or video of this shape can be drawn.
+  static func maximumWidth(aspectRatio: CGFloat) -> CGFloat {
+    maximumHeight * aspectRatio
+  }
+
+  /// Every item of a carousel is this tall.
+  static let carouselHeight: CGFloat = 228
+  static let carouselSpacing: CGFloat = 8
+
+  /// Very wide or very narrow items are cropped, so that one always fits
+  /// beside the text column and none becomes a sliver.
+  static func carouselItemWidth(aspectRatio: CGFloat) -> CGFloat {
+    carouselHeight * min(max(aspectRatio, 9 / 16), 4 / 3)
+  }
 
   static func sanitizedAspectRatio(_ value: CGFloat) -> CGFloat {
     guard value.isFinite, value > 0 else { return fallbackAspectRatio }
@@ -7222,33 +7416,35 @@ private struct EventImageAttachment: View {
   }
 }
 
-/// Full-width paged image frame so loading or placeholder pages never collapse
-/// horizontally to the page indicator pill width.
-private struct EventImageCarousel<PageContent: View>: View {
-  let imageUrls: [URL]
-  let aspectRatio: CGFloat
-  @ViewBuilder let pageContent: (URL) -> PageContent
+/// Several pictures and videos side by side, all of one height and each as wide
+/// as its shape asks. It starts in line with the text and, while scrolling,
+/// runs out to the screen's edges over whatever is beside the post. A card that
+/// holds it clips it at its own border.
+private struct EventMediaCarousel<ItemContent: View>: View {
+  let items: [EventMediaItem]
+  let aspectRatio: (EventMediaItem) -> CGFloat
+  @ViewBuilder let itemContent: (EventMediaItem) -> ItemContent
 
   var body: some View {
-    Color.clear
-      .aspectRatio(aspectRatio, contentMode: .fit)
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .overlay {
-        TabView {
-          ForEach(Array(imageUrls.enumerated()), id: \.offset) { _, imageUrl in
-            pageContent(imageUrl)
-          }
+    ScrollView(.horizontal) {
+      HStack(spacing: EventMediaLayout.carouselSpacing) {
+        ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+          itemContent(item)
+            .frame(
+              width: EventMediaLayout.carouselItemWidth(aspectRatio: aspectRatio(item)),
+              height: EventMediaLayout.carouselHeight
+            )
         }
-        .tabViewStyle(.page(indexDisplayMode: .automatic))
-        .indexViewStyle(.page(backgroundDisplayMode: .always))
       }
-      .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-      .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+    .scrollIndicators(.hidden)
+    .scrollClipDisabled()
+    .frame(height: EventMediaLayout.carouselHeight)
   }
 }
 
 /// A single size and clipping shape for media in the feed, threads and quotes.
-/// A carousel supplies the page size when there is no aspect ratio.
+/// A carousel supplies the item size when there is no aspect ratio.
 private struct EventMediaFrame<Content: View>: View {
   let aspectRatio: CGFloat?
   var showsPlaceholder = true
@@ -7267,14 +7463,16 @@ private struct EventMediaFrame<Content: View>: View {
       }
     }
     .fittingAspectRatio(aspectRatio)
-    .frame(maxWidth: .infinity, alignment: .leading)
+    .frame(maxWidth: aspectRatio.map(EventMediaLayout.maximumWidth) ?? .infinity)
     .background {
       if showsPlaceholder {
         Color.secondary.opacity(0.08)
       }
     }
-    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-    .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    .clipShape(RoundedRectangle(cornerRadius: EmbedCardChrome.cornerRadius, style: .continuous))
+    .contentShape(RoundedRectangle(cornerRadius: EmbedCardChrome.cornerRadius, style: .continuous))
+    .mediaBorder(cornerRadius: EmbedCardChrome.cornerRadius)
+    .frame(maxWidth: .infinity, alignment: .leading)
   }
 }
 
@@ -7497,23 +7695,8 @@ final class EventRenderCache: @unchecked Sendable {
 
     let displayContent = NostrInlineText.displayContent(textContent)
     let parsedReferences = EventContentParser.references(in: displayContent)
-    let parsedAttributed = try? AttributedString(
-      markdown: parsedReferences.displayContent,
-      options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-    )
-
-    guard let parsedAttributed else {
-      return EventPresentationModel(
-        contentFormatted: nil,
-        contentWithoutImageLinks: nil,
-        embeds: parsedReferences.embeds,
-        mediaDimensions: mediaDimensions,
-        inlineImage: inlineImage,
-        soundCloud: soundCloudMatch?.embed
-      )
-    }
-
-    let attributed = applyingInlineActionsAndEmphasis(to: parsedAttributed)
+    let attributed = applyingInlineActionsAndEmphasis(
+      to: NostrInlineText.linkingWebAddresses(in: parsedReferences.displayContent))
     var contentWithoutImageLinks = AttributedString()
     var embeds = parsedReferences.embeds
 
@@ -7532,12 +7715,7 @@ final class EventRenderCache: @unchecked Sendable {
         continue
       }
 
-      if !embeds.contains(where: { embed in
-        if case .video = embed { return true }
-        return false
-      }),
-        absoluteURL.isVideoType(mimeType: mimeType)
-      {
+      if absoluteURL.isVideoType(mimeType: mimeType) {
         embeds.append(.video(absoluteURL))
         continue
       }
@@ -7552,21 +7730,11 @@ final class EventRenderCache: @unchecked Sendable {
         continue
       }
 
-      if !embeds.contains(where: { embed in
-        if case .link = embed { return true }
-        return false
-      }),
-        let detectedLink = LinkPreviewDescriptor.detect(url: absoluteURL)
-      {
-        embeds.append(.link(detectedLink))
-        continue
-      }
-
       contentWithoutImageLinks.append(slice)
     }
 
     contentWithoutImageLinks = NostrInlineText.trimmingBoundaryWhitespace(
-      from: contentWithoutImageLinks
+      from: NostrInlineText.shorteningAddresses(in: contentWithoutImageLinks)
     )
 
     return EventPresentationModel(
@@ -7620,7 +7788,6 @@ final class EventRenderCache: @unchecked Sendable {
         continue
       }
 
-      emphasized[start..<end].font = .body.weight(.semibold)
       emphasized[start..<end].link = url
     }
 
@@ -7642,14 +7809,15 @@ private struct EventDecodedImageAttachment: View {
       .coveringMediaFrame()
       .blur(radius: isBlurred ? 40 : 0)
       .aspectRatio(aspectRatio, contentMode: .fit)
-      .frame(maxWidth: .infinity, alignment: .leading)
+      .frame(maxWidth: EventMediaLayout.maximumWidth(aspectRatio: aspectRatio))
       .background {
         if isBlurred {
           EventMediaSkeleton()
         }
       }
-      .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-      .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+      .clipShape(RoundedRectangle(cornerRadius: EmbedCardChrome.cornerRadius, style: .continuous))
+      .contentShape(RoundedRectangle(cornerRadius: EmbedCardChrome.cornerRadius, style: .continuous))
+      .mediaBorder(cornerRadius: EmbedCardChrome.cornerRadius)
       .onTapGesture {
         guard isBlurred else { return }
         withAnimation(.easeOut(duration: 0.16)) {
@@ -7657,13 +7825,14 @@ private struct EventDecodedImageAttachment: View {
         }
       }
       .accessibilityLabel("Image")
+      .frame(maxWidth: .infinity, alignment: .leading)
   }
 }
 
 private struct EventMediaSkeleton: View {
   var body: some View {
     ZStack {
-      RoundedRectangle(cornerRadius: 14, style: .continuous)
+      RoundedRectangle(cornerRadius: EmbedCardChrome.cornerRadius, style: .continuous)
         .fill(SkeletonTone.soft)
 
       Image(systemName: "photo")
@@ -7721,8 +7890,11 @@ struct SensitiveContentUnavailableView: View {
 @MainActor
 final class EventMediaPresenter: ObservableObject {
   @Published var item: EventFullscreenMediaItem?
+  /// What the viewer can swipe through: the media of the post `item` is from.
+  private(set) var gallery: [EventFullscreenMediaItem] = []
 
-  func present(_ item: EventFullscreenMediaItem) {
+  func present(_ item: EventFullscreenMediaItem, in gallery: [EventFullscreenMediaItem] = []) {
+    self.gallery = gallery.contains(item) ? gallery : [item]
     self.item = item
   }
 
@@ -7755,14 +7927,30 @@ struct EventFullscreenMediaItem: Identifiable, Equatable {
 }
 
 struct EventFullscreenMediaViewer: View {
-  let item: EventFullscreenMediaItem
+  private static let spring = Animation.spring(response: 0.28, dampingFraction: 0.86)
+
+  let items: [EventFullscreenMediaItem]
   let onDismiss: () -> Void
 
   @Environment(\.displayScale) private var displayScale
   @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
   @State private var settledZoomScale: CGFloat = 1
   @State private var settledPanOffset = CGSize.zero
-  @GestureState private var gestureState = EventMediaViewerGestureState()
+  @State private var index: Int
+  // The drag springs back with the same motion that changes the page.
+  @GestureState(resetTransaction: Transaction(animation: EventFullscreenMediaViewer.spring))
+  private var gestureState = EventMediaViewerGestureState()
+
+  init(
+    item: EventFullscreenMediaItem,
+    gallery: [EventFullscreenMediaItem] = [],
+    onDismiss: @escaping () -> Void
+  ) {
+    let items = gallery.contains(item) ? gallery : [item]
+    self.items = items
+    self.onDismiss = onDismiss
+    _index = State(initialValue: items.firstIndex(of: item) ?? 0)
+  }
 
   var body: some View {
     ZStack(alignment: .topTrailing) {
@@ -7771,21 +7959,32 @@ struct EventFullscreenMediaViewer: View {
         .ignoresSafeArea()
 
       GeometryReader { proxy in
-        mediaContent(size: proxy.size)
-          .frame(width: proxy.size.width, height: proxy.size.height)
-          .scaleEffect(zoomScale, anchor: .center)
-          .scaleEffect(dismissalScale, anchor: .center)
-          .offset(panOffset(in: proxy.size))
-          .offset(y: dismissalOffset)
-          .gesture(viewerGesture(in: proxy.size))
-          .onChange(of: proxy.size) { _, newSize in
-            settledPanOffset = EventMediaZoomPolicy.clampedOffset(
-              settledPanOffset,
-              viewportSize: newSize,
-              scale: settledZoomScale
-            )
+        ZStack {
+          ForEach(Array(items.enumerated()), id: \.element.id) { position, page in
+            // The neighbors stay ready just off screen.
+            if abs(position - index) <= 1 {
+              let isCurrent = position == index
+              mediaContent(page, isCurrent: isCurrent, size: proxy.size)
+                .frame(width: proxy.size.width, height: proxy.size.height)
+                .scaleEffect(isCurrent ? zoomScale : 1, anchor: .center)
+                .offset(isCurrent ? panOffset(in: proxy.size) : .zero)
+                .offset(x: CGFloat(position - index) * proxy.size.width)
+            }
           }
-          .accessibilityHidden(true)
+        }
+        .frame(width: proxy.size.width, height: proxy.size.height)
+        .scaleEffect(dismissalScale, anchor: .center)
+        .offset(x: pagingOffset, y: dismissalOffset)
+        .contentShape(Rectangle())
+        .gesture(viewerGesture(in: proxy.size))
+        .onChange(of: proxy.size) { _, newSize in
+          settledPanOffset = EventMediaZoomPolicy.clampedOffset(
+            settledPanOffset,
+            viewportSize: newSize,
+            scale: settledZoomScale
+          )
+        }
+        .accessibilityHidden(true)
       }
       .ignoresSafeArea()
 
@@ -7809,12 +8008,39 @@ struct EventFullscreenMediaViewer: View {
       value: dismissalOffset
     )
     .accessibilityAction(.escape, onDismiss)
+    .accessibilityScrollAction { edge in
+      if edge == .trailing { showPage(index + 1) }
+      if edge == .leading { showPage(index - 1) }
+    }
     .presentationBackground(.clear)
     .statusBarHidden(true)
   }
 
+  private func showPage(_ page: Int) {
+    guard items.indices.contains(page), page != index else { return }
+    withAnimation(Self.spring) {
+      index = page
+      settledZoomScale = 1
+      settledPanOffset = .zero
+    }
+  }
+
+  private var pagingOffset: CGFloat {
+    let drag = gestureState.dragTranslation
+    guard items.count > 1, !isZoomed, !gestureState.isMagnifying,
+      abs(drag.width) > abs(drag.height)
+    else {
+      return 0
+    }
+    // There is nothing past either end, so the drag resists there.
+    let isPastAnEnd = (drag.width > 0 && index == 0) || (drag.width < 0 && index == items.count - 1)
+    return isPastAnEnd ? drag.width / 3 : drag.width
+  }
+
   @ViewBuilder
-  private func mediaContent(size: CGSize) -> some View {
+  private func mediaContent(
+    _ item: EventFullscreenMediaItem, isCurrent: Bool, size: CGSize
+  ) -> some View {
     switch item.kind {
     case .image:
       if item.isAnimatedImage {
@@ -7830,8 +8056,6 @@ struct EventFullscreenMediaViewer: View {
           .placeholder { EventMediaSkeleton() }
           .resizable()
           .scaledToFit()
-          .padding()
-          .safeAreaPadding()
           .frame(width: size.width, height: size.height)
       } else {
         KFImage(item.url)
@@ -7840,14 +8064,17 @@ struct EventFullscreenMediaViewer: View {
           .cacheOriginalImage()
           .transition(.fade(duration: 0.16))
           .scaledToFit()
-          .padding()
-          .safeAreaPadding()
           .frame(width: size.width, height: size.height)
       }
 
     case .video:
-      EventFullscreenVideoPlayer(url: item.url)
-        .frame(width: size.width, height: size.height)
+      // Only the page on screen plays.
+      if isCurrent {
+        EventFullscreenVideoPlayer(url: item.url)
+          .frame(width: size.width, height: size.height)
+      } else {
+        Color.clear
+      }
     }
   }
 
@@ -7920,6 +8147,16 @@ struct EventFullscreenMediaViewer: View {
           return
         }
 
+        let step = EventMediaPagingPolicy.pageStep(
+          translation: drag.translation,
+          predictedEndTranslation: drag.predictedEndTranslation,
+          width: viewportSize.width
+        )
+        if step != 0 {
+          showPage(index + step)
+          return
+        }
+
         guard EventMediaDismissalPolicy.shouldDismiss(
           translation: drag.translation,
           predictedEndTranslation: drag.predictedEndTranslation
@@ -7951,6 +8188,20 @@ private struct EventMediaViewerGestureState {
   var magnification: CGFloat = 1
   var dragTranslation = CGSize.zero
   var isMagnifying = false
+}
+
+enum EventMediaPagingPolicy {
+  /// 1 for the next item, -1 for the previous one, 0 to stay.
+  static func pageStep(
+    translation: CGSize,
+    predictedEndTranslation: CGSize,
+    width: CGFloat
+  ) -> Int {
+    guard abs(translation.width) > abs(translation.height) else { return 0 }
+    if translation.width < -width / 4 || predictedEndTranslation.width < -width / 2 { return 1 }
+    if translation.width > width / 4 || predictedEndTranslation.width > width / 2 { return -1 }
+    return 0
+  }
 }
 
 enum EventMediaDismissalPolicy {
@@ -8077,6 +8328,7 @@ enum EventVideoAutoplayPolicy {
   }
 
   /// The video closest to the middle of the screen, once at least half of it is visible.
+  /// Videos side by side in a carousel are equally close: the leading one wins.
   /// A video the viewer just started keeps playing until it leaves the screen.
   static func winner(
     candidates: [Candidate],
@@ -8092,11 +8344,11 @@ enum EventVideoAutoplayPolicy {
       return manualID
     }
 
-    let ranked = candidates.compactMap { candidate -> (id: String, distance: CGFloat)? in
+    let ranked = candidates.compactMap { candidate -> (id: String, distance: CGFloat, x: CGFloat)? in
       guard visibleFraction(of: candidate.frame, in: viewport) >= minimumVisibleFraction else { return nil }
-      return (candidate.id, abs(candidate.frame.midY - viewport.midY))
+      return (candidate.id, abs(candidate.frame.midY - viewport.midY), candidate.frame.minX)
     }
-    .sorted { $0.distance < $1.distance }
+    .sorted { ($0.distance, $0.x) < ($1.distance, $1.x) }
 
     guard let best = ranked.first else { return nil }
     if best.id == userPausedID { return nil }
@@ -8960,7 +9212,7 @@ private struct EventAttachmentPlaceholder: View {
   var body: some View {
     Button(action: action) {
       ZStack {
-        RoundedRectangle(cornerRadius: 14, style: .continuous)
+        RoundedRectangle(cornerRadius: EmbedCardChrome.cornerRadius, style: .continuous)
           .fill(Color.secondary.opacity(0.12))
 
         VStack(spacing: 7) {
@@ -8985,9 +9237,11 @@ private struct EventAttachmentPlaceholder: View {
     }
     .buttonStyle(.plain)
     .aspectRatio(aspectRatio, contentMode: .fit)
+    .frame(maxWidth: EventMediaLayout.maximumWidth(aspectRatio: aspectRatio))
+    .clipShape(RoundedRectangle(cornerRadius: EmbedCardChrome.cornerRadius, style: .continuous))
+    .contentShape(RoundedRectangle(cornerRadius: EmbedCardChrome.cornerRadius, style: .continuous))
+    .mediaBorder(cornerRadius: EmbedCardChrome.cornerRadius)
     .frame(maxWidth: .infinity, alignment: .leading)
-    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-    .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
     .accessibilityLabel(accessibilityLabel)
     .accessibilityHint("Loads hidden media.")
   }

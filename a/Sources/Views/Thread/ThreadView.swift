@@ -41,7 +41,7 @@ struct ThreadView: View {
       rowSpacing: 16,
       contentInsets: NSDirectionalEdgeInsets(top: 12, leading: 0, bottom: 24, trailing: 0),
       headerContent: { state in
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: EventCardLayoutMetrics.dividerSpacing) {
           VStack(alignment: .leading, spacing: 0) {
             if case .item = state.focus {
               conversationAbove(state.conversation)
@@ -53,7 +53,7 @@ struct ThreadView: View {
         .feedCellEnvironment(cellEnvironment)
       },
       rowContent: { row in
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: EventCardLayoutMetrics.dividerSpacing) {
           VStack(alignment: .leading, spacing: 8) {
             EventView(threadItem: row.item, layout: .threadReply)
               .frame(maxWidth: .infinity, alignment: .leading)
@@ -1395,11 +1395,8 @@ private struct ReplyAttachmentPreviewTile: View {
   var body: some View {
     ZStack(alignment: .topTrailing) {
       previewContent
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay {
-          RoundedRectangle(cornerRadius: 14, style: .continuous)
-            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-        }
+        .clipShape(RoundedRectangle(cornerRadius: EmbedCardChrome.cornerRadius, style: .continuous))
+        .mediaBorder(cornerRadius: EmbedCardChrome.cornerRadius)
 
       Button(action: onRemove) {
         Image(systemName: "xmark")
@@ -1600,7 +1597,7 @@ struct ThreadReplySummaryConnector: Shape {
 
   func path(in rect: CGRect) -> Path {
     let avatar = EventCardLayoutMetrics.avatarMetrics(for: .threadReply)
-    let gap: CGFloat = 5
+    let gap = ReplyThreadMetrics.avatarGap
     let isLeftToRight = layoutDirection == .leftToRight
     let start = CGPoint(
       x: isLeftToRight ? rect.minX + avatar.columnWidth / 2 : rect.maxX - avatar.columnWidth / 2,
@@ -1611,13 +1608,18 @@ struct ThreadReplySummaryConnector: Shape {
       y: avatarStack.midY
     )
     guard end.y > start.y else { return Path() }
-    let radius = min(12, end.y - start.y, abs(end.x - start.x))
+    let radius = min(ReplyThreadMetrics.turnRadius, end.y - start.y, abs(end.x - start.x))
     let turn = isLeftToRight ? radius : -radius
 
     var path = Path()
     path.move(to: start)
     path.addLine(to: CGPoint(x: start.x, y: end.y - radius))
-    path.addQuadCurve(to: CGPoint(x: start.x + turn, y: end.y), control: CGPoint(x: start.x, y: end.y))
+    let pull = 1 - ReplyThreadMetrics.turnRoundness
+    path.addCurve(
+      to: CGPoint(x: start.x + turn, y: end.y),
+      control1: CGPoint(x: start.x, y: end.y - radius * pull),
+      control2: CGPoint(x: start.x + turn * pull, y: end.y)
+    )
     path.addLine(to: end)
     return path
   }

@@ -367,7 +367,7 @@ final class MessagingTests: XCTestCase {
     XCTAssertEqual(Set(result.first?.wrapEventIds ?? []), [firstWrap.id, secondWrap.id])
   }
 
-  func testChatUsesTheFeedContentParserForMarkdownAndWebLinks() {
+  func testChatUsesTheFeedContentParserForPlainTextAndWebLinks() {
     let presentation = EventRenderCache.shared.rendered(
       id: UUID().uuidString,
       content: "hello **world** https://example.com/song"
@@ -375,8 +375,12 @@ final class MessagingTests: XCTestCase {
 
     XCTAssertEqual(presentation.linkPreview?.sourceURL.absoluteString, "https://example.com/song")
     XCTAssertEqual(
+      String(presentation.contentWithoutImageLinks?.characters ?? AttributedString().characters),
+      "hello **world** example.com/song"
+    )
+    XCTAssertEqual(
       String(presentation.contentFormatted?.characters ?? AttributedString().characters),
-      "hello world https://example.com/song"
+      "hello **world** https://example.com/song"
     )
   }
 

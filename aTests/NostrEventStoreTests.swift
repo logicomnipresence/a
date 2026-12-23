@@ -196,6 +196,18 @@ final class NostrEventStoreTests: XCTestCase {
     XCTAssertTrue(remaining.allSatisfy { $0.request.id == request.id })
   }
 
+  func testFollowListsAreNotStored() async throws {
+    let store = try store()
+    let list = try event(alice, kind: 3, tags: [
+      EventTag(id: "p", otherInformation: String(repeating: "b", count: 64))
+    ], at: 100)
+
+    let stored = try await store.insert([list])
+
+    XCTAssertEqual(stored, [])
+    XCTAssertNil(store.eventNow(id: list.id))
+  }
+
   func testConfirmedLikeDeletionRemovesReactionBlocksReinsertAndAllowsNewLike() async throws {
     let store = try store()
     let note = try event(bob, kind: 1, content: "post to like", at: 100)

@@ -156,7 +156,11 @@ struct ResolvedLinkPreview: Sendable {
   let title: String
   let displayURL: String
   let destinationURL: URL
+  /// The page's own picture. A page without one gets a card without one.
   let artwork: UIImage?
+  let icon: UIImage?
+
+  var domain: String { LinkPreviewFetcher.fallbackTitle(for: destinationURL) }
 }
 
 private struct LinkPreviewUnavailableError: Error {}
@@ -168,7 +172,8 @@ private struct LinkPreviewUnavailableError: Error {}
 enum LinkPreviewFetcher {
   private static let maximumHeadBytes = 512 * 1_024
   private static let maximumImageBytes = 8 * 1_024 * 1_024
-  static let artworkPixelSize: CGFloat = 264
+  static let artworkPixelSize: CGFloat = 1_080
+  static let iconPixelSize: CGFloat = 64
 
   private static let session: URLSession = {
     let configuration = URLSessionConfiguration.default
@@ -199,7 +204,8 @@ enum LinkPreviewFetcher {
         title: fallbackTitle(for: pageURL),
         displayURL: displayURL(for: pageURL),
         destinationURL: pageURL,
-        artwork: downsampledImage(data: data)
+        artwork: downsampledImage(data: data),
+        icon: nil
       )
     }
 
@@ -213,28 +219,26 @@ enum LinkPreviewFetcher {
     let html = decodeHTML(data, textEncodingName: response.textEncodingName)
     let metadata = LinkPreviewPageMetadata.parse(html: html, baseURL: pageURL)
 
-    var artwork: UIImage?
-    for imageURL in [metadata.imageURL, metadata.iconURL].compactMap(\.self) {
-      artwork = await image(at: imageURL)
-      if artwork != nil { break }
-    }
+    async let artwork = image(at: metadata.imageURL, maxPixelSize: artworkPixelSize)
+    async let icon = image(at: metadata.iconURL, maxPixelSize: iconPixelSize)
 
     return ResolvedLinkPreview(
       title: metadata.title ?? fallbackTitle(for: pageURL),
       displayURL: displayURL(for: pageURL),
       destinationURL: pageURL,
-      artwork: artwork
+      artwork: await artwork,
+      icon: await icon
     )
   }
 
-  private static func image(at url: URL) async -> UIImage? {
-    guard let (data, response) = try? await session.data(from: url),
+  private static func image(at url: URL?, maxPixelSize: CGFloat) async -> UIImage? {
+    guard let url, let (data, response) = try? await session.data(from: url),
       (response as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) == true,
       data.count <= maximumImageBytes
     else {
       return nil
     }
-    return downsampledImage(data: data)
+    return downsampledImage(data: data, maxPixelSize: maxPixelSize)
   }
 
   private static func read(
@@ -278,13 +282,16 @@ enum LinkPreviewFetcher {
       ?? ""
   }
 
-  static func downsampledImage(data: Data) -> UIImage? {
+  static func downsampledImage(
+    data: Data,
+    maxPixelSize: CGFloat = artworkPixelSize
+  ) -> UIImage? {
     guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
     let options: [CFString: Any] = [
       kCGImageSourceCreateThumbnailFromImageAlways: true,
       kCGImageSourceCreateThumbnailWithTransform: true,
       kCGImageSourceShouldCacheImmediately: true,
-      kCGImageSourceThumbnailMaxPixelSize: artworkPixelSize,
+      kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
     ]
     guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     else {
@@ -331,7 +338,7 @@ private actor LinkPreviewDiskStore {
   private let directory: URL? = FileManager.default
     .urls(for: .cachesDirectory, in: .userDomainMask)
     .first?
-    .appendingPathComponent("LinkPreviews", isDirectory: true)
+    .appendingPathComponent("LinkPreviews2", isDirectory: true)
 
   func entry(for key: String) -> Entry? {
     guard let recordURL = fileURL(for: key, pathExtension: "json"),
@@ -353,13 +360,17 @@ private actor LinkPreviewDiskStore {
 
     let artwork = fileURL(for: key, pathExtension: "jpg")
       .flatMap { try? Data(contentsOf: $0) }
-      .flatMap(LinkPreviewFetcher.downsampledImage(data:))
+      .flatMap { LinkPreviewFetcher.downsampledImage(data: $0) }
+    let icon = fileURL(for: key, pathExtension: "png")
+      .flatMap { try? Data(contentsOf: $0) }
+      .flatMap { LinkPreviewFetcher.downsampledImage(data: $0) }
     return .preview(
       ResolvedLinkPreview(
         title: title,
         displayURL: displayURL,
         destinationURL: destinationURL,
-        artwork: artwork
+        artwork: artwork,
+        icon: icon
       )
     )
   }
@@ -373,18 +384,20 @@ private actor LinkPreviewDiskStore {
         fetchedAt: Date()
       ),
       artwork: preview.artwork?.jpegData(compressionQuality: 0.8),
+      icon: preview.icon?.pngData(),
       for: key
     )
   }
 
   func storeUnavailable(for key: String) {
-    write(Record(fetchedAt: Date()), artwork: nil, for: key)
+    write(Record(fetchedAt: Date()), artwork: nil, icon: nil, for: key)
   }
 
-  private func write(_ record: Record, artwork: Data?, for key: String) {
+  private func write(_ record: Record, artwork: Data?, icon: Data?, for key: String) {
     guard let directory,
       let recordURL = fileURL(for: key, pathExtension: "json"),
       let artworkURL = fileURL(for: key, pathExtension: "jpg"),
+      let iconURL = fileURL(for: key, pathExtension: "png"),
       let data = try? JSONEncoder().encode(record)
     else {
       return
@@ -395,6 +408,11 @@ private actor LinkPreviewDiskStore {
       try? artwork.write(to: artworkURL, options: .atomic)
     } else {
       try? FileManager.default.removeItem(at: artworkURL)
+    }
+    if let icon {
+      try? icon.write(to: iconURL, options: .atomic)
+    } else {
+      try? FileManager.default.removeItem(at: iconURL)
     }
     try? data.write(to: recordURL, options: .atomic)
   }
@@ -407,43 +425,14 @@ private actor LinkPreviewDiskStore {
   }
 }
 
-private actor LinkPreviewRequestGate {
-  private let limit: Int
-  private var activeCount = 0
-  private var waiters: [CheckedContinuation<Void, Never>] = []
-
-  init(limit: Int) {
-    self.limit = limit
-  }
-
-  func acquire() async {
-    if activeCount < limit {
-      activeCount += 1
-      return
-    }
-
-    await withCheckedContinuation { continuation in
-      waiters.append(continuation)
-    }
-  }
-
-  func release() {
-    if waiters.isEmpty {
-      activeCount = max(0, activeCount - 1)
-    } else {
-      waiters.removeFirst().resume()
-    }
-  }
-}
-
 @MainActor
 final class LinkPreviewMetadataRepository {
   static let shared = LinkPreviewMetadataRepository()
 
-  private static let maximumCacheCost = 8 * 1_024 * 1_024
+  private static let maximumCacheCost = 24 * 1_024 * 1_024
   private let cache = NSCache<NSString, LinkPreviewCacheEntry>()
   private let diskStore = LinkPreviewDiskStore()
-  private let requestGate = LinkPreviewRequestGate(limit: 4)
+  private let requestGate = RequestGate(limit: 4)
   private var inFlight: [String: Task<ResolvedLinkPreview, Error>] = [:]
 
   private init() {
@@ -538,6 +527,9 @@ private final class LinkPreviewCacheEntry: NSObject {
 struct LinkPreviewCard: View {
   let descriptor: LinkPreviewDescriptor
 
+  /// The shape Open Graph pictures are made for.
+  private static let artworkAspectRatio: CGFloat = 1.91
+
   @Environment(\.openURL) private var openURL
   @State private var preview: ResolvedLinkPreview?
   @State private var didFail = false
@@ -548,131 +540,83 @@ struct LinkPreviewCard: View {
   }
 
   var body: some View {
+    // A page that can't be read gets no card: its address is already in the text.
     Group {
       if let preview {
-        resolvedCard(preview)
-      } else if didFail {
-        fallbackCard
-      } else {
-        loadingCard
+        framed(resolvedCard(preview))
+      } else if !didFail {
+        framed(loadingCard)
       }
-    }
-    .frame(maxWidth: .infinity, minHeight: 104, maxHeight: 104, alignment: .leading)
-    .background(Color(uiColor: .secondarySystemBackground))
-    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-    .overlay {
-      RoundedRectangle(cornerRadius: 14, style: .continuous)
-        .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
     }
     .task(id: descriptor.id) {
       await loadMetadata()
     }
   }
 
+  private func framed(_ content: some View) -> some View {
+    content
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .clipShape(RoundedRectangle(cornerRadius: EmbedCardChrome.cornerRadius, style: .continuous))
+      .mediaBorder(cornerRadius: EmbedCardChrome.cornerRadius)
+  }
+
   private func resolvedCard(_ preview: ResolvedLinkPreview) -> some View {
     Button {
       openURL(preview.destinationURL)
     } label: {
-      HStack(spacing: 12) {
-        previewArtwork(preview.artwork)
+      VStack(alignment: .leading, spacing: 0) {
+        if let artwork = preview.artwork {
+          Color.clear
+            .aspectRatio(Self.artworkAspectRatio, contentMode: .fit)
+            .overlay {
+              Image(uiImage: artwork)
+                .resizable()
+                .scaledToFill()
+            }
+            .clipped()
+        }
 
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: 4) {
+          HStack(spacing: 6) {
+            if let icon = preview.icon {
+              Image(uiImage: icon)
+                .resizable()
+                .scaledToFit()
+                .frame(width: 16, height: 16)
+                .clipShape(RoundedRectangle(cornerRadius: 3, style: .continuous))
+            }
+            Text(preview.domain)
+              .foregroundStyle(.secondary)
+              .lineLimit(1)
+          }
+
           Text(preview.title)
-            .font(.subheadline.weight(.semibold))
             .foregroundStyle(.primary)
             .lineLimit(2)
             .multilineTextAlignment(.leading)
-
-          Text(preview.displayURL)
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
-            .truncationMode(.middle)
         }
+        .font(.subheadline)
+        .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-
-        Image(systemName: "arrow.up.right")
-          .font(.caption.weight(.semibold))
-          .foregroundStyle(.tertiary)
-          .padding(.trailing, 12)
       }
-      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+      .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
     .accessibilityLabel("Open \(preview.title)")
   }
 
-  private func previewArtwork(_ artwork: UIImage?) -> some View {
-    Group {
-      if let artwork {
-        Image(uiImage: artwork)
-          .resizable()
-          .scaledToFill()
-      } else {
-        Image(systemName: "link")
-          .font(.title3)
-          .foregroundStyle(.secondary)
-          .frame(maxWidth: .infinity, maxHeight: .infinity)
-          .background(Color.secondary.opacity(0.08))
-      }
-    }
-    .frame(width: 104, height: 104)
-    .clipped()
-  }
-
   private var loadingCard: some View {
-    HStack(spacing: 12) {
-      Rectangle()
+    VStack(alignment: .leading, spacing: 8) {
+      Capsule()
         .fill(SkeletonTone.soft)
-        .frame(width: 104, height: 104)
-
-      VStack(alignment: .leading, spacing: 8) {
-        Capsule()
-          .fill(SkeletonTone.medium)
-          .frame(maxWidth: 190, minHeight: 12, maxHeight: 12)
-        Capsule()
-          .fill(SkeletonTone.soft)
-          .frame(maxWidth: 120, minHeight: 10, maxHeight: 10)
-      }
-
-      Spacer(minLength: 0)
+        .frame(width: 120, height: 10)
+      Capsule()
+        .fill(SkeletonTone.medium)
+        .frame(width: 220, height: 12)
     }
+    .padding(12)
     .skeletonShimmer()
     .accessibilityLabel("Loading link preview")
-  }
-
-  private var fallbackCard: some View {
-    Button {
-      openURL(descriptor.sourceURL)
-    } label: {
-      HStack(spacing: 12) {
-        Image(systemName: "link")
-          .font(.title3)
-          .frame(width: 104, height: 104)
-          .background(Color.secondary.opacity(0.12))
-
-        VStack(alignment: .leading, spacing: 2) {
-          Text(descriptor.sourceURL.host ?? "Link")
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(.primary)
-            .lineLimit(1)
-
-          Text(descriptor.sourceURL.absoluteString)
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
-        }
-
-        Spacer(minLength: 0)
-
-        Image(systemName: "arrow.up.right")
-          .foregroundStyle(.secondary)
-          .padding(.trailing, 12)
-      }
-      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-    }
-    .buttonStyle(.plain)
-    .accessibilityLabel("Open \(descriptor.sourceURL.host ?? "link")")
   }
 
   private func loadMetadata() async {

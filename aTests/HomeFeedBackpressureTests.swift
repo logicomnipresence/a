@@ -1891,12 +1891,9 @@ final class HomeFeedBackpressureTests: XCTestCase {
     XCTAssertEqual(FeedSectionPaging.step(translation: -200, velocity: 900, width: width), 0, "A flick back cancels")
   }
 
-  func testSectionSwipeResistsPastTheEndsAndLabelsFadeWithDistance() {
+  func testSectionSwipeResistsPastTheEnds() {
     XCTAssertEqual(FeedSectionPaging.shownTranslation(100, hasPrevious: false, hasNext: true), 25)
     XCTAssertEqual(FeedSectionPaging.shownTranslation(-100, hasPrevious: false, hasNext: true), -100)
-    XCTAssertEqual(FeedSectionPaging.labelOpacity(distance: 0), 1)
-    XCTAssertLessThan(FeedSectionPaging.labelOpacity(distance: 1), 0.5)
-    XCTAssertGreaterThan(FeedSectionPaging.labelOpacity(distance: 2), 0)
   }
 
   func testIncomingSectionStaysExactlyBesideTheSelectedPage() {
@@ -1905,15 +1902,6 @@ final class HomeFeedBackpressureTests: XCTestCase {
     XCTAssertEqual(FeedSectionPaging.incomingOffset(translation: -width, width: width), 0)
     XCTAssertEqual(FeedSectionPaging.incomingOffset(translation: 200, width: width), -200)
     XCTAssertEqual(FeedSectionPaging.incomingOffset(translation: width, width: width), 0)
-  }
-
-  func testSelectorCentersTheSelectedLabelAndSlidesBetweenLabels() {
-    let centers = FeedSectionPaging.centers(widths: [60, 40, 80], spacing: 20)
-    XCTAssertEqual(centers, [30, 100, 180])
-    XCTAssertEqual(FeedSectionPaging.rowWidth(widths: [60, 40, 80], spacing: 20), 220)
-    XCTAssertEqual(FeedSectionPaging.center(at: 1, in: centers), 100)
-    XCTAssertEqual(FeedSectionPaging.center(at: 1.5, in: centers), 140, "Halfway through a swipe")
-    XCTAssertEqual(FeedSectionPaging.center(at: -0.3, in: centers), 30, "Past the first label stays on it")
   }
 
   func testIncomingSectionBlurClearsWithTheSwipe() {

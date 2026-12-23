@@ -16,6 +16,19 @@ final class LinkPreviewTests: XCTestCase {
     XCTAssertNil(presenter.item)
   }
 
+  func testFullscreenMediaSwipePagesSideways() {
+    func step(_ width: CGFloat, _ height: CGFloat) -> Int {
+      let translation = CGSize(width: width, height: height)
+      return EventMediaPagingPolicy.pageStep(
+        translation: translation, predictedEndTranslation: translation, width: 400)
+    }
+
+    XCTAssertEqual(step(-150, 10), 1)
+    XCTAssertEqual(step(150, 10), -1)
+    XCTAssertEqual(step(-40, 0), 0)
+    XCTAssertEqual(step(-150, -200), 0)
+  }
+
   func testFullscreenMediaDismissalRequiresAnUpwardIntent() {
     XCTAssertEqual(
       EventMediaDismissalPolicy.upwardDistance(
@@ -103,12 +116,27 @@ final class LinkPreviewTests: XCTestCase {
   func testRemovingTrailingImageLinkDoesNotLeaveBlankLinesAfterEventText() throws {
     let presentation = EventRenderCache.shared.rendered(
       id: UUID().uuidString,
-      content: "\nCaption\n\n[image](https://cdn.example.com/photo.jpg)\n\n"
+      content: "\nCaption\n\nhttps://cdn.example.com/photo.jpg\n\n"
     )
 
     XCTAssertEqual(presentation.imageUrls.count, 1)
     let visibleContent = try XCTUnwrap(presentation.contentWithoutImageLinks)
     XCTAssertEqual(String(visibleContent.characters), "Caption")
+  }
+
+  func testPostsShowMarkdownAsWrittenSoNoLinkHidesItsAddress() throws {
+    let presentation = EventRenderCache.shared.rendered(
+      id: UUID().uuidString,
+      content: "**Pay** at [mybank.com](https://other.example.com)."
+    )
+
+    let visible = try XCTUnwrap(presentation.contentFormatted)
+    XCTAssertEqual(
+      String(visible.characters), "**Pay** at [mybank.com](https://other.example.com)."
+    )
+    XCTAssertEqual(
+      visible.runs.compactMap(\.link).map(\.absoluteString), ["https://other.example.com"]
+    )
   }
 
   func testRenderedVideoLinkIsRemovedFromVisiblePostText() throws {
@@ -171,6 +199,9 @@ final class LinkPreviewTests: XCTestCase {
 
     XCTAssertNil(presentation.videoUrl)
     XCTAssertEqual(presentation.linkPreview?.sourceURL, pageURL)
+    let visible = try XCTUnwrap(presentation.contentWithoutImageLinks)
+    XCTAssertEqual(String(visible.characters), "example.com/resou…")
+    XCTAssertEqual(visible.runs.first?.link, pageURL)
   }
 
   func testProfileMentionRendersResolvedDisplayNameAndKeepsProfileLink() throws {
@@ -273,6 +304,47 @@ final class LinkPreviewTests: XCTestCase {
       EventMediaLayout.sanitizedAspectRatio(.infinity),
       EventMediaLayout.fallbackAspectRatio
     )
+  }
+
+  func testSeveralPicturesAndVideosKeepTheirOrderForTheCarousel() throws {
+    let first = try XCTUnwrap(URL(string: "https://cdn.example.com/one.mp4"))
+    let second = try XCTUnwrap(URL(string: "https://cdn.example.com/two.jpg"))
+    let third = try XCTUnwrap(URL(string: "https://cdn.example.com/three.mp4"))
+    let presentation = EventRenderCache.shared.rendered(
+      id: UUID().uuidString,
+      content: "\(first) \(second) \(third)"
+    )
+
+    XCTAssertEqual(presentation.mediaItems, [.video(first), .image(second), .video(third)])
+    XCTAssertFalse(presentation.hasText)
+  }
+
+  func testCarouselItemWidthFollowsTheShapeWithinLimits() {
+    let height = EventMediaLayout.carouselHeight
+    XCTAssertEqual(EventMediaLayout.carouselItemWidth(aspectRatio: 1), height)
+    XCTAssertEqual(EventMediaLayout.carouselItemWidth(aspectRatio: 5 / 2), height * 4 / 3)
+    XCTAssertEqual(EventMediaLayout.carouselItemWidth(aspectRatio: 2 / 5), height * 9 / 16)
+  }
+
+  func testAutoplayPicksTheLeadingVideoOfACarousel() {
+    let viewport = CGRect(x: 0, y: 0, width: 400, height: 800)
+    let winner = EventVideoAutoplayPolicy.winner(
+      candidates: [
+        .init(id: "second", frame: CGRect(x: 190, y: 300, width: 128, height: 228)),
+        .init(id: "first", frame: CGRect(x: 54, y: 300, width: 128, height: 228)),
+      ],
+      viewport: viewport,
+      currentID: nil,
+      userPausedID: nil,
+      manualID: nil
+    )
+
+    XCTAssertEqual(winner, "first")
+  }
+
+  func testTallMediaIsNarrowedToTheHeightLimit() {
+    let width = EventMediaLayout.maximumWidth(aspectRatio: 9.0 / 16.0)
+    XCTAssertEqual(width, EventMediaLayout.maximumHeight * 9.0 / 16.0, accuracy: 0.0001)
   }
 
   func testLoadedMediaAspectRatioIsReusedWhenFeedCellIsRecreated() throws {

@@ -2067,6 +2067,58 @@ struct NostrInlineProfileMentionTarget {
 }
 
 enum NostrInlineText {
+  private static let addressDetector = try? NSDataDetector(
+    types: NSTextCheckingResult.CheckingType.link.rawValue)
+
+  /// Post text as written, with its addresses made tappable. A kind 1 note is
+  /// plain text (NIP-10): reading it as markdown would let a label hide where
+  /// its link goes. Only addresses written in full are linked (a scheme,
+  /// "www." or an email), never a bare word with a dot.
+  static func linkingWebAddresses(in content: String) -> AttributedString {
+    var result = AttributedString(content)
+    let range = NSRange(content.startIndex..., in: content)
+    for match in addressDetector?.matches(in: content, range: range) ?? [] {
+      guard let url = match.url, let written = Range(match.range, in: content),
+        let linked = Range(written, in: result)
+      else { continue }
+      let text = content[written].lowercased()
+      guard text.hasPrefix("http://") || text.hasPrefix("https://") || text.hasPrefix("www.")
+        || url.scheme == "mailto"
+      else { continue }
+      result[linked].link = url
+    }
+    return result
+  }
+
+  /// Web addresses stay where they were written, only shorter.
+  static func shorteningAddresses(in content: AttributedString) -> AttributedString {
+    var result = AttributedString()
+    for run in content.runs {
+      guard let link = run.link,
+        LinkPreviewDescriptor.detect(url: link.absoluteURL) != nil,
+        String(content[run.range].characters).lowercased().hasPrefix("http")
+      else {
+        result.append(content[run.range])
+        continue
+      }
+      var shortened = AttributedString(shortenedAddress(link.absoluteURL))
+      shortened.link = link
+      result.append(shortened)
+    }
+    return result
+  }
+
+  /// A web address as a post shows it: the site and the start of the path,
+  /// without the scheme or "www.". The link still opens the whole address.
+  static func shortenedAddress(_ url: URL) -> String {
+    var site = url.host() ?? url.absoluteString
+    if site.hasPrefix("www.") { site.removeFirst(4) }
+    var path = url.path()
+    if path == "/" { path = "" }
+    let isCut = path.count > 6 || url.query() != nil || url.fragment() != nil
+    return site + path.prefix(6) + (isCut ? "…" : "")
+  }
+
   private static let profileURLScheme = "land-profile"
   private static let maximumMentionDisplayNameLength = 64
 
@@ -2116,8 +2168,7 @@ enum NostrInlineText {
 
   static func resolvingProfileMentions(
     in content: AttributedString,
-    displayNamesByPublicKey: [String: String],
-    font: Font = .body.weight(.semibold)
+    displayNamesByPublicKey: [String: String]
   ) -> AttributedString {
     var resolved = AttributedString()
 
@@ -2136,7 +2187,6 @@ enum NostrInlineText {
         )
       )
       mention.link = link
-      mention.font = font
       resolved.append(mention)
     }
 
@@ -2165,7 +2215,7 @@ enum NostrInlineText {
   }
 
   static func emphasisRanges(in content: String) -> [Range<String.Index>] {
-    let ranges = NIP24.hashtagRanges(in: content) + NIP27.profileMentionRanges(in: content)
+    let ranges = NIP24.hashtagRanges(in: content)
 
     return ranges.sorted { first, second in
       first.lowerBound < second.lowerBound

@@ -520,7 +520,7 @@ struct ProfileDetailView: View {
         .feedCellEnvironment(cellEnvironment)
       },
       rowContent: { row in
-        VStack(spacing: 16) {
+        VStack(spacing: EventCardLayoutMetrics.dividerSpacing) {
           FeedEventView(feedItem: row.item, supplement: row.supplement)
             .equatable()
             .frame(maxWidth: .infinity, alignment: .leading)

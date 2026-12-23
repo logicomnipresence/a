@@ -408,6 +408,7 @@ struct RootView: View {
     .fullScreenCover(item: $mediaPresenter.item) { mediaItem in
       EventFullscreenMediaViewer(
         item: mediaItem,
+        gallery: mediaPresenter.gallery,
         onDismiss: mediaPresenter.dismiss
       )
     }

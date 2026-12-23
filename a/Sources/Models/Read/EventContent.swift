@@ -11,12 +11,11 @@ enum EventContentEmbed: Hashable, Sendable {
   /// A NIP-23 long-form article (`naddr`), shown as a card.
   case article(NostrAddressReference)
   /// Any other replaceable or addressable event (`naddr`): an app, a listing, a
-  /// live event, ... shown as a generic summary card.
+  /// live event, ... shown as not supported yet.
   case address(NostrAddressReference)
   case youTube(YouTubeEmbed)
   case image(URL)
   case video(URL)
-  case link(LinkPreviewDescriptor)
 }
 
 struct LinkPreviewDescriptor: Identifiable, Hashable, Sendable {
@@ -66,7 +65,7 @@ enum EventContentParser {
     )
     let withoutArticles = NostrAddressLinks.removing(articleReferences, from: withoutEvents)
 
-    let addressReferences = NostrAddressLinks.summaryReferences(
+    let addressReferences = NostrAddressLinks.unsupportedReferences(
       in: withoutArticles,
       limit: maximumAddressReferences
     )

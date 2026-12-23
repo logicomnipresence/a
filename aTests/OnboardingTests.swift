@@ -261,7 +261,6 @@ final class NavigationContractTests: XCTestCase {
         FeedSectionPager(
           sections: [0, 1],
           selection: 0,
-          swipe: FeedSectionSwipe(),
           isEnabled: true,
           onCommit: { _ in }
         ) {

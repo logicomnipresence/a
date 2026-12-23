@@ -483,8 +483,8 @@ final class ProfileSearchTests: XCTestCase {
     }
     XCTAssertEqual(matchedLabel, "@Alice")
     XCTAssertEqual(matchedNostrLabel, "@Alice")
-    XCTAssertEqual(ComposerReferencePills.appearance(for: atToken), .inlineBoldTint)
-    XCTAssertEqual(ComposerReferencePills.appearance(for: nostrToken), .inlineBoldTint)
+    XCTAssertEqual(ComposerReferencePills.appearance(for: atToken), .inlineTint)
+    XCTAssertEqual(ComposerReferencePills.appearance(for: nostrToken), .inlineTint)
     let eventLink = NostrEventReference(id: String(repeating: "e", count: 64)).canonicalLink
     XCTAssertEqual(ComposerReferencePills.appearance(for: eventLink), .pill)
 

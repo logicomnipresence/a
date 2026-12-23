@@ -47,6 +47,46 @@ enum LookupResult<Value> {
     if case .found(let value) = self { return value }
     return nil
   }
+
+  /// What was found, read as something else. A value that cannot be read that
+  /// way counts as not found: it exists, so asking again would not change it.
+  func flatMap<Other>(_ transform: (Value) -> Other?) -> LookupResult<Other> {
+    switch self {
+    case .found(let value): return transform(value).map(LookupResult<Other>.found) ?? .notFound
+    case .notFound: return .notFound
+    case .couldNotLoad: return .couldNotLoad
+    }
+  }
+}
+
+/// Lets at most `limit` requests run at once; the rest wait their turn in order.
+actor RequestGate {
+  private let limit: Int
+  private var activeCount = 0
+  private var waiters: [CheckedContinuation<Void, Never>] = []
+
+  init(limit: Int) {
+    self.limit = limit
+  }
+
+  func acquire() async {
+    if activeCount < limit {
+      activeCount += 1
+      return
+    }
+
+    await withCheckedContinuation { continuation in
+      waiters.append(continuation)
+    }
+  }
+
+  func release() {
+    if waiters.isEmpty {
+      activeCount = max(0, activeCount - 1)
+    } else {
+      waiters.removeFirst().resume()
+    }
+  }
 }
 
 extension LookupResult: Equatable where Value: Equatable {}
