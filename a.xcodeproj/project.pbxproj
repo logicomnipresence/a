@@ -255,6 +255,9 @@
 		14CDB2722A046378003D6787 /* ProfileDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 14CDB1D02A046377003D6787 /* ProfileDetailView.swift */; };
 		00ADDA200000000000000011 /* ProfileActivityPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00ADDA100000000000000011 /* ProfileActivityPicker.swift */; };
 		00ADDA200000000000000012 /* ProfileArticles.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00ADDA100000000000000012 /* ProfileArticles.swift */; };
+		00ADDA200000000000000099 /* ProfilePins.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00ADDA100000000000000099 /* ProfilePins.swift */; };
+		00ADDA20000000000000009A /* PinnedPostsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00ADDA10000000000000009A /* PinnedPostsView.swift */; };
+		00ADDA200000000000000098 /* ProfileHeadLoader.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00ADDA100000000000000098 /* ProfileHeadLoader.swift */; };
 		D71A124F74FE077CAF6D844E /* ProfileGivenActivity.swift in Sources */ = {isa = PBXBuildFile; fileRef = 23460BB757FB978ABAD39951 /* ProfileGivenActivity.swift */; };
 		14CDB2762A046378003D6787 /* FollowingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 14CDB1D62A046377003D6787 /* FollowingView.swift */; };
 		14CDB2772A046378003D6787 /* NotificationsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 14CDB1D72A046377003D6787 /* NotificationsView.swift */; };
@@ -605,6 +608,9 @@
 		14CDB1D02A046377003D6787 /* ProfileDetailView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = ProfileDetailView.swift; sourceTree = "<group>"; };
 		00ADDA100000000000000011 /* ProfileActivityPicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileActivityPicker.swift; sourceTree = "<group>"; };
 		00ADDA100000000000000012 /* ProfileArticles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileArticles.swift; sourceTree = "<group>"; };
+		00ADDA100000000000000099 /* ProfilePins.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfilePins.swift; sourceTree = "<group>"; };
+		00ADDA10000000000000009A /* PinnedPostsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PinnedPostsView.swift; sourceTree = "<group>"; };
+		00ADDA100000000000000098 /* ProfileHeadLoader.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileHeadLoader.swift; sourceTree = "<group>"; };
 		23460BB757FB978ABAD39951 /* ProfileGivenActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileGivenActivity.swift; sourceTree = "<group>"; };
 		14CDB1D62A046377003D6787 /* FollowingView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = FollowingView.swift; sourceTree = "<group>"; };
 		14CDB1D72A046377003D6787 /* NotificationsView.swift */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.swift; path = NotificationsView.swift; sourceTree = "<group>"; };
@@ -767,6 +773,8 @@
 				14CDB1AD2A046376003D6787 /* TextNote.swift */,
 				A0C0DE000000000000000001 /* EventContent.swift */,
 				A0C0DE000000000000000024 /* EmbeddedEventLookup.swift */,
+				00ADDA100000000000000098 /* ProfileHeadLoader.swift */,
+				00ADDA100000000000000099 /* ProfilePins.swift */,
 				A0C0DE0000000000000000F0 /* VideoFeed.swift */,
 				A0C0DE000000000000000022 /* LookupOnlyEvents.swift */,
 				A0C0DE000000000000000F02 /* NostrArticleDocument.swift */,
@@ -1322,6 +1330,7 @@
 			children = (
 				14CDB1CF2A046377003D6787 /* ProfileView.swift */,
 				14CDB1D02A046377003D6787 /* ProfileDetailView.swift */,
+				00ADDA10000000000000009A /* PinnedPostsView.swift */,
 				00ADDA100000000000000011 /* ProfileActivityPicker.swift */,
 				00ADDA100000000000000012 /* ProfileArticles.swift */,
 				23460BB757FB978ABAD39951 /* ProfileGivenActivity.swift */,
@@ -1877,6 +1886,9 @@
 				14CDB2722A046378003D6787 /* ProfileDetailView.swift in Sources */,
 				00ADDA200000000000000011 /* ProfileActivityPicker.swift in Sources */,
 				00ADDA200000000000000012 /* ProfileArticles.swift in Sources */,
+				00ADDA200000000000000099 /* ProfilePins.swift in Sources */,
+				00ADDA20000000000000009A /* PinnedPostsView.swift in Sources */,
+				00ADDA200000000000000098 /* ProfileHeadLoader.swift in Sources */,
 				D71A124F74FE077CAF6D844E /* ProfileGivenActivity.swift in Sources */,
 				14CDB1E62A046377003D6787 /* EmbededVideoView.swift in Sources */,
 				A0C0DE0000000000000000FD /* HorizontalPanPolicy.swift in Sources */,

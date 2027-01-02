@@ -10,6 +10,67 @@ reply or a NIP-22 comment. Cached and live rows apply the same scope and reply r
 A plain note with no visible text, quote or attached media (`FeedItem.isBlankNote`)
 is not listed in any feed. It stays stored.
 
+## Profile pins
+
+All and Notes promote matching, visible posts from the profile owner's newest
+public NIP-51 list (kind 10001). Read the cached list first, then wait for all
+permitted profile sources to finish or fail before reading the store's winner.
+The list is read together with the profile's details (kind 0): one request per
+relay, with one filter that names both kinds for relays outside the configured
+set and one filter per kind on a configured relay's open connection
+(`ProfileHeadLoader`). Details are saved as each relay answers and never wait
+for the list. Until every source ends, the store's newest list so far is shown
+like a cached one and its posts are requested, so one slow relay does not hold
+the pins back; a newer list replaces it. Only the finished read settles the
+list. Query configured relays during NIP-65 discovery, then include any
+additional permitted sources in the same list decision. An empty replacement
+clears the pins. Once the list is settled, show verified posts as they reach the store.
+Cancel redundant post lookups once every requested ID in a batch is stored.
+Resolve unique public `e` references in tag order, including supported typed
+posts such as kind 20. All also shows pinned kind 30023 article addresses
+(`a` tags) in the same order, once per coordinate. Refresh even cached
+editions and select the newest after the permitted sources finish or fail.
+These exact lookups leave the Articles tab's history and cursors untouched.
+A finished read, details included, is reused for ten minutes when the profile
+appears again. Relays are asked again on pull to refresh, when the permitted
+sources change, or when none answered. Pins stay on screen while sources or connectivity change; only
+another author or wiped data clears them.
+
+A pin's own relay hint is asked only when the account's External Relay Reads
+setting allows it. Approving one profile does not cover relays named in its
+pins. For posts, each hinted relay is asked only for the IDs its hints name
+that the profile's sources did not return. For articles, the hints join the
+sources that must finish or fail before the newest edition is chosen.
+
+An `e` pin names an immutable event of unknown kind. Fetch by exact ID without
+a kind restriction. All uses the existing post, repost and NIP-22 readers,
+then the reference preview for signed editions and other event kinds. An
+article edition its author has replaced shows the current article, once per
+coordinate, unless that edition was deleted.
+Non-article address pins keep their coordinates and use the standard Copy ID
+card without opening connections to the hint. This does not add any new kind
+to the chronological feed. Skip unavailable
+posts. A pin can name another author's post. Keep each row once and leave
+history, pagination cursors and other filters unchanged.
+
+`PinnedPostsView` lists every visible pin of one account under each other, in the
+list's order. It is opened from a link to the list and reads it as a profile
+does (`ProfileHeadLoader`, `ProfilePinsController`, `ProfilePinPage`), so it shows
+the newest list and not the edition the link named. It says there are no pins
+only after a relay answered; otherwise it offers to try again.
+
+A single visible pin uses a normal card. Multiple visible pins share one
+horizontal, full-width pager above history. Each page sizes to its post. The
+pager's height follows the swipe from one page's height to the next, so the
+history below moves with the finger instead of jumping. While it moves, the list
+resizes the row without an animation of its own, and row content stays aligned
+to the cell's top. The page on screen stays when another pin arrives before it.
+The profile retains selection by post ID or article coordinate across cell
+reuse and reordering. If that page disappears, show the first visible pin.
+The page indicator supports VoiceOver adjustment without wrapping. Each side
+of it is a target of at least 44 points that moves one page. Pins do not count
+as history: the loading placeholder stays until posts arrive.
+
 ## Full-text search of stored posts
 
 - The event store indexes the text of notes, replies, NIP-22 comments and typed
